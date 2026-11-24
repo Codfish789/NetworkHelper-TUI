@@ -32,6 +32,7 @@ type Config struct {
 type Client struct {
 	cfg        Config
 	baseURL    string
+	usingIPC   bool
 	transport  *http.Transport
 	httpClient *http.Client
 	sseClient  *http.Client
@@ -51,9 +52,10 @@ func Discover(dataDir string) (EndpointDescriptor, bool) {
 	if base, err := os.UserConfigDir(); err == nil {
 		candidates = append(candidates, filepath.Join(base, "networkhelper-core", "core-endpoint.json"))
 	}
-	// System service locations
+	// Unified system service locations across Core, Desktop, and TUI
 	candidates = append(candidates,
 		`/var/lib/networkhelper-core/core-endpoint.json`,
+		`/Library/Application Support/NetworkHelper/core/core-endpoint.json`,
 		`/Library/Application Support/networkhelper-core/core-endpoint.json`,
 		`C:\ProgramData\NetworkHelper\core\core-endpoint.json`,
 	)
@@ -94,7 +96,21 @@ func New(cfg Config) *Client {
 		IdleConnTimeout: 60 * time.Second,
 	}
 	baseURL := strings.TrimRight(cfg.HTTPURL, "/")
-	if cfg.IPCPath != "" && cfg.HTTPURL == "" {
+	useIPC := false
+	// Prefer OS-authenticated local IPC (Unix socket / Named Pipe) when explicitly configured or reachable.
+	if cfg.IPCPath != "" {
+		if cfg.HTTPURL == "" {
+			useIPC = true
+		} else {
+			probeCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			if conn, err := dialIPC(probeCtx, cfg.IPCPath); err == nil {
+				_ = conn.Close()
+				useIPC = true
+			}
+			cancel()
+		}
+	}
+	if useIPC {
 		baseURL = "http://127.0.0.1"
 		ipcTarget := cfg.IPCPath
 		tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -105,6 +121,7 @@ func New(cfg Config) *Client {
 	return &Client{
 		cfg:       cfg,
 		baseURL:   baseURL,
+		usingIPC:  useIPC,
 		transport: tr,
 		httpClient: &http.Client{
 			Transport: tr,
@@ -141,7 +158,7 @@ func (c *Client) Transport() http.RoundTripper { return c.transport }
 
 // EndpointSummary returns a human-readable connection target string.
 func (c *Client) EndpointSummary() string {
-	if c.cfg.IPCPath != "" && c.cfg.HTTPURL == "" {
+	if c.usingIPC && c.cfg.IPCPath != "" {
 		return "ipc://" + c.cfg.IPCPath
 	}
 	return c.baseURL
@@ -471,6 +488,35 @@ func (c *Client) Logs(ctx context.Context, level string, limit int) ([]LogEntry,
 
 func (c *Client) ShutdownCore(ctx context.Context) error {
 	return c.do(ctx, http.MethodPost, "/api/v1/shutdown", map[string]any{}, nil)
+}
+
+func (c *Client) HostsBackups(ctx context.Context) ([]HostsBackupInfo, error) {
+	var out []HostsBackupInfo
+	return out, c.do(ctx, http.MethodGet, "/api/v1/hosts/backups", nil, &out)
+}
+
+func (c *Client) RestoreBackupByID(ctx context.Context, backupID string) (ApplyOutcome, error) {
+	var out ApplyOutcome
+	return out, c.do(ctx, http.MethodPost, "/api/v1/hosts/restore/"+url.PathEscape(backupID), map[string]any{}, &out)
+}
+
+func (c *Client) PreviewSubscription(ctx context.Context, id string) (SubscriptionPreviewResult, error) {
+	var out SubscriptionPreviewResult
+	return out, c.do(ctx, http.MethodPost, "/api/v1/subscriptions/"+url.PathEscape(id)+"/preview", map[string]any{}, &out)
+}
+
+func (c *Client) AuditLogs(ctx context.Context, limit int) ([]AuditEntry, error) {
+	p := "/api/v1/audit"
+	if limit > 0 {
+		p += "?limit=" + strconv.Itoa(limit)
+	}
+	var out []AuditEntry
+	return out, c.do(ctx, http.MethodGet, p, nil, &out)
+}
+
+func (c *Client) SupportBundle(ctx context.Context) (map[string]any, error) {
+	var out map[string]any
+	return out, c.do(ctx, http.MethodGet, "/api/v1/support-bundle", nil, &out)
 }
 
 // WaitJob polls and streams SSE updates for jobID until it reaches a terminal state.

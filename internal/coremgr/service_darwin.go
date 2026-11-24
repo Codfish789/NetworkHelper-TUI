@@ -12,6 +12,8 @@ import (
 )
 
 const launchdPlistPath = "/Library/LaunchDaemons/org.networkhelper.core.plist"
+const desktopPlistPath = "/Library/LaunchDaemons/org.networkhelper.service.plist"
+const launchctlBin = "/bin/launchctl"
 
 func configureDetached(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -26,25 +28,32 @@ func platformServiceStatus(ctx context.Context) ServiceStatus {
 	if _, err := os.Stat(launchdPlistPath); err == nil {
 		st.Installed = true
 	}
-	out, err := exec.CommandContext(ctx, "launchctl", "list", "org.networkhelper.core").CombinedOutput()
-	st.Running = err == nil && strings.Contains(string(out), "PID")
+	out, err := exec.CommandContext(ctx, launchctlBin, "print", "system/org.networkhelper.core").CombinedOutput()
+	st.Running = err == nil && strings.Contains(string(out), "state = running")
 	st.Detail = strings.TrimSpace(string(out))
 	return st
 }
 
 func platformInstallService(ctx context.Context, opts LaunchOptions) error {
-	plist := BuildLaunchdPlist(opts.CoreBinary, opts.DataDir, opts.ControlListen, opts.ControlIPC)
+	if _, err := os.Stat(desktopPlistPath); err == nil {
+		return fmt.Errorf("desktop supervisor LaunchDaemon (%s) is already installed; uninstall it first to avoid conflicts", desktopPlistPath)
+	}
+	plist, err := BuildLaunchdPlist(opts.CoreBinary, opts.DataDir, opts.ControlListen, opts.ControlIPC)
+	if err != nil {
+		return err
+	}
 	if err := os.WriteFile(launchdPlistPath, []byte(plist), 0o644); err != nil {
 		return fmt.Errorf("write %s (sudo required): %w", launchdPlistPath, err)
 	}
-	if out, err := exec.CommandContext(ctx, "launchctl", "load", "-w", launchdPlistPath).CombinedOutput(); err != nil {
-		return fmt.Errorf("launchctl load: %w (%s)", err, strings.TrimSpace(string(out)))
+	_, _ = exec.CommandContext(ctx, launchctlBin, "bootout", "system", launchdPlistPath).CombinedOutput()
+	if out, err := exec.CommandContext(ctx, launchctlBin, "bootstrap", "system", launchdPlistPath).CombinedOutput(); err != nil {
+		return fmt.Errorf("launchctl bootstrap: %w (%s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
 
 func platformUninstallService(ctx context.Context) error {
-	_, _ = exec.CommandContext(ctx, "launchctl", "unload", "-w", launchdPlistPath).CombinedOutput()
+	_, _ = exec.CommandContext(ctx, launchctlBin, "bootout", "system", launchdPlistPath).CombinedOutput()
 	if err := os.Remove(launchdPlistPath); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("remove %s: %w", launchdPlistPath, err)
 	}

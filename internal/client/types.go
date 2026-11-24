@@ -429,6 +429,9 @@ type Subscription struct {
 	UpdateIntervalSec int       `json:"updateIntervalSec"`
 	AutoApply         bool      `json:"autoApply"`
 	GroupPrefix       string    `json:"groupPrefix,omitempty"`
+	ExpectedSHA256    string    `json:"expectedSha256,omitempty"`
+	Ed25519PublicKey  string    `json:"ed25519PublicKey,omitempty"`
+	Signature         string    `json:"signature,omitempty"`
 	LastSyncAt        time.Time `json:"lastSyncAt,omitempty"`
 	LastSuccessAt     time.Time `json:"lastSuccessAt,omitempty"`
 	NextSyncAt        time.Time `json:"nextSyncAt,omitempty"`
@@ -446,6 +449,37 @@ type SubscriptionPatch struct {
 	UpdateIntervalSec *int    `json:"updateIntervalSec,omitempty"`
 	AutoApply         *bool   `json:"autoApply,omitempty"`
 	GroupPrefix       *string `json:"groupPrefix,omitempty"`
+	ExpectedSHA256    *string `json:"expectedSha256,omitempty"`
+	Ed25519PublicKey  *string `json:"ed25519PublicKey,omitempty"`
+	Signature         *string `json:"signature,omitempty"`
+}
+
+type SubscriptionPreviewResult struct {
+	SubscriptionID string    `json:"subscriptionId"`
+	SHA256         string    `json:"sha256"`
+	SignatureValid *bool     `json:"signatureValid,omitempty"`
+	IncomingRules  int       `json:"incomingRules"`
+	AddedIDs       []string  `json:"addedIds,omitempty"`
+	UpdatedIDs     []string  `json:"updatedIds,omitempty"`
+	RemovedIDs     []string  `json:"removedIds,omitempty"`
+	CustomIPsCount int       `json:"customIpsCount,omitempty"`
+	CheckedAt      time.Time `json:"checkedAt"`
+}
+
+type HostsBackupInfo struct {
+	ID         string    `json:"id"`
+	CreatedAt  time.Time `json:"createdAt"`
+	SizeBytes  int64     `json:"sizeBytes"`
+	EntryCount int       `json:"entryCount"`
+}
+
+type AuditEntry struct {
+	Timestamp time.Time      `json:"timestamp"`
+	Action    string         `json:"action"`
+	Actor     string         `json:"actor"`
+	Outcome   string         `json:"outcome"`
+	Detail    string         `json:"detail,omitempty"`
+	Meta      map[string]any `json:"meta,omitempty"`
 }
 
 type SubscriptionsResponse struct {

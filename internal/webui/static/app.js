@@ -1,7 +1,7 @@
 (() => {
   const I18N = window.NH_I18N;
 
-  // Capture session token from URL fragment and strip from browser history immediately.
+  // Capture optional ephemeral session token from URL fragment and strip from browser history immediately.
   if (location.hash.includes("token=")) {
     const params = new URLSearchParams(location.hash.slice(1));
     const tok = params.get("token");
@@ -17,12 +17,17 @@
   document.documentElement.lang = lang;
 
   let activeView = "overview";
+  let logsTab = "live";
   let snapshot = null;
+  let webuiCfg = { listen: "127.0.0.1:35567", allowLan: false, requireAuth: false, authActive: false, tokenConfigured: false, tlsEnabled: false, persistable: false, restartRequired: false };
+  let backupsList = [];
   let doctorReport = null;
   let logsList = [];
+  let auditList = [];
   let resolverBench = [];
   let refreshTimer = null;
   let sse = null;
+  let sseReconnectTimer = null;
 
   const $ = (id) => document.getElementById(id);
   const t = (key, params) => I18N.t(lang, key, params);
@@ -36,12 +41,48 @@
     setTimeout(() => el.remove(), 3800);
   }
 
-  async function api(method, path, body) {
-    const headers = {
-      Accept: "application/json",
-      "Accept-Language": lang,
-      Authorization: "Bearer " + token(),
+  function esc(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  function closeModal() {
+    $("modalBackdrop").classList.add("hidden");
+  }
+
+  function openAuthModal() {
+    $("modalTitle").textContent = t("auth_modal_title");
+    $("modalBody").innerHTML = `
+      <p style="margin-bottom:12px;color:var(--muted)">${esc(t("auth_modal_desc"))}</p>
+      <input id="authTokenInput" type="password" placeholder="${esc(t("auth_token_ph"))}" style="width:100%" />
+    `;
+    $("modalFoot").innerHTML = `
+      <button class="btn" id="btnAuthCancel">${esc(t("modal_close"))}</button>
+      <button class="btn btn-primary" id="btnAuthSubmit">${esc(t("auth_submit"))}</button>
+    `;
+    $("modalBackdrop").classList.remove("hidden");
+    $("btnAuthCancel").onclick = closeModal;
+    const submit = async () => {
+      const val = ($("authTokenInput").value || "").trim();
+      if (!val) return;
+      sessionStorage.setItem("nh_webui_token", val);
+      closeModal();
+      await loadSnapshot();
+      await connectSSE();
     };
+    $("btnAuthSubmit").onclick = submit;
+    $("authTokenInput").onkeydown = (e) => { if (e.key === "Enter") submit(); };
+    setTimeout(() => { const inp = $("authTokenInput"); if (inp) inp.focus(); }, 30);
+  }
+
+  async function api(method, path, body, opts = {}) {
+    const headers = {
+      Accept: opts.rawText ? "*/*" : "application/json",
+      "Accept-Language": lang,
+    };
+    const tok = token();
+    if (tok) {
+      headers.Authorization = "Bearer " + tok;
+    }
     if (method !== "GET" && method !== "HEAD") {
       headers["X-NH-Control"] = "1";
       headers["Content-Type"] = "application/json";
@@ -52,6 +93,13 @@
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
     const text = await res.text();
+    if (res.status === 401 && webuiCfg.authActive) {
+      openAuthModal();
+    }
+    if (opts.rawText) {
+      if (!res.ok) throw new Error(text || `HTTP ${res.status}`);
+      return text;
+    }
     let parsed = null;
     try { parsed = text ? JSON.parse(text) : null; } catch {}
     if (!res.ok) {
@@ -59,6 +107,13 @@
       throw new Error(msg);
     }
     return parsed;
+  }
+
+  async function loadWebUIConfig() {
+    try {
+      const cfg = await api("GET", "/webui/config");
+      if (cfg) webuiCfg = cfg;
+    } catch {}
   }
 
   function applyLocale() {
@@ -81,9 +136,19 @@
     }, 250);
   }
 
+  async function loadBackups() {
+    try {
+      const list = await api("GET", "/api/v1/hosts/backups");
+      backupsList = Array.isArray(list) ? list : [];
+    } catch {}
+  }
+
   async function loadSnapshot() {
     try {
       snapshot = await api("GET", "/api/v1/snapshot");
+      if (activeView === "overview") {
+        await loadBackups();
+      }
       updateChrome();
       renderView();
     } catch (e) {
@@ -119,12 +184,39 @@
     }
   }
 
-  function connectSSE() {
-    if (sse) sse.close();
+  async function connectSSE() {
+    if (sseReconnectTimer) {
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
+    if (sse) {
+      sse.close();
+      sse = null;
+    }
     const cursor = snapshot ? snapshot.eventCursor : 0;
-    sse = new EventSource(`/api/v1/events?cursor=${cursor}&token=${encodeURIComponent(token())}`);
+    let url = `/api/v1/events?cursor=${cursor}`;
+    if (webuiCfg.authActive) {
+      if (!token()) return;
+      try {
+        const ticketRes = await api("POST", "/webui/sse-ticket", {});
+        url += `&ticket=${encodeURIComponent(ticketRes.ticket)}`;
+      } catch {
+        $("sseBadge").textContent = t("sse_reconnecting");
+        return;
+      }
+    }
+
+    sse = new EventSource(url);
     sse.onopen = () => { $("sseBadge").textContent = t("sse_live"); };
-    sse.onerror = () => { $("sseBadge").textContent = t("sse_reconnecting"); };
+    sse.onerror = () => {
+      $("sseBadge").textContent = t("sse_reconnecting");
+      if (webuiCfg.authActive && sse) {
+        // Tickets are single-use; close and acquire a fresh ticket before reconnecting.
+        sse.close();
+        sse = null;
+        sseReconnectTimer = setTimeout(() => { connectSSE(); }, 2000);
+      }
+    };
     const handle = (ev) => {
       try {
         const env = JSON.parse(ev.data);
@@ -134,22 +226,23 @@
         if (env.type === "job.completed" && env.payload?.kind === "resolvers" && Array.isArray(env.payload?.report)) {
           resolverBench = env.payload.report;
         }
+        if (env.type === "job.progress" && env.payload && snapshot) {
+          snapshot.activeJob = env.payload;
+          updateChrome();
+          return;
+        }
         if (env.type === "log.entry" && env.payload) {
           logsList.push(env.payload);
           if (logsList.length > 500) logsList.shift();
-          if (activeView === "logs") renderView();
+          if (activeView === "logs" && logsTab === "live") renderView();
           return;
         }
         scheduleRefresh();
       } catch {}
     };
-    ["job.started","job.progress","job.completed","job.failed","job.canceled","rules.updated","config.updated","hosts.applied","hosts.restored","proxy.started","proxy.stopped","scheduler.event","subscriptions.updated","subscription.synced","ip_update.started","ip_update.stopped","ip_update.event","log.entry","resync_required"].forEach((evType) => {
+    ["job.started", "job.progress", "job.completed", "job.failed", "job.canceled", "rules.updated", "config.updated", "hosts.applied", "hosts.restored", "proxy.started", "proxy.stopped", "scheduler.event", "subscriptions.updated", "subscription.synced", "ip_update.started", "ip_update.stopped", "ip_update.event", "log.entry", "resync_required"].forEach((evType) => {
       sse.addEventListener(evType, handle);
     });
-  }
-
-  function esc(s) {
-    return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
   }
 
   function openPreviewModal(plan) {
@@ -187,10 +280,118 @@
     };
   }
 
-  function closeModal() { $("modalBackdrop").classList.add("hidden"); }
+  function openSubPreviewModal(prev) {
+    $("modalTitle").textContent = t("subs_preview_title", { id: prev.subscriptionId || "" });
+    const listBlock = (label, arr, cls) => (arr && arr.length)
+      ? `<p style="margin:6px 0"><span class="badge ${cls}">${esc(label)} (${arr.length})</span> <code>${esc(arr.join(", "))}</code></p>`
+      : "";
+    $("modalBody").innerHTML = `
+      <p style="margin-bottom:10px;color:var(--muted)">SHA-256: <code>${esc(prev.sha256 || "-")}</code> · Incoming: <strong>${prev.incomingRules || 0}</strong>${prev.customIpsCount ? ` · Custom IPs: <strong>${prev.customIpsCount}</strong>` : ""}</p>
+      ${listBlock("Added", prev.addedIds, "ok")}
+      ${listBlock("Updated", prev.updatedIds, "warn")}
+      ${listBlock("Removed", prev.removedIds, "fail")}
+      ${(!prev.addedIds?.length && !prev.updatedIds?.length && !prev.removedIds?.length) ? `<p style="color:var(--muted)">${esc(t("modal_no_changes"))}</p>` : ""}
+    `;
+    $("modalFoot").innerHTML = `<button class="btn" id="btnCloseSubPrev">${esc(t("modal_close"))}</button>`;
+    $("modalBackdrop").classList.remove("hidden");
+    $("btnCloseSubPrev").onclick = closeModal;
+  }
+
+  function openImportRulesModal() {
+    $("modalTitle").textContent = t("rules_import_title");
+    $("modalBody").innerHTML = `
+      <div style="display:flex;flex-direction:column;gap:10px">
+        <input id="impUrl" placeholder="${esc(t("rules_import_url_ph"))}" />
+        <textarea id="impYaml" rows="10" placeholder="${esc(t("rules_import_yaml_ph"))}" style="width:100%;background:var(--panel-alt);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:10px;font-family:monospace"></textarea>
+      </div>
+    `;
+    $("modalFoot").innerHTML = `
+      <button class="btn" id="btnImpCancel">${esc(t("modal_close"))}</button>
+      <button class="btn btn-primary" id="btnImpGo">${esc(t("rules_import_submit"))}</button>
+    `;
+    $("modalBackdrop").classList.remove("hidden");
+    $("btnImpCancel").onclick = closeModal;
+    $("btnImpGo").onclick = async () => {
+      try {
+        const res = await api("POST", "/api/v1/rules/import", {
+          url: $("impUrl").value.trim(),
+          content: $("impYaml").value,
+        });
+        toast(t("toast_rules_imported", { count: res.imported || 0 }));
+        closeModal();
+        await loadSnapshot();
+      } catch (e) { toast(e.message, true); }
+    };
+  }
 
   function renderView() {
     const root = $("viewContainer");
+
+    if (activeView === "settings") {
+      root.innerHTML = `
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+            <h3>${esc(t("settings_title"))}</h3>
+            <span class="badge ${webuiCfg.authActive ? "warn" : "ok"}">${esc(webuiCfg.authActive ? t("settings_status_auth_on") : t("settings_status_auth_off"))}</span>
+          </div>
+          <p style="margin-bottom:14px;color:var(--muted);font-size:13px">${esc(t("settings_subtitle"))}</p>
+          ${webuiCfg.restartRequired ? `<div class="badge warn" style="display:block;margin-bottom:14px;border-radius:8px;padding:10px">${esc(t("settings_restart_banner"))}</div>` : ""}
+          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-bottom:14px">
+            <label style="display:flex;flex-direction:column;gap:4px">
+              <span style="font-size:12px;color:var(--muted)">${esc(t("settings_listen"))}</span>
+              <input id="wListen" value="${esc(webuiCfg.listen || "127.0.0.1:35567")}" />
+            </label>
+            <label style="display:flex;flex-direction:column;gap:4px">
+              <span style="font-size:12px;color:var(--muted)">${esc(t("settings_token"))}</span>
+              <input id="wToken" type="password" placeholder="${esc(t("settings_token_ph"))}" />
+            </label>
+            <label style="display:flex;flex-direction:column;gap:4px">
+              <span style="font-size:12px;color:var(--muted)">${esc(t("settings_tls_cert"))}</span>
+              <input id="wTlsCert" value="${esc(webuiCfg.tlsCertFile || "")}" />
+            </label>
+            <label style="display:flex;flex-direction:column;gap:4px">
+              <span style="font-size:12px;color:var(--muted)">${esc(t("settings_tls_key"))}</span>
+              <input id="wTlsKey" value="${esc(webuiCfg.tlsKeyFile || "")}" />
+            </label>
+          </div>
+          <div class="toolbar">
+            <label style="display:flex;align-items:center;gap:6px"><input id="wAllowLan" type="checkbox" ${webuiCfg.allowLan ? "checked" : ""} /> ${esc(t("settings_allow_lan"))}</label>
+            <label style="display:flex;align-items:center;gap:6px"><input id="wRequireAuth" type="checkbox" ${webuiCfg.requireAuth ? "checked" : ""} /> ${esc(t("settings_require_auth"))}</label>
+            <label style="display:flex;align-items:center;gap:6px"><input id="wClearToken" type="checkbox" /> ${esc(t("settings_clear_token"))}</label>
+          </div>
+          <div class="toolbar" style="margin-bottom:0">
+            <button class="btn btn-primary" id="btnSaveWebUI">${esc(t("settings_save"))}</button>
+            ${webuiCfg.authActive ? `<button class="btn btn-danger" id="btnSignOut">${esc(t("auth_signout"))}</button>` : ""}
+          </div>
+        </div>`;
+      $("btnSaveWebUI").onclick = async () => {
+        try {
+          const payload = {
+            listen: $("wListen").value.trim(),
+            allowLan: $("wAllowLan").checked,
+            requireAuth: $("wRequireAuth").checked,
+            clearToken: $("wClearToken").checked,
+            tlsCertFile: $("wTlsCert").value.trim(),
+            tlsKeyFile: $("wTlsKey").value.trim(),
+          };
+          const tokVal = $("wToken").value.trim();
+          if (tokVal && !payload.clearToken) {
+            payload.token = tokVal;
+          }
+          webuiCfg = await api("PATCH", "/webui/config", payload);
+          toast(t("toast_settings_saved"));
+          renderView();
+        } catch (e) { toast(e.message, true); }
+      };
+      if ($("btnSignOut")) {
+        $("btnSignOut").onclick = () => {
+          sessionStorage.removeItem("nh_webui_token");
+          openAuthModal();
+        };
+      }
+      return;
+    }
+
     if (!snapshot) {
       root.innerHTML = `<div class="card">${esc(t("connecting_core"))}</div>`;
       return;
@@ -200,6 +401,13 @@
       const enabledCount = snapshot.rules.filter((r) => r.enabled).length;
       const modes = snapshot.modes || { hostsOptimize: true, sniGuard: false, effectiveMode: "hosts_optimize" };
       const entryRows = (snapshot.hosts.entries || []).map((e) => `<tr><td>${esc(e.domain)}</td><td><code>${esc(e.ip)}</code></td><td>${esc(e.ruleId || "-")}</td></tr>`).join("");
+      const backupRows = backupsList.map((b) => `
+        <tr>
+          <td><code>${esc(b.id)}</code></td>
+          <td>${esc((b.createdAt || "").slice(0, 19).replace("T", " "))}</td>
+          <td>${Number(b.sizeBytes || 0)} B</td>
+          <td><button class="btn btn-sm" data-restore-backup="${esc(b.id)}">${esc(t("backups_restore_btn"))}</button></td>
+        </tr>`).join("");
       root.innerHTML = `
         <div class="card">
           <h3 style="margin-bottom:10px">${esc(t("overview_modes"))}</h3>
@@ -223,6 +431,10 @@
         <div class="card">
           <h3 style="margin-bottom:12px">${esc(t("active_hosts_title"))}</h3>
           <table><thead><tr><th>${esc(t("th_domain"))}</th><th>${esc(t("th_ip"))}</th><th>${esc(t("th_rule"))}</th></tr></thead><tbody>${entryRows || `<tr><td colspan=3 style='color:var(--muted)'>${esc(t("empty_hosts"))}</td></tr>`}</tbody></table>
+        </div>
+        <div class="card">
+          <h3 style="margin-bottom:12px">${esc(t("backups_title"))}</h3>
+          <table><thead><tr><th>${esc(t("th_backup_id"))}</th><th>${esc(t("th_time"))}</th><th>${esc(t("th_size"))}</th><th>${esc(t("th_actions"))}</th></tr></thead><tbody>${backupRows || `<tr><td colspan=4 style='color:var(--muted)'>${esc(t("backups_empty"))}</td></tr>`}</tbody></table>
         </div>`;
       const saveModes = async () => {
         try {
@@ -237,6 +449,17 @@
       };
       $("chkHostsOpt").onchange = saveModes;
       $("chkSniGuard").onchange = saveModes;
+      root.querySelectorAll("[data-restore-backup]").forEach((b) => {
+        b.onclick = async () => {
+          const id = b.dataset.restoreBackup;
+          if (!confirm(t("backups_restore_confirm", { id }))) return;
+          try {
+            await api("POST", `/api/v1/hosts/restore/${encodeURIComponent(id)}`, {});
+            toast(t("toast_backup_restored"));
+            await loadSnapshot();
+          } catch (e) { toast(e.message, true); }
+        };
+      });
       return;
     }
 
@@ -253,13 +476,56 @@
           <td><strong>${esc(r.name)}</strong><div style="font-size:11px;color:var(--muted)">${esc(r.id)}</div></td>
           <td>${esc(r.group)}</td>
           <td><code>${esc((r.domains || []).slice(0, 3).join(", "))}${r.domains.length > 3 ? ` +${r.domains.length - 3}` : ""}</code></td>
+          <td>
+            <button class="btn btn-sm" data-edit-rule="${esc(r.id)}">${esc(t("rules_edit_btn"))}</button>
+            <button class="btn btn-sm btn-danger" data-del-rule="${esc(r.id)}">${esc(t("rules_del_btn"))}</button>
+          </td>
         </tr>`).join("");
       root.innerHTML = `
         <div class="card">
-          <h3 style="margin-bottom:10px">${esc(t("rules_groups_title"))}</h3>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+            <h3>${esc(t("rules_groups_title"))}</h3>
+            <div style="display:flex;gap:8px">
+              <button class="btn" id="btnRuleImport">${esc(t("rules_import_btn"))}</button>
+              <button class="btn" id="btnRuleExport">${esc(t("rules_export_btn"))}</button>
+            </div>
+          </div>
+          <div class="toolbar" style="flex-wrap:wrap;gap:8px">
+            <input id="ruleId" placeholder="${esc(t("rules_ph_id"))}" style="width:140px" />
+            <input id="ruleName" placeholder="${esc(t("rules_ph_name"))}" style="width:150px" />
+            <input id="ruleGroup" placeholder="${esc(t("rules_ph_group"))}" style="width:130px" />
+            <input id="ruleDomains" placeholder="${esc(t("rules_ph_domains"))}" style="flex:1;min-width:220px" />
+            <button class="btn btn-primary" id="btnRuleSave">${esc(t("rules_save_btn"))}</button>
+          </div>
           <div class="toolbar">${grpBtns}</div>
-          <table><thead><tr><th>${esc(t("th_on"))}</th><th>${esc(t("th_rule"))}</th><th>${esc(t("th_group"))}</th><th>${esc(t("th_domains"))}</th></tr></thead><tbody>${rows}</tbody></table>
+          <table><thead><tr><th>${esc(t("th_on"))}</th><th>${esc(t("th_rule"))}</th><th>${esc(t("th_group"))}</th><th>${esc(t("th_domains"))}</th><th>${esc(t("th_actions"))}</th></tr></thead><tbody>${rows}</tbody></table>
         </div>`;
+      $("btnRuleImport").onclick = openImportRulesModal;
+      $("btnRuleExport").onclick = async () => {
+        try {
+          const yamlText = await api("GET", "/api/v1/rules/export", undefined, { rawText: true });
+          const blob = new Blob([yamlText], { type: "text/yaml;charset=utf-8" });
+          const a = document.createElement("a");
+          a.href = URL.createObjectURL(blob);
+          a.download = "networkhelper-rules.yaml";
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+        } catch (e) { toast(e.message, true); }
+      };
+      $("btnRuleSave").onclick = async () => {
+        try {
+          const doms = $("ruleDomains").value.split(",").map((s) => s.trim()).filter(Boolean);
+          await api("POST", "/api/v1/rules", {
+            id: $("ruleId").value.trim(),
+            name: $("ruleName").value.trim(),
+            group: $("ruleGroup").value.trim() || "Custom",
+            enabled: true,
+            domains: doms,
+          });
+          toast(t("toast_rule_saved"));
+          await loadSnapshot();
+        } catch (e) { toast(e.message, true); }
+      };
       root.querySelectorAll("[data-toggle-rule]").forEach((cb) => {
         cb.onchange = async () => {
           try {
@@ -268,11 +534,39 @@
           } catch (e) { toast(e.message, true); }
         };
       });
+      root.querySelectorAll("[data-edit-rule]").forEach((b) => {
+        b.onclick = () => {
+          const r = snapshot.rules.find((x) => x.id === b.dataset.editRule);
+          if (!r) return;
+          $("ruleId").value = r.id || "";
+          $("ruleName").value = r.name || "";
+          $("ruleGroup").value = r.group || "";
+          $("ruleDomains").value = (r.domains || []).join(", ");
+          $("ruleId").focus();
+        };
+      });
+      root.querySelectorAll("[data-del-rule]").forEach((b) => {
+        b.onclick = async () => {
+          const id = b.dataset.delRule;
+          if (!confirm(t("rules_del_confirm", { id }))) return;
+          try {
+            await api("DELETE", `/api/v1/rules/${encodeURIComponent(id)}`);
+            toast(t("toast_rule_deleted"));
+            await loadSnapshot();
+          } catch (e) { toast(e.message, true); }
+        };
+      });
       root.querySelectorAll("[data-grp-on]").forEach((b) => {
-        b.onclick = async () => { await api("POST", "/api/v1/rules/group-toggle", { group: b.dataset.grpOn, enabled: true }); await loadSnapshot(); };
+        b.onclick = async () => {
+          try { await api("POST", "/api/v1/rules/group-toggle", { group: b.dataset.grpOn, enabled: true }); await loadSnapshot(); }
+          catch (e) { toast(e.message, true); }
+        };
       });
       root.querySelectorAll("[data-grp-off]").forEach((b) => {
-        b.onclick = async () => { await api("POST", "/api/v1/rules/group-toggle", { group: b.dataset.grpOff, enabled: false }); await loadSnapshot(); };
+        b.onclick = async () => {
+          try { await api("POST", "/api/v1/rules/group-toggle", { group: b.dataset.grpOff, enabled: false }); await loadSnapshot(); }
+          catch (e) { toast(e.message, true); }
+        };
       });
       return;
     }
@@ -287,7 +581,9 @@
           <td>${s.updateIntervalSec > 0 ? `${s.updateIntervalSec}s` : esc(t("subs_manual"))} · ${esc(s.autoApply ? t("subs_auto_label") : t("subs_pull_label"))}</td>
           <td>${s.ruleCount || 0}</td>
           <td>${s.lastError ? `<span class="badge fail">${esc(s.lastError)}</span>` : `<span class="badge ok">${esc(s.lastSuccessAt ? s.lastSuccessAt.slice(0, 19).replace("T", " ") : t("subs_ready"))}</span>`}</td>
-          <td>
+          <td style="white-space:nowrap">
+            <button class="btn btn-sm" data-sub-edit="${esc(s.id)}">${esc(t("subs_edit_btn"))}</button>
+            <button class="btn btn-sm" data-sub-prev="${esc(s.id)}">${esc(t("subs_preview_btn"))}</button>
             <button class="btn btn-sm btn-primary" data-sub-sync="${esc(s.id)}">${esc(t("subs_sync_btn"))}</button>
             <button class="btn btn-sm btn-danger" data-sub-del="${esc(s.id)}">${esc(t("subs_del_btn"))}</button>
           </td>
@@ -300,10 +596,11 @@
           </div>
           <div class="toolbar" style="flex-wrap:wrap;gap:8px;margin-bottom:14px">
             <input id="subId" placeholder="${esc(t("subs_ph_id"))}" style="width:140px" />
-            <input id="subName" placeholder="${esc(t("subs_ph_name"))}" style="width:150px" />
-            <input id="subUrl" placeholder="${esc(t("subs_ph_url"))}" style="min-width:260px;flex:1" />
-            <input id="subInt" type="number" value="3600" min="0" style="width:95px" />
-            <input id="subPrefix" placeholder="${esc(t("subs_ph_prefix"))}" style="width:120px" />
+            <input id="subName" placeholder="${esc(t("subs_ph_name"))}" style="width:140px" />
+            <input id="subUrl" placeholder="${esc(t("subs_ph_url"))}" style="min-width:240px;flex:1" />
+            <input id="subInt" type="number" value="3600" min="0" style="width:90px" />
+            <input id="subPrefix" placeholder="${esc(t("subs_ph_prefix"))}" style="width:110px" />
+            <input id="subSha" placeholder="${esc(t("subs_ph_sha256"))}" style="width:180px" />
             <label style="display:flex;align-items:center;gap:5px"><input id="subAuto" type="checkbox" checked /> ${esc(t("subs_auto_apply"))}</label>
             <button class="btn btn-primary" id="btnSubAdd">${esc(t("subs_save"))}</button>
           </div>
@@ -319,6 +616,7 @@
             updateIntervalSec: Number($("subInt").value) || 0,
             autoApply: $("subAuto").checked,
             groupPrefix: $("subPrefix").value.trim(),
+            expectedSha256: $("subSha").value.trim(),
           });
           toast(t("toast_sub_saved"));
           await loadSnapshot();
@@ -335,6 +633,28 @@
         cb.onchange = async () => {
           try { await api("PATCH", `/api/v1/subscriptions/${encodeURIComponent(cb.dataset.subToggle)}`, { enabled: cb.checked }); await loadSnapshot(); }
           catch (e) { toast(e.message, true); }
+        };
+      });
+      root.querySelectorAll("[data-sub-edit]").forEach((b) => {
+        b.onclick = () => {
+          const s = subs.find((x) => x.id === b.dataset.subEdit);
+          if (!s) return;
+          $("subId").value = s.id || "";
+          $("subName").value = s.name || "";
+          $("subUrl").value = s.url || "";
+          $("subInt").value = s.updateIntervalSec ?? 3600;
+          $("subPrefix").value = s.groupPrefix || "";
+          $("subSha").value = s.expectedSha256 || "";
+          $("subAuto").checked = !!s.autoApply;
+          $("subName").focus();
+        };
+      });
+      root.querySelectorAll("[data-sub-prev]").forEach((b) => {
+        b.onclick = async () => {
+          try {
+            const prev = await api("POST", `/api/v1/subscriptions/${encodeURIComponent(b.dataset.subPrev)}/preview`, {});
+            openSubPreviewModal(prev);
+          } catch (e) { toast(e.message, true); }
         };
       });
       root.querySelectorAll("[data-sub-sync]").forEach((b) => {
@@ -495,24 +815,75 @@
           await loadSnapshot(); toast(t("toast_sched_started"));
         } catch (e) { toast(e.message, true); }
       };
-      $("scStop").onclick = async () => { await api("POST", "/api/v1/scheduler/stop", {}); await loadSnapshot(); toast(t("toast_sched_stopped")); };
+      $("scStop").onclick = async () => {
+        try { await api("POST", "/api/v1/scheduler/stop", {}); await loadSnapshot(); toast(t("toast_sched_stopped")); }
+        catch (e) { toast(e.message, true); }
+      };
       return;
     }
 
     if (activeView === "doctor") {
-      const items = (doctorReport?.items || []).map((it) => `<tr><td><span class="badge ${it.status}">${esc(it.status.toUpperCase())}</span></td><td><strong>${esc(it.name)}</strong></td><td>${esc(it.detail)}<div style="font-size:12px;color:var(--muted)">${esc(it.hint || "")}</div></td></tr>`).join("");
+      const items = (doctorReport?.items || []).map((it) => {
+        const cls = it.status === "ok" || it.status === "warn" || it.status === "fail" ? it.status : "";
+        return `<tr><td><span class="badge ${cls}">${esc((it.status || "").toUpperCase())}</span></td><td><strong>${esc(it.name)}</strong></td><td>${esc(it.detail)}<div style="font-size:12px;color:var(--muted)">${esc(it.hint || "")}</div></td></tr>`;
+      }).join("");
       root.innerHTML = `
         <div class="card">
-          <div class="toolbar"><button class="btn btn-primary" id="btnDocRun">${esc(t("doctor_run"))}</button></div>
+          <div class="toolbar">
+            <button class="btn btn-primary" id="btnDocRun">${esc(t("doctor_run"))}</button>
+            <button class="btn" id="btnDocBundle">${esc(t("doctor_bundle_btn"))}</button>
+          </div>
           <table><thead><tr><th>${esc(t("th_status"))}</th><th>${esc(t("th_check"))}</th><th>${esc(t("th_detail_hint"))}</th></tr></thead><tbody>${items || `<tr><td colspan=3 style='color:var(--muted)'>${esc(t("doctor_empty"))}</td></tr>`}</tbody></table>
         </div>`;
-      $("btnDocRun").onclick = async () => { doctorReport = await api("GET", `/api/v1/doctor?lang=${encodeURIComponent(lang)}`); renderView(); };
+      $("btnDocRun").onclick = async () => {
+        try { doctorReport = await api("GET", `/api/v1/doctor?lang=${encodeURIComponent(lang)}`); renderView(); }
+        catch (e) { toast(e.message, true); }
+      };
+      $("btnDocBundle").onclick = async () => {
+        try {
+          const bundle = await api("GET", "/api/v1/support-bundle");
+          const jsonStr = JSON.stringify(bundle, null, 2);
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(jsonStr);
+            toast(t("toast_bundle_copied"));
+          } else {
+            const blob = new Blob([jsonStr], { type: "application/json" });
+            const a = document.createElement("a");
+            a.href = URL.createObjectURL(blob);
+            a.download = "networkhelper-support-bundle.json";
+            a.click();
+          }
+        } catch (e) { toast(e.message, true); }
+      };
       return;
     }
 
     if (activeView === "logs") {
-      const text = logsList.map((l) => `${l.timestamp} [${l.level.toUpperCase()}] ${l.component}: ${l.message}`).join("\n");
-      root.innerHTML = `<div class="card"><h3 style="margin-bottom:10px">${esc(t("logs_title"))}</h3><div class="log-box">${esc(text || t("logs_empty"))}</div></div>`;
+      const text = logsTab === "audit"
+        ? auditList.map((a) => `${a.timestamp} [${a.outcome || ""}] ${a.action} (${a.actor || "api"}) ${a.detail || ""}`).join("\n")
+        : logsList.map((l) => `${l.timestamp} [${(l.level || "").toUpperCase()}] ${l.component}: ${l.message}`).join("\n");
+      const emptyMsg = logsTab === "audit" ? t("audit_empty") : t("logs_empty");
+      root.innerHTML = `
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+            <h3>${esc(t("logs_title"))}</h3>
+            <div style="display:flex;gap:8px">
+              <button class="btn btn-sm ${logsTab === "live" ? "btn-primary" : ""}" id="tabLiveLogs">${esc(t("logs_tab_live"))}</button>
+              <button class="btn btn-sm ${logsTab === "audit" ? "btn-primary" : ""}" id="tabAuditLogs">${esc(t("logs_tab_audit"))}</button>
+            </div>
+          </div>
+          <div class="log-box">${esc(text || emptyMsg)}</div>
+        </div>`;
+      $("tabLiveLogs").onclick = async () => {
+        logsTab = "live";
+        try { logsList = await api("GET", "/api/v1/logs?limit=200"); } catch {}
+        renderView();
+      };
+      $("tabAuditLogs").onclick = async () => {
+        logsTab = "audit";
+        try { auditList = await api("GET", "/api/v1/audit?limit=100"); } catch {}
+        renderView();
+      };
     }
   }
 
@@ -522,11 +893,20 @@
       $("navMenu").querySelectorAll(".nav-item").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       activeView = btn.dataset.view;
+      if (activeView === "overview") {
+        await loadBackups();
+      }
       if (activeView === "doctor") {
         try { doctorReport = await api("GET", `/api/v1/doctor?lang=${encodeURIComponent(lang)}`); } catch {}
       }
-      if (activeView === "logs" && logsList.length === 0) {
-        try { logsList = await api("GET", "/api/v1/logs?limit=200"); } catch {}
+      if (activeView === "logs") {
+        try {
+          if (logsTab === "audit") auditList = await api("GET", "/api/v1/audit?limit=100");
+          else if (logsList.length === 0) logsList = await api("GET", "/api/v1/logs?limit=200");
+        } catch {}
+      }
+      if (activeView === "settings") {
+        await loadWebUIConfig();
       }
       renderView();
     };
@@ -560,6 +940,14 @@
     try { await api("POST", `/api/v1/jobs/${encodeURIComponent(snapshot.activeJob.jobId)}/cancel`, {}); toast(t("toast_cancel_sent")); } catch (e) { toast(e.message, true); }
   };
 
-  applyLocale();
-  loadSnapshot().then(connectSSE);
+  (async () => {
+    applyLocale();
+    await loadWebUIConfig();
+    if (webuiCfg.authActive && !token()) {
+      openAuthModal();
+      return;
+    }
+    await loadSnapshot();
+    await connectSSE();
+  })();
 })();

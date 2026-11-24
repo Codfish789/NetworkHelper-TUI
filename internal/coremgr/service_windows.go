@@ -21,35 +21,44 @@ func configureDetached(cmd *exec.Cmd) {
 	}
 }
 
-func runHidden(ctx context.Context, name string, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, name, args...)
+func runHidden(ctx context.Context, binPath string, args ...string) (string, error) {
+	cmd := exec.CommandContext(ctx, binPath, args...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
 	out, err := cmd.CombinedOutput()
 	return string(out), err
 }
 
-func platformServiceStatus(ctx context.Context) ServiceStatus {
-	st := ServiceStatus{
-		Platform: "windows",
-		Manager:  "windows-task",
-		UnitPath: windowsTaskName,
+// ValidateWindowsTaskArg rejects quotes, control chars, trailing backslashes, and paired % expansion tokens.
+func ValidateWindowsTaskArg(label, val string) error {
+	if err := ValidateServiceArg(label, val); err != nil {
+		return err
 	}
-	out, err := runHidden(ctx, "schtasks", "/Query", "/TN", windowsTaskName, "/FO", "LIST")
-	if err != nil {
-		st.Installed = false
-		st.Detail = "not installed"
-		return st
+	if strings.Contains(val, `"`) {
+		return fmt.Errorf("%s cannot contain double-quote characters", label)
 	}
-	st.Installed = true
-	low := strings.ToLower(out)
-	st.Running = strings.Contains(low, "running") || strings.Contains(out, "正在运行")
-	st.Detail = "registered in Windows Task Scheduler (SYSTEM/highest privileges)"
-	return st
+	if strings.HasSuffix(val, `\`) {
+		return fmt.Errorf("%s cannot end with a trailing backslash", label)
+	}
+	if strings.Count(val, "%") >= 2 {
+		return fmt.Errorf("%s containing paired %% characters is rejected to prevent environment variable expansion", label)
+	}
+	return nil
 }
 
-func platformInstallService(ctx context.Context, opts LaunchOptions) error {
-	if strings.Count(opts.CoreBinary, "%") >= 2 || strings.Count(opts.DataDir, "%") >= 2 {
-		return fmt.Errorf("paths containing paired %% characters are rejected to prevent Windows environment variable expansion")
+// BuildWindowsTaskAction validates all arguments and builds a safe Windows Task Scheduler /TR command string.
+func BuildWindowsTaskAction(opts LaunchOptions) (string, error) {
+	for _, pair := range [][2]string{
+		{"coreBinary", opts.CoreBinary},
+		{"dataDir", opts.DataDir},
+		{"controlListen", opts.ControlListen},
+		{"controlIPC", opts.ControlIPC},
+	} {
+		if pair[1] == "" {
+			continue
+		}
+		if err := ValidateWindowsTaskArg(pair[0], pair[1]); err != nil {
+			return "", err
+		}
 	}
 	tr := fmt.Sprintf(`"%s" serve --mode service --data-dir "%s"`, opts.CoreBinary, opts.DataDir)
 	if opts.ControlListen != "" {
@@ -58,18 +67,74 @@ func platformInstallService(ctx context.Context, opts LaunchOptions) error {
 	if opts.ControlIPC != "" {
 		tr += fmt.Sprintf(` --control-ipc "%s"`, opts.ControlIPC)
 	}
-	out, err := runHidden(ctx, "schtasks", "/Create", "/F", "/TN", windowsTaskName,
+	return tr, nil
+}
+
+func platformServiceStatus(ctx context.Context) ServiceStatus {
+	st := ServiceStatus{
+		Platform: "windows",
+		Manager:  "windows-task",
+		UnitPath: windowsTaskName,
+	}
+	schtasksBin, err := ResolveSystemBinary("schtasks")
+	if err != nil {
+		st.Detail = err.Error()
+		return st
+	}
+	if _, qerr := runHidden(ctx, schtasksBin, "/Query", "/TN", windowsTaskName, "/XML"); qerr != nil {
+		st.Installed = false
+		st.Detail = "not installed"
+		return st
+	}
+	st.Installed = true
+	// Query locale-invariant Task Scheduler enum state via PowerShell Get-ScheduledTask (works on all Windows OS locales).
+	if psBin, perr := ResolveSystemBinary("powershell"); perr == nil {
+		psOut, serr := runHidden(ctx, psBin, "-NoProfile", "-NonInteractive", "-Command",
+			fmt.Sprintf("(Get-ScheduledTask -TaskName '%s' -ErrorAction SilentlyContinue).State", windowsTaskName))
+		if serr == nil {
+			state := strings.TrimSpace(psOut)
+			st.Running = strings.EqualFold(state, "Running")
+			if state != "" {
+				st.Detail = fmt.Sprintf("Windows Task Scheduler (%s)", state)
+				return st
+			}
+		}
+	}
+	st.Detail = "registered in Windows Task Scheduler (SYSTEM/highest privileges)"
+	return st
+}
+
+func platformInstallService(ctx context.Context, opts LaunchOptions) error {
+	// Detect if Desktop's NetworkHelperService is already registered in SCM to avoid conflicts.
+	if scBin, err := ResolveSystemBinary("sc"); err == nil {
+		if _, qerr := runHidden(ctx, scBin, "query", "NetworkHelperService"); qerr == nil {
+			return fmt.Errorf("NetworkHelperService (Desktop SYSTEM service) is already installed; uninstall it first to avoid conflicts")
+		}
+	}
+	schtasksBin, err := ResolveSystemBinary("schtasks")
+	if err != nil {
+		return err
+	}
+	tr, err := BuildWindowsTaskAction(opts)
+	if err != nil {
+		return err
+	}
+	out, err := runHidden(ctx, schtasksBin, "/Create", "/F", "/TN", windowsTaskName,
 		"/SC", "ONSTART", "/RU", "SYSTEM", "/RL", "HIGHEST", "/TR", tr)
 	if err != nil {
 		return fmt.Errorf("schtasks create failed (Administrator privileges required): %w (%s)", err, strings.TrimSpace(out))
 	}
-	_, _ = runHidden(ctx, "schtasks", "/Run", "/TN", windowsTaskName)
+	_, _ = runHidden(ctx, schtasksBin, "/Run", "/TN", windowsTaskName)
 	return nil
 }
 
 func platformUninstallService(ctx context.Context) error {
-	_, _ = runHidden(ctx, "schtasks", "/End", "/TN", windowsTaskName)
-	out, err := runHidden(ctx, "schtasks", "/Delete", "/F", "/TN", windowsTaskName)
+	schtasksBin, err := ResolveSystemBinary("schtasks")
+	if err != nil {
+		return err
+	}
+	_, _ = runHidden(ctx, schtasksBin, "/End", "/TN", windowsTaskName)
+	out, err := runHidden(ctx, schtasksBin, "/Delete", "/F", "/TN", windowsTaskName)
 	if err != nil {
 		return fmt.Errorf("schtasks delete failed: %w (%s)", err, strings.TrimSpace(out))
 	}

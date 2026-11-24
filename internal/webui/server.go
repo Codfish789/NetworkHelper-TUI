@@ -6,8 +6,10 @@ import (
 	"crypto/subtle"
 	"embed"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"net/http"
@@ -23,37 +25,132 @@ import (
 //go:embed static/*
 var embeddedStatic embed.FS
 
+const (
+	webUICSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'"
+
+	sseTicketTTL   = 30 * time.Second
+	maxSSETickets  = 64
+	maxConfigBytes = 64 * 1024
+)
+
 // Options configures the built-in WebUI server.
+// By default, Listen is 127.0.0.1:35567, AllowLAN is false, and RequireAuth is false.
 type Options struct {
-	Listen   string
-	AllowLAN bool
-	Client   *client.Client
+	Listen         string
+	AllowLAN       bool
+	RequireAuth    bool
+	Token          string
+	TLSCertFile    string
+	TLSKeyFile     string
+	ConfigPath     string
+	Client         *client.Client
+	ClientProvider func() *client.Client
 }
 
-// Server serves the embedded WebUI SPA and proxies authenticated /api/v1/* calls to NetworkHelper-Core.
+// PublicConfig is the non-secret view of WebUI configuration returned over HTTP.
+type PublicConfig struct {
+	Listen          string `json:"listen"`
+	AllowLAN        bool   `json:"allowLan"`
+	RequireAuth     bool   `json:"requireAuth"`
+	AuthActive      bool   `json:"authActive"`
+	TokenConfigured bool   `json:"tokenConfigured"`
+	TLSCertFile     string `json:"tlsCertFile,omitempty"`
+	TLSKeyFile      string `json:"tlsKeyFile,omitempty"`
+	TLSEnabled      bool   `json:"tlsEnabled"`
+	Persistable     bool   `json:"persistable"`
+	RestartRequired bool   `json:"restartRequired"`
+}
+
+type configPatchRequest struct {
+	Listen      *string `json:"listen,omitempty"`
+	AllowLAN    *bool   `json:"allowLan,omitempty"`
+	RequireAuth *bool   `json:"requireAuth,omitempty"`
+	Token       *string `json:"token,omitempty"`
+	ClearToken  bool    `json:"clearToken,omitempty"`
+	TLSCertFile *string `json:"tlsCertFile,omitempty"`
+	TLSKeyFile  *string `json:"tlsKeyFile,omitempty"`
+}
+
+// Server serves the embedded WebUI SPA and proxies /api/v1/* calls to NetworkHelper-Core.
 type Server struct {
-	mu       sync.Mutex
-	running  bool
-	listen   string
-	url      string
-	token    string
-	allowLAN bool
-	cli      *client.Client
-	httpSrv  *http.Server
-	ln       net.Listener
+	mu           sync.Mutex
+	running      bool
+	savedCfg     Config
+	activeCfg    Config
+	configPath   string
+	url          string
+	sessionToken string
+	cli          *client.Client
+	cliProvider  func() *client.Client
+	httpSrv      *http.Server
+	ln           net.Listener
+
+	ticketMu sync.Mutex
+	tickets  map[string]time.Time
 }
 
 // NewServer creates a stopped built-in WebUI server.
 func NewServer(opts Options) *Server {
-	addr := strings.TrimSpace(opts.Listen)
-	if addr == "" {
-		addr = "127.0.0.1:35567"
-	}
+	cfg := NormalizeConfig(Config{
+		Listen:      opts.Listen,
+		AllowLAN:    opts.AllowLAN,
+		RequireAuth: opts.RequireAuth,
+		Token:       opts.Token,
+		TLSCertFile: opts.TLSCertFile,
+		TLSKeyFile:  opts.TLSKeyFile,
+	})
 	return &Server{
-		listen:   addr,
-		allowLAN: opts.AllowLAN,
-		cli:      opts.Client,
+		savedCfg:    cfg,
+		configPath:  strings.TrimSpace(opts.ConfigPath),
+		cli:         opts.Client,
+		cliProvider: opts.ClientProvider,
+		tickets:     make(map[string]time.Time),
 	}
+}
+
+// Config returns a copy of the saved WebUI configuration.
+func (s *Server) Config() Config {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.savedCfg
+}
+
+// ApplyConfig updates the saved WebUI configuration (and persists it if ConfigPath is set).
+// Changes take effect on the next Start() call.
+func (s *Server) ApplyConfig(cfg Config) error {
+	cfg = NormalizeConfig(cfg)
+	if err := ValidateConfig(cfg); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	configPath := s.configPath
+	s.mu.Unlock()
+
+	if configPath != "" {
+		if err := SaveConfig(configPath, cfg); err != nil {
+			return err
+		}
+	}
+	s.mu.Lock()
+	s.savedCfg = cfg
+	s.mu.Unlock()
+	return nil
+}
+
+// SessionToken returns the active authentication token (empty when auth is disabled).
+func (s *Server) SessionToken() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sessionToken
+}
+
+func (s *Server) currentClient() *client.Client {
+	if s.cliProvider != nil {
+		if c := s.cliProvider(); c != nil {
+			return c
+		}
+	}
+	return s.cli
 }
 
 // Start binds the WebUI listener and begins serving in the background.
@@ -64,27 +161,32 @@ func (s *Server) Start() (string, error) {
 		return s.url, nil
 	}
 
-	host, port, err := net.SplitHostPort(s.listen)
+	cfg := NormalizeConfig(s.savedCfg)
+	if err := ValidateConfig(cfg); err != nil {
+		return "", err
+	}
+
+	token := ""
+	ephemeralToken := false
+	if cfg.RequireAuth {
+		if cfg.Token != "" {
+			token = cfg.Token
+		} else {
+			var rnd [24]byte
+			if _, err := rand.Read(rnd[:]); err != nil {
+				return "", fmt.Errorf("generate WebUI session token: %w", err)
+			}
+			token = hex.EncodeToString(rnd[:])
+			ephemeralToken = true
+		}
+	}
+
+	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
-		return "", fmt.Errorf("invalid WebUI listen address %q: %w", s.listen, err)
-	}
-	if port == "80" || port == "443" {
-		return "", fmt.Errorf("WebUI refuses port %s (reserved for NetworkHelper-Core local proxy)", port)
-	}
-	if !s.allowLAN && !isLoopback(host) {
-		return "", fmt.Errorf("WebUI must bind a loopback address (got %q); use SSH port forwarding instead", host)
+		return "", fmt.Errorf("listen WebUI on %s: %w", cfg.Listen, err)
 	}
 
-	var rnd [24]byte
-	_, _ = rand.Read(rnd[:])
-	token := hex.EncodeToString(rnd[:])
-
-	ln, err := net.Listen("tcp", s.listen)
-	if err != nil {
-		return "", fmt.Errorf("listen WebUI on %s: %w", s.listen, err)
-	}
-
-	handler, err := s.buildHandler(token)
+	handler, err := s.buildHandler(cfg, token)
 	if err != nil {
 		_ = ln.Close()
 		return "", err
@@ -94,14 +196,32 @@ func (s *Server) Start() (string, error) {
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
+
+	tlsEnabled := cfg.TLSCertFile != "" && cfg.TLSKeyFile != ""
+	scheme := "http"
+	if tlsEnabled {
+		scheme = "https"
+	}
+	launchURL := fmt.Sprintf("%s://%s/", scheme, ln.Addr().String())
+	if ephemeralToken {
+		launchURL = fmt.Sprintf("%s://%s/#token=%s", scheme, ln.Addr().String(), token)
+	}
+
 	s.ln = ln
 	s.httpSrv = hs
-	s.token = token
-	s.url = fmt.Sprintf("http://%s/#token=%s", ln.Addr().String(), token)
+	s.activeCfg = cfg
+	s.sessionToken = token
+	s.url = launchURL
 	s.running = true
 
 	go func() {
-		if err := hs.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		var serveErr error
+		if tlsEnabled {
+			serveErr = hs.ServeTLS(ln, cfg.TLSCertFile, cfg.TLSKeyFile)
+		} else {
+			serveErr = hs.Serve(ln)
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			s.mu.Lock()
 			s.running = false
 			s.mu.Unlock()
@@ -120,41 +240,282 @@ func (s *Server) Stop() error {
 	hs := s.httpSrv
 	s.running = false
 	s.url = ""
+	s.sessionToken = ""
 	s.mu.Unlock()
+
+	s.ticketMu.Lock()
+	clear(s.tickets)
+	s.ticketMu.Unlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	return hs.Shutdown(ctx)
 }
 
-// Running reports whether the WebUI server is active and returns its authenticated launch URL.
+// Running reports whether the WebUI server is active and returns its launch URL.
 func (s *Server) Running() (bool, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.running, s.url
 }
 
-func (s *Server) buildHandler(sessionToken string) (http.Handler, error) {
+func (s *Server) publicConfigLocked() PublicConfig {
+	cfg := s.savedCfg
+	restartRequired := s.running && (cfg != s.activeCfg)
+	return PublicConfig{
+		Listen:          cfg.Listen,
+		AllowLAN:        cfg.AllowLAN,
+		RequireAuth:     cfg.RequireAuth,
+		AuthActive:      s.running && s.activeCfg.RequireAuth,
+		TokenConfigured: cfg.Token != "",
+		TLSCertFile:     cfg.TLSCertFile,
+		TLSKeyFile:      cfg.TLSKeyFile,
+		TLSEnabled:      cfg.TLSCertFile != "" && cfg.TLSKeyFile != "",
+		Persistable:     s.configPath != "",
+		RestartRequired: restartRequired,
+	}
+}
+
+func (s *Server) issueSSETicket() (string, error) {
+	var rnd [24]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return "", err
+	}
+	ticket := hex.EncodeToString(rnd[:])
+	now := time.Now()
+
+	s.ticketMu.Lock()
+	defer s.ticketMu.Unlock()
+	for k, exp := range s.tickets {
+		if now.After(exp) {
+			delete(s.tickets, k)
+		}
+	}
+	if len(s.tickets) >= maxSSETickets {
+		// Evict oldest entry to keep map strictly bounded.
+		var oldestKey string
+		var oldestTime time.Time
+		for k, exp := range s.tickets {
+			if oldestKey == "" || exp.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = exp
+			}
+		}
+		if oldestKey != "" {
+			delete(s.tickets, oldestKey)
+		}
+	}
+	s.tickets[ticket] = now.Add(sseTicketTTL)
+	return ticket, nil
+}
+
+func (s *Server) redeemSSETicket(ticket string) bool {
+	ticket = strings.TrimSpace(ticket)
+	if ticket == "" {
+		return false
+	}
+	now := time.Now()
+	s.ticketMu.Lock()
+	defer s.ticketMu.Unlock()
+	exp, ok := s.tickets[ticket]
+	if !ok {
+		return false
+	}
+	delete(s.tickets, ticket)
+	return !now.After(exp)
+}
+
+func (s *Server) buildHandler(activeCfg Config, sessionToken string) (http.Handler, error) {
 	staticSub, err := fs.Sub(embeddedStatic, "static")
 	if err != nil {
 		return nil, err
 	}
 	fileSrv := http.FileServer(http.FS(staticSub))
 
-	target, err := url.Parse(s.cli.BaseURL())
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		setSecurityHeaders(w)
+
+		// DNS rebinding guard: when LAN binding is disabled (default), only allow loopback Host headers.
+		if !activeCfg.AllowLAN {
+			host := r.Host
+			if h, _, herr := net.SplitHostPort(host); herr == nil {
+				host = h
+			}
+			if host != "" && !isLoopback(host) {
+				http.Error(w, "forbidden host", http.StatusForbidden)
+				return
+			}
+		}
+
+		// Built-in WebUI control endpoints (/webui/config, /webui/sse-ticket)
+		if strings.HasPrefix(r.URL.Path, "/webui/") {
+			if !sameHostOrigin(r) {
+				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_ORIGIN", "cross-origin request rejected")
+				return
+			}
+			if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get("X-NH-Control") != "1" {
+				writeJSONError(w, http.StatusForbidden, "MISSING_HEADER", "missing X-NH-Control header")
+				return
+			}
+			switch r.URL.Path {
+			case "/webui/config":
+				s.handleWebUIConfig(w, r, activeCfg.RequireAuth, sessionToken)
+				return
+			case "/webui/sse-ticket":
+				s.handleSSETicket(w, r, activeCfg.RequireAuth, sessionToken)
+				return
+			default:
+				writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "unknown WebUI endpoint")
+				return
+			}
+		}
+
+		// Proxy Control API v1 requests to the currently active NetworkHelper-Core client.
+		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
+			if !sameHostOrigin(r) {
+				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_ORIGIN", "cross-origin request rejected")
+				return
+			}
+			if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get("X-NH-Control") != "1" {
+				writeJSONError(w, http.StatusForbidden, "MISSING_HEADER", "missing X-NH-Control header")
+				return
+			}
+			if activeCfg.RequireAuth && !s.authorizeAPIRequest(r, sessionToken) {
+				writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "WebUI authentication token required")
+				return
+			}
+			s.proxyToCore(w, r)
+			return
+		}
+
+		// Serve embedded SPA static assets.
+		fileSrv.ServeHTTP(w, r)
+	}), nil
+}
+
+func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requireAuth bool, sessionToken string) {
+	switch r.Method {
+	case http.MethodGet:
+		s.mu.Lock()
+		pub := s.publicConfigLocked()
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, pub)
+
+	case http.MethodPatch:
+		if requireAuth && !validBearerToken(r, sessionToken) {
+			writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "WebUI authentication token required")
+			return
+		}
+		var patch configPatchRequest
+		dec := json.NewDecoder(io.LimitReader(r.Body, maxConfigBytes))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&patch); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+			return
+		}
+
+		s.mu.Lock()
+		next := s.savedCfg
+		configPath := s.configPath
+		s.mu.Unlock()
+
+		if patch.Listen != nil {
+			next.Listen = strings.TrimSpace(*patch.Listen)
+		}
+		if patch.AllowLAN != nil {
+			next.AllowLAN = *patch.AllowLAN
+		}
+		if patch.RequireAuth != nil {
+			next.RequireAuth = *patch.RequireAuth
+		}
+		if patch.ClearToken {
+			next.Token = ""
+		} else if patch.Token != nil {
+			next.Token = strings.TrimSpace(*patch.Token)
+		}
+		if patch.TLSCertFile != nil {
+			next.TLSCertFile = strings.TrimSpace(*patch.TLSCertFile)
+		}
+		if patch.TLSKeyFile != nil {
+			next.TLSKeyFile = strings.TrimSpace(*patch.TLSKeyFile)
+		}
+
+		next = NormalizeConfig(next)
+		if err := ValidateConfig(next); err != nil {
+			writeJSONError(w, http.StatusBadRequest, "INVALID_CONFIG", err.Error())
+			return
+		}
+		if configPath != "" {
+			if err := SaveConfig(configPath, next); err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "SAVE_FAILED", err.Error())
+				return
+			}
+		}
+
+		s.mu.Lock()
+		s.savedCfg = next
+		pub := s.publicConfigLocked()
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, pub)
+
+	default:
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "use GET or PATCH")
+	}
+}
+
+func (s *Server) handleSSETicket(w http.ResponseWriter, r *http.Request, requireAuth bool, sessionToken string) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "use POST")
+		return
+	}
+	if requireAuth && !validBearerToken(r, sessionToken) {
+		writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "WebUI authentication token required")
+		return
+	}
+	ticket, err := s.issueSSETicket()
 	if err != nil {
-		return nil, fmt.Errorf("parse core base URL: %w", err)
+		writeJSONError(w, http.StatusInternalServerError, "TICKET_ERROR", "failed to issue SSE ticket")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ticket":       ticket,
+		"expiresInSec": int(sseTicketTTL.Seconds()),
+	})
+}
+
+func (s *Server) authorizeAPIRequest(r *http.Request, expected string) bool {
+	if validBearerToken(r, expected) {
+		return true
+	}
+	if r.URL.Path == "/api/v1/events" && r.Method == http.MethodGet {
+		if ticket := strings.TrimSpace(r.URL.Query().Get("ticket")); ticket != "" {
+			return s.redeemSSETicket(ticket)
+		}
+	}
+	return false
+}
+
+func (s *Server) proxyToCore(w http.ResponseWriter, r *http.Request) {
+	cli := s.currentClient()
+	if cli == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "CORE_UNAVAILABLE", "NetworkHelper-Core client is not configured")
+		return
+	}
+	target, err := url.Parse(cli.BaseURL())
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "BAD_CORE_URL", err.Error())
+		return
 	}
 	rp := httputil.NewSingleHostReverseProxy(target)
-	rp.Transport = s.cli.Transport()
-	rp.FlushInterval = -1 // Immediate flush for SSE streams!
+	rp.Transport = cli.Transport()
+	rp.FlushInterval = -1 // Immediate flush for SSE streams
 	origDirector := rp.Director
-	coreSecret := s.cli.Secret()
+	coreSecret := cli.Secret()
 	rp.Director = func(req *http.Request) {
 		origDirector(req)
-		// Strip WebUI session query token and inject Core's actual Bearer secret server-side.
 		q := req.URL.Query()
 		q.Del("token")
+		q.Del("ticket")
 		req.URL.RawQuery = q.Encode()
 		req.Header.Del("Origin")
 		req.Header.Del("Referer")
@@ -167,65 +528,64 @@ func (s *Server) buildHandler(sessionToken string) (http.Handler, error) {
 			req.Header.Set("X-NH-Control", "1")
 		}
 	}
-
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// DNS rebinding guard
-		if !s.allowLAN {
-			host := r.Host
-			if h, _, herr := net.SplitHostPort(host); herr == nil {
-				host = h
-			}
-			if host != "" && !isLoopback(host) {
-				http.Error(w, "forbidden host", http.StatusForbidden)
-				return
-			}
-		}
-
-		// Proxy Control API v1 requests after authenticating WebUI session token.
-		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
-			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-				if u, uerr := url.Parse(origin); uerr != nil || (!s.allowLAN && !isLoopback(u.Hostname())) {
-					http.Error(w, "cross-origin rejected", http.StatusForbidden)
-					return
-				}
-			}
-			if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get("X-NH-Control") != "1" {
-				http.Error(w, "missing X-NH-Control header", http.StatusForbidden)
-				return
-			}
-			if !validSessionToken(r, sessionToken) {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusUnauthorized)
-				_, _ = w.Write([]byte(`{"error":{"code":"UNAUTHORIZED","message":"WebUI session token required (open launch URL with #token=...)"}}`))
-				return
-			}
-			rp.ServeHTTP(w, r)
-			return
-		}
-
-		// Serve static SPA assets without exposing secrets.
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "no-referrer")
-		fileSrv.ServeHTTP(w, r)
-	}), nil
+	rp.ErrorHandler = func(rw http.ResponseWriter, _ *http.Request, perr error) {
+		writeJSONError(rw, http.StatusBadGateway, "CORE_UNREACHABLE", perr.Error())
+	}
+	rp.ServeHTTP(w, r)
 }
 
-func validSessionToken(r *http.Request, expected string) bool {
+func setSecurityHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Content-Security-Policy", webUICSP)
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("X-Frame-Options", "DENY")
+	h.Set("Referrer-Policy", "no-referrer")
+}
+
+// sameHostOrigin rejects any request carrying an Origin header whose host:port does not exactly match r.Host.
+func sameHostOrigin(r *http.Request) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	if u.Host == "" || r.Host == "" {
+		return false
+	}
+	return strings.EqualFold(u.Host, r.Host)
+}
+
+func validBearerToken(r *http.Request, expected string) bool {
+	if expected == "" {
+		return false
+	}
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
-	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
-		tok := strings.TrimSpace(auth[7:])
-		if subtle.ConstantTimeCompare([]byte(tok), []byte(expected)) == 1 {
-			return true
-		}
+	if !strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+		return false
 	}
-	if r.URL.Path == "/api/v1/events" && r.Method == http.MethodGet {
-		tok := strings.TrimSpace(r.URL.Query().Get("token"))
-		if tok != "" && subtle.ConstantTimeCompare([]byte(tok), []byte(expected)) == 1 {
-			return true
-		}
-	}
-	return false
+	tok := strings.TrimSpace(auth[7:])
+	return subtle.ConstantTimeCompare([]byte(tok), []byte(expected)) == 1
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeJSONError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]any{
+		"error": map[string]any{
+			"code":    code,
+			"message": msg,
+		},
+	})
 }
 
 func isLoopback(host string) bool {

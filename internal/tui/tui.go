@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Codfish789/NetworkHelper-TUI/internal/buildinfo"
@@ -22,6 +24,7 @@ import (
 type App struct {
 	in          *bufio.Scanner
 	out         io.Writer
+	cliMu       sync.RWMutex
 	cli         *client.Client
 	web         *webui.Server
 	lang        i18n.Lang
@@ -32,13 +35,15 @@ type App struct {
 
 // Options configures an interactive TUI session.
 type Options struct {
-	In          io.Reader
-	Out         io.Writer
-	Client      *client.Client
-	Lang        i18n.Lang
-	CoreBinary  string
-	DataDir     string
-	WebUIListen string
+	In              io.Reader
+	Out             io.Writer
+	Client          *client.Client
+	Lang            i18n.Lang
+	CoreBinary      string
+	DataDir         string
+	WebUIListen     string
+	WebUIConfig     *webui.Config
+	WebUIConfigPath string
 }
 
 // New constructs an interactive TUI App.
@@ -51,20 +56,53 @@ func New(opts Options) *App {
 	if out == nil {
 		out = os.Stdout
 	}
-	webListen := opts.WebUIListen
-	if webListen == "" {
-		webListen = "127.0.0.1:35567"
+	sc := bufio.NewScanner(in)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+
+	webCfg := webui.DefaultConfig()
+	if opts.WebUIConfig != nil {
+		webCfg = webui.NormalizeConfig(*opts.WebUIConfig)
+	} else if strings.TrimSpace(opts.WebUIListen) != "" {
+		webCfg.Listen = strings.TrimSpace(opts.WebUIListen)
 	}
-	return &App{
-		in:          bufio.NewScanner(in),
+	webCfgPath := strings.TrimSpace(opts.WebUIConfigPath)
+	if webCfgPath == "" && strings.TrimSpace(opts.DataDir) != "" {
+		webCfgPath = filepath.Join(opts.DataDir, "webui.json")
+	}
+
+	app := &App{
+		in:          sc,
 		out:         out,
 		cli:         opts.Client,
-		web:         webui.NewServer(webui.Options{Listen: webListen, Client: opts.Client}),
 		lang:        opts.Lang,
 		coreBin:     opts.CoreBinary,
 		dataDir:     opts.DataDir,
-		webuiListen: webListen,
+		webuiListen: webCfg.Listen,
 	}
+	app.web = webui.NewServer(webui.Options{
+		Listen:         webCfg.Listen,
+		AllowLAN:       webCfg.AllowLAN,
+		RequireAuth:    webCfg.RequireAuth,
+		Token:          webCfg.Token,
+		TLSCertFile:    webCfg.TLSCertFile,
+		TLSKeyFile:     webCfg.TLSKeyFile,
+		ConfigPath:     webCfgPath,
+		Client:         opts.Client,
+		ClientProvider: app.currentClient,
+	})
+	return app
+}
+
+func (a *App) currentClient() *client.Client {
+	a.cliMu.RLock()
+	defer a.cliMu.RUnlock()
+	return a.cli
+}
+
+func (a *App) setClient(c *client.Client) {
+	a.cliMu.Lock()
+	a.cli = c
+	a.cliMu.Unlock()
 }
 
 // Run executes the main TUI menu loop until the user quits or input reaches EOF.
@@ -75,7 +113,7 @@ func (a *App) Run(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		snap, err := a.cli.Snapshot(ctx)
+		snap, err := a.currentClient().Snapshot(ctx)
 		a.renderDashboard(snap, err)
 
 		choice, ok := a.prompt(i18n.T(a.lang, "prompt_choice"))
@@ -117,9 +155,9 @@ func (a *App) Run(ctx context.Context) error {
 			a.menuWebUI()
 		case "g":
 			a.lang = i18n.Next(a.lang)
-			a.cli.SetLanguage(string(a.lang))
+			a.currentClient().SetLanguage(string(a.lang))
 			if snap.ConfigVersion > 0 {
-				_, _ = a.cli.PatchConfig(ctx, map[string]any{
+				_, _ = a.currentClient().PatchConfig(ctx, map[string]any{
 					"expectedVersion": snap.ConfigVersion,
 					"language":        string(a.lang),
 				})
@@ -142,7 +180,7 @@ func (a *App) renderDashboard(snap client.Snapshot, err error) {
 	fmt.Fprintf(a.out, "\n%s\n  %s %s\n%s\n", line, i18n.T(a.lang, "title"), buildinfo.Version, line)
 
 	if err != nil {
-		fmt.Fprintf(a.out, "  %-16s: %s (%s)\n", i18n.T(a.lang, "core_status"), i18n.T(a.lang, "disconnected"), a.cli.EndpointSummary())
+		fmt.Fprintf(a.out, "  %-16s: %s (%s)\n", i18n.T(a.lang, "core_status"), i18n.T(a.lang, "disconnected"), a.currentClient().EndpointSummary())
 		fmt.Fprintf(a.out, "  Hint            : %s\n", i18n.T(a.lang, "no_core_hint"))
 	} else {
 		enabled := 0
@@ -195,7 +233,7 @@ func (a *App) renderDashboard(snap client.Snapshot, err error) {
 
 func (a *App) menuRules(ctx context.Context) {
 	for {
-		resp, err := a.cli.ListRules(ctx)
+		resp, err := a.currentClient().ListRules(ctx)
 		if err != nil {
 			fmt.Fprintf(a.out, "Error listing rules: %v\n", err)
 			return
@@ -216,7 +254,7 @@ func (a *App) menuRules(ctx context.Context) {
 		if idx, err := strconv.Atoi(cmd); err == nil && idx >= 1 && idx <= len(resp.Rules) {
 			r := resp.Rules[idx-1]
 			next := !r.Enabled
-			if _, err := a.cli.PatchRule(ctx, r.ID, client.RulePatch{Enabled: &next}); err != nil {
+			if _, err := a.currentClient().PatchRule(ctx, r.ID, client.RulePatch{Enabled: &next}); err != nil {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "rules_toggle_ok", r.ID, next))
@@ -241,7 +279,7 @@ func (a *App) menuRules(ctx context.Context) {
 				continue
 			}
 			en := strings.EqualFold(parts[1], "on") || parts[1] == "1" || strings.EqualFold(parts[1], "true")
-			res, err := a.cli.ToggleGroup(ctx, resp.Groups[gi-1].Name, en)
+			res, err := a.currentClient().ToggleGroup(ctx, resp.Groups[gi-1].Name, en)
 			if err != nil {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
@@ -261,7 +299,7 @@ func (a *App) menuRules(ctx context.Context) {
 					doms = append(doms, t)
 				}
 			}
-			if _, err := a.cli.UpsertRule(ctx, client.Rule{
+			if _, err := a.currentClient().UpsertRule(ctx, client.Rule{
 				ID: id, Name: name, Group: group, Enabled: true, Domains: doms,
 			}); err != nil {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
@@ -273,7 +311,7 @@ func (a *App) menuRules(ctx context.Context) {
 			if id == "" {
 				continue
 			}
-			if _, err := a.cli.DeleteRule(ctx, id); err != nil {
+			if _, err := a.currentClient().DeleteRule(ctx, id); err != nil {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "rules_deleted", id))
@@ -286,14 +324,14 @@ func (a *App) menuRules(ctx context.Context) {
 			var res client.RuleImportResponse
 			var ierr error
 			if strings.HasPrefix(src, "http://") || strings.HasPrefix(src, "https://") {
-				res, ierr = a.cli.ImportRules(ctx, "", src)
+				res, ierr = a.currentClient().ImportRules(ctx, "", src)
 			} else {
 				raw, rerr := os.ReadFile(src)
 				if rerr != nil {
 					fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", rerr))
 					continue
 				}
-				res, ierr = a.cli.ImportRules(ctx, string(raw), "")
+				res, ierr = a.currentClient().ImportRules(ctx, string(raw), "")
 			}
 			if ierr != nil {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", ierr))
@@ -313,16 +351,16 @@ func (a *App) runProbeOrPreview(ctx context.Context, withPreview bool) {
 	var job client.JobSnapshot
 	var err error
 	if withPreview {
-		job, err = a.cli.StartPreview(ctx, nil, fresh, withSpeed)
+		job, err = a.currentClient().StartPreview(ctx, nil, fresh, withSpeed)
 	} else {
-		job, err = a.cli.StartProbe(ctx, nil, fresh, withSpeed)
+		job, err = a.currentClient().StartProbe(ctx, nil, fresh, withSpeed)
 	}
 	if err != nil {
 		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
 	}
 	fmt.Fprintln(a.out, i18n.T(a.lang, "probe_started", job.Kind, job.JobID))
-	final, err := a.cli.WaitJob(ctx, job.JobID, func(s client.JobSnapshot) {
+	final, err := a.currentClient().WaitJob(ctx, job.JobID, func(s client.JobSnapshot) {
 		fmt.Fprintf(a.out, "  [%s] %d/%d %s\n", s.Phase, s.Done, s.Total, s.Message)
 	})
 	if err != nil {
@@ -353,7 +391,7 @@ func (a *App) runProbeOrPreview(ctx context.Context, withPreview bool) {
 	}
 	confirm, _ := a.prompt(i18n.T(a.lang, "confirm_commit"))
 	if strings.EqualFold(confirm, "y") {
-		out, err := a.cli.CommitPreview(ctx, plan.PlanID)
+		out, err := a.currentClient().CommitPreview(ctx, plan.PlanID)
 		if err != nil {
 			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		} else {
@@ -363,7 +401,7 @@ func (a *App) runProbeOrPreview(ctx context.Context, withPreview bool) {
 }
 
 func (a *App) showLastResults(ctx context.Context) {
-	snap, err := a.cli.Snapshot(ctx)
+	snap, err := a.currentClient().Snapshot(ctx)
 	if err != nil {
 		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
@@ -376,7 +414,7 @@ func (a *App) showLastResults(ctx context.Context) {
 }
 
 func (a *App) menuScheduler(ctx context.Context) {
-	snap, err := a.cli.Snapshot(ctx)
+	snap, err := a.currentClient().Snapshot(ctx)
 	if err != nil {
 		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
@@ -390,13 +428,13 @@ func (a *App) menuScheduler(ctx context.Context) {
 	}
 	switch c {
 	case "1":
-		if _, err := a.cli.SchedulerStart(ctx, nil, nil); err != nil {
+		if _, err := a.currentClient().SchedulerStart(ctx, nil, nil); err != nil {
 			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		} else {
 			fmt.Fprintln(a.out, i18n.T(a.lang, "scheduler_started"))
 		}
 	case "2":
-		if _, err := a.cli.SchedulerStop(ctx); err != nil {
+		if _, err := a.currentClient().SchedulerStop(ctx); err != nil {
 			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		} else {
 			fmt.Fprintln(a.out, i18n.T(a.lang, "scheduler_stopped"))
@@ -409,12 +447,12 @@ func (a *App) runResolverBench(ctx context.Context) {
 	if dom == "" {
 		dom = "store.steampowered.com"
 	}
-	job, err := a.cli.StartResolverBench(ctx, dom)
+	job, err := a.currentClient().StartResolverBench(ctx, dom)
 	if err != nil {
 		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
 	}
-	final, err := a.cli.WaitJob(ctx, job.JobID, nil)
+	final, err := a.currentClient().WaitJob(ctx, job.JobID, nil)
 	if err != nil {
 		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
@@ -433,12 +471,12 @@ func (a *App) runResolverBench(ctx context.Context) {
 }
 
 func (a *App) runHealthCheck(ctx context.Context) {
-	job, err := a.cli.StartHealthCheck(ctx)
+	job, err := a.currentClient().StartHealthCheck(ctx)
 	if err != nil {
 		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
 	}
-	final, err := a.cli.WaitJob(ctx, job.JobID, nil)
+	final, err := a.currentClient().WaitJob(ctx, job.JobID, nil)
 	if err != nil {
 		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
@@ -462,8 +500,36 @@ func (a *App) menuRestore(ctx context.Context) {
 	if !ok {
 		return
 	}
-	if c == "1" || c == "2" {
-		out, err := a.cli.RestoreHosts(ctx, c == "2")
+	switch c {
+	case "1", "2":
+		out, err := a.currentClient().RestoreHosts(ctx, c == "2")
+		if err != nil {
+			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
+		} else {
+			fmt.Fprintln(a.out, i18n.T(a.lang, "restore_done", out.Flush.Status))
+		}
+	case "3":
+		backups, err := a.currentClient().HostsBackups(ctx)
+		if err != nil {
+			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
+			return
+		}
+		if len(backups) == 0 {
+			fmt.Fprintln(a.out, i18n.T(a.lang, "backups_empty"))
+			return
+		}
+		for i, b := range backups {
+			fmt.Fprintf(a.out, "  %2d) %-28s %6d B  %s\n", i+1, b.ID, b.SizeBytes, b.CreatedAt.Format(time.RFC3339))
+		}
+		pick, ok := a.prompt(i18n.T(a.lang, "backups_pick_prompt"))
+		if !ok || pick == "" {
+			return
+		}
+		id := pick
+		if idx, err := strconv.Atoi(pick); err == nil && idx >= 1 && idx <= len(backups) {
+			id = backups[idx-1].ID
+		}
+		out, err := a.currentClient().RestoreBackupByID(ctx, id)
 		if err != nil {
 			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		} else {
@@ -473,7 +539,7 @@ func (a *App) menuRestore(ctx context.Context) {
 }
 
 func (a *App) menuProxyAndCA(ctx context.Context) {
-	snap, err := a.cli.Snapshot(ctx)
+	snap, err := a.currentClient().Snapshot(ctx)
 	if err != nil {
 		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
@@ -489,21 +555,21 @@ func (a *App) menuProxyAndCA(ctx context.Context) {
 	}
 	switch c {
 	case "1":
-		_, err = a.cli.ProxyStart(ctx)
+		_, err = a.currentClient().ProxyStart(ctx)
 	case "2":
-		_, err = a.cli.ProxyStop(ctx)
+		_, err = a.currentClient().ProxyStop(ctx)
 	case "3":
-		_, err = a.cli.ProxyRestart(ctx)
+		_, err = a.currentClient().ProxyRestart(ctx)
 	case "4":
-		_, err = a.cli.CAInit(ctx)
+		_, err = a.currentClient().CAInit(ctx)
 	case "5":
-		_, err = a.cli.CAInstall(ctx)
+		_, err = a.currentClient().CAInstall(ctx)
 	case "6":
-		_, err = a.cli.CARemove(ctx)
+		_, err = a.currentClient().CARemove(ctx)
 	case "7":
-		_, err = a.cli.RedirectInstall(ctx)
+		_, err = a.currentClient().RedirectInstall(ctx)
 	case "8":
-		_, err = a.cli.RedirectRemove(ctx)
+		_, err = a.currentClient().RedirectRemove(ctx)
 	default:
 		return
 	}
@@ -531,10 +597,10 @@ func (a *App) menuCoreAndService(ctx context.Context) {
 			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		} else {
 			fmt.Fprintln(a.out, i18n.T(a.lang, "core_started", pid))
-			a.cli = client.New(client.Config{DataDir: a.dataDir, Language: string(a.lang)})
+			a.setClient(client.New(client.Config{DataDir: a.dataDir, Language: string(a.lang)}))
 		}
 	case "2":
-		if err := a.cli.ShutdownCore(ctx); err != nil {
+		if err := a.currentClient().ShutdownCore(ctx); err != nil {
 			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		} else {
 			fmt.Fprintln(a.out, i18n.T(a.lang, "core_stopped"))
@@ -556,7 +622,7 @@ func (a *App) menuCoreAndService(ctx context.Context) {
 }
 
 func (a *App) showDoctor(ctx context.Context) {
-	rep, err := a.cli.Doctor(ctx)
+	rep, err := a.currentClient().Doctor(ctx)
 	if err != nil {
 		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
@@ -571,7 +637,7 @@ func (a *App) showDoctor(ctx context.Context) {
 }
 
 func (a *App) showLogs(ctx context.Context) {
-	list, err := a.cli.Logs(ctx, "", 30)
+	list, err := a.currentClient().Logs(ctx, "", 30)
 	if err != nil {
 		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
@@ -583,7 +649,7 @@ func (a *App) showLogs(ctx context.Context) {
 }
 
 func (a *App) menuModes(ctx context.Context) {
-	snap, err := a.cli.Snapshot(ctx)
+	snap, err := a.currentClient().Snapshot(ctx)
 	if err != nil {
 		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
@@ -614,7 +680,7 @@ func (a *App) menuModes(ctx context.Context) {
 	default:
 		return
 	}
-	if _, err := a.cli.PatchConfig(ctx, map[string]any{
+	if _, err := a.currentClient().PatchConfig(ctx, map[string]any{
 		"expectedVersion": snap.ConfigVersion,
 		"hostsOptimize":   ho,
 		"sniGuard":        sg,
@@ -641,7 +707,7 @@ func onOff(v bool) string {
 
 func (a *App) menuSubscriptions(ctx context.Context) {
 	for {
-		resp, err := a.cli.ListSubscriptions(ctx)
+		resp, err := a.currentClient().ListSubscriptions(ctx)
 		if err != nil {
 			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			return
@@ -667,7 +733,7 @@ func (a *App) menuSubscriptions(ctx context.Context) {
 		if idx, err := strconv.Atoi(cmd); err == nil && idx >= 1 && idx <= len(resp.Subscriptions) {
 			s := resp.Subscriptions[idx-1]
 			next := !s.Enabled
-			if _, err := a.cli.PatchSubscription(ctx, s.ID, client.SubscriptionPatch{Enabled: &next}); err != nil {
+			if _, err := a.currentClient().PatchSubscription(ctx, s.ID, client.SubscriptionPatch{Enabled: &next}); err != nil {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "op_succeeded"))
@@ -692,7 +758,7 @@ func (a *App) menuSubscriptions(ctx context.Context) {
 				}
 			}
 			autoApply := !strings.EqualFold(autoStr, "n")
-			if _, err := a.cli.UpsertSubscription(ctx, client.Subscription{
+			if _, err := a.currentClient().UpsertSubscription(ctx, client.Subscription{
 				ID: id, Name: name, URL: rawURL, Enabled: true,
 				UpdateIntervalSec: interval, AutoApply: autoApply, GroupPrefix: prefix,
 			}); err != nil {
@@ -707,7 +773,7 @@ func (a *App) menuSubscriptions(ctx context.Context) {
 			}
 			forceStr, _ := a.prompt(i18n.T(a.lang, "subs_sync_force"))
 			applyStr, _ := a.prompt(i18n.T(a.lang, "subs_sync_apply"))
-			res, err := a.cli.SyncSubscription(ctx, id, client.SubscriptionSyncRequest{
+			res, err := a.currentClient().SyncSubscription(ctx, id, client.SubscriptionSyncRequest{
 				Force: strings.EqualFold(forceStr, "y"),
 				Apply: strings.EqualFold(applyStr, "y"),
 			})
@@ -718,7 +784,7 @@ func (a *App) menuSubscriptions(ctx context.Context) {
 					res.SubscriptionID, res.Changed, res.NotModified, res.RuleCount, res.Applied, res.Error)
 			}
 		case "x":
-			results, err := a.cli.SyncAllSubscriptions(ctx, client.SubscriptionSyncRequest{})
+			results, err := a.currentClient().SyncAllSubscriptions(ctx, client.SubscriptionSyncRequest{})
 			if err != nil {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
@@ -727,13 +793,26 @@ func (a *App) menuSubscriptions(ctx context.Context) {
 						truncate(r.SubscriptionID, 18), r.Changed, r.RuleCount, r.Applied, r.Error)
 				}
 			}
+		case "p":
+			id, _ := a.prompt(i18n.T(a.lang, "subs_sync_id"))
+			if id == "" {
+				continue
+			}
+			prev, err := a.currentClient().PreviewSubscription(ctx, id)
+			if err != nil {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
+			} else {
+				fmt.Fprintf(a.out, "%s: sha256=%s incoming=%d (+%d ~%d -%d)\n",
+					prev.SubscriptionID, truncate(prev.SHA256, 16), prev.IncomingRules,
+					len(prev.AddedIDs), len(prev.UpdatedIDs), len(prev.RemovedIDs))
+			}
 		case "d":
 			id, _ := a.prompt(i18n.T(a.lang, "subs_del_id"))
 			if id == "" {
 				continue
 			}
 			keepStr, _ := a.prompt(i18n.T(a.lang, "subs_del_keep"))
-			if _, err := a.cli.DeleteSubscription(ctx, id, !strings.EqualFold(keepStr, "y")); err != nil {
+			if _, err := a.currentClient().DeleteSubscription(ctx, id, !strings.EqualFold(keepStr, "y")); err != nil {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "subs_deleted", id))
@@ -744,7 +823,7 @@ func (a *App) menuSubscriptions(ctx context.Context) {
 
 func (a *App) menuIPAutoUpdate(ctx context.Context) {
 	for {
-		snap, err := a.cli.Snapshot(ctx)
+		snap, err := a.currentClient().Snapshot(ctx)
 		if err != nil {
 			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			return
@@ -821,7 +900,7 @@ func (a *App) menuIPAutoUpdate(ctx context.Context) {
 				}
 				next.CustomFeedURLs = urls
 			}
-			if _, err := a.cli.PatchConfig(ctx, map[string]any{
+			if _, err := a.currentClient().PatchConfig(ctx, map[string]any{
 				"expectedVersion": snap.ConfigVersion,
 				"ipAutoUpdate":    next,
 			}); err != nil {
@@ -830,20 +909,20 @@ func (a *App) menuIPAutoUpdate(ctx context.Context) {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "ipup_saved"))
 			}
 		case "2":
-			res, err := a.cli.IPAutoUpdateRunNow(ctx)
+			res, err := a.currentClient().IPAutoUpdateRunNow(ctx)
 			if err != nil {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
 				fmt.Fprintf(a.out, "#%d (pool=%d, err=%q)\n", res.TotalAttempts, res.LastPoolSize, res.LastError)
 			}
 		case "3":
-			if _, err := a.cli.IPAutoUpdateStart(ctx); err != nil {
+			if _, err := a.currentClient().IPAutoUpdateStart(ctx); err != nil {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "ipup_started"))
 			}
 		case "4":
-			if _, err := a.cli.IPAutoUpdateStop(ctx); err != nil {
+			if _, err := a.currentClient().IPAutoUpdateStop(ctx); err != nil {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "ipup_stopped"))
@@ -854,26 +933,67 @@ func (a *App) menuIPAutoUpdate(ctx context.Context) {
 
 func (a *App) menuWebUI() {
 	on, u := a.web.Running()
+	cfg := a.web.Config()
 	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "webui_header", on))
+	fmt.Fprintf(a.out, "  Listen : %s (allowLAN=%v, auth=%v, tokenSet=%v)\n",
+		cfg.Listen, cfg.AllowLAN, cfg.RequireAuth, cfg.Token != "")
 	if on {
-		fmt.Fprintf(a.out, "  URL: %s\n", u)
+		fmt.Fprintf(a.out, "  URL    : %s\n", u)
 		fmt.Fprintln(a.out, i18n.T(a.lang, "webui_stop_menu"))
 		c, _ := a.prompt("webui> ")
-		if c == "1" {
+		switch c {
+		case "1":
 			_ = a.web.Stop()
 			fmt.Fprintln(a.out, i18n.T(a.lang, "webui_stopped"))
+		case "2":
+			a.configureWebUI(cfg, true)
 		}
 		return
 	}
 	fmt.Fprintln(a.out, i18n.T(a.lang, "webui_start_menu"))
 	c, _ := a.prompt("webui> ")
-	if c == "1" {
+	switch c {
+	case "1":
 		launchURL, err := a.web.Start()
 		if err != nil {
 			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			return
 		}
 		fmt.Fprintln(a.out, i18n.T(a.lang, "webui_started", launchURL))
+	case "2":
+		a.configureWebUI(cfg, false)
+	}
+}
+
+func (a *App) configureWebUI(cur webui.Config, running bool) {
+	listenStr, _ := a.prompt(fmt.Sprintf("Listen address [%s]: ", cur.Listen))
+	lanStr, _ := a.prompt(fmt.Sprintf("Allow LAN bind [%v] (true/false): ", cur.AllowLAN))
+	authStr, _ := a.prompt(fmt.Sprintf("Require token auth [%v] (true/false): ", cur.RequireAuth))
+	tokStr, _ := a.prompt("Custom static token (blank=keep, '-'=clear/ephemeral): ")
+
+	next := cur
+	if listenStr != "" {
+		next.Listen = listenStr
+	}
+	if lanStr != "" {
+		next.AllowLAN = strings.EqualFold(lanStr, "true") || lanStr == "1" || strings.EqualFold(lanStr, "y")
+	}
+	if authStr != "" {
+		next.RequireAuth = strings.EqualFold(authStr, "true") || authStr == "1" || strings.EqualFold(authStr, "y")
+	}
+	if tokStr == "-" {
+		next.Token = ""
+	} else if tokStr != "" {
+		next.Token = tokStr
+	}
+	if err := a.web.ApplyConfig(next); err != nil {
+		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
+		return
+	}
+	a.webuiListen = next.Listen
+	fmt.Fprintln(a.out, i18n.T(a.lang, "webui_cfg_saved"))
+	if running {
+		fmt.Fprintln(a.out, i18n.T(a.lang, "webui_restart_hint"))
 	}
 }
 

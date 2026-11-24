@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -20,19 +21,34 @@ import (
 )
 
 type globalOpts struct {
-	coreURL     string
-	coreIPC     string
-	secret      string
-	dataDir     string
-	coreBin     string
-	lang        string
-	asJSON      bool
-	webuiListen string
-	allowLAN    bool
+	coreURL        string
+	coreIPC        string
+	secretFile     string
+	dataDir        string
+	coreBin        string
+	lang           string
+	asJSON         bool
+	webuiListen    string
+	allowLAN       bool
+	webuiAuth      bool
+	webuiTokenFile string
+	webuiTLSCert   string
+	webuiTLSKey    string
 }
 
 func main() {
 	os.Exit(run(os.Args[1:]))
+}
+
+func readSecretFromFileOrEnv(path, envName string) (string, error) {
+	if p := strings.TrimSpace(path); p != "" {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return "", fmt.Errorf("read secret file %s: %w", p, err)
+		}
+		return strings.TrimSpace(string(raw)), nil
+	}
+	return strings.TrimSpace(os.Getenv(envName)), nil
 }
 
 func run(args []string) int {
@@ -41,15 +57,63 @@ func run(args []string) int {
 	fs := flag.NewFlagSet("nhctl", flag.ContinueOnError)
 	fs.StringVar(&g.coreURL, "core-url", os.Getenv("NETWORKHELPER_CORE_URL"), "NetworkHelper-Core HTTP URL")
 	fs.StringVar(&g.coreIPC, "core-ipc", os.Getenv("NETWORKHELPER_CORE_IPC"), "NetworkHelper-Core Unix socket or Named Pipe path")
-	fs.StringVar(&g.secret, "secret", os.Getenv("NETWORKHELPER_SECRET"), "NetworkHelper-Core Bearer secret")
-	fs.StringVar(&g.dataDir, "data-dir", coremgr.DefaultDataDir(), "Core data directory for endpoint auto-discovery")
+	fs.StringVar(&g.secretFile, "secret-file", "", "Read Core Control API Bearer secret from file (or set NETWORKHELPER_SECRET)")
+	fs.StringVar(&g.dataDir, "data-dir", coremgr.DefaultDataDir(), "Core data directory for endpoint discovery & WebUI config")
 	fs.StringVar(&g.coreBin, "core-bin", "", "Path to networkhelper-core binary")
 	fs.StringVar(&g.lang, "lang", "auto", "UI language: auto | en-US | zh-CN | zh-TW | ja-JP")
 	fs.BoolVar(&g.asJSON, "json", false, "Emit machine-readable JSON output")
-	fs.StringVar(&g.webuiListen, "webui-listen", "127.0.0.1:35567", "Built-in WebUI listen address")
-	fs.BoolVar(&g.allowLAN, "allow-lan", false, "Allow binding WebUI to non-loopback address (not recommended; prefer SSH tunnel)")
+	fs.StringVar(&g.webuiListen, "webui-listen", webui.DefaultListen, "Built-in WebUI listen address")
+	fs.BoolVar(&g.allowLAN, "allow-lan", false, "Allow binding WebUI to non-loopback addresses (default false)")
+	fs.BoolVar(&g.webuiAuth, "webui-auth", false, "Require Bearer token authentication for WebUI (default false)")
+	fs.StringVar(&g.webuiTokenFile, "webui-token-file", "", "Read custom static WebUI token from file (or set NETWORKHELPER_WEBUI_TOKEN)")
+	fs.StringVar(&g.webuiTLSCert, "webui-tls-cert", "", "Optional TLS certificate PEM file for WebUI HTTPS")
+	fs.StringVar(&g.webuiTLSKey, "webui-tls-key", "", "Optional TLS private key PEM file for WebUI HTTPS")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+
+	seen := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { seen[f.Name] = true })
+
+	coreSecret, err := readSecretFromFileOrEnv(g.secretFile, "NETWORKHELPER_SECRET")
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		return 2
+	}
+
+	webCfgPath := ""
+	if strings.TrimSpace(g.dataDir) != "" {
+		webCfgPath = filepath.Join(g.dataDir, "webui.json")
+	}
+	webCfg, err := webui.LoadConfig(webCfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warning: ignoring invalid WebUI config (%v); using defaults\n", err)
+		webCfg = webui.DefaultConfig()
+	}
+	if seen["webui-listen"] {
+		webCfg.Listen = g.webuiListen
+	}
+	if seen["allow-lan"] {
+		webCfg.AllowLAN = g.allowLAN
+	}
+	if seen["webui-auth"] {
+		webCfg.RequireAuth = g.webuiAuth
+	}
+	if seen["webui-tls-cert"] {
+		webCfg.TLSCertFile = g.webuiTLSCert
+	}
+	if seen["webui-tls-key"] {
+		webCfg.TLSKeyFile = g.webuiTLSKey
+	}
+	if seen["webui-token-file"] || strings.TrimSpace(os.Getenv("NETWORKHELPER_WEBUI_TOKEN")) != "" {
+		tok, terr := readSecretFromFileOrEnv(g.webuiTokenFile, "NETWORKHELPER_WEBUI_TOKEN")
+		if terr != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", terr)
+			return 2
+		}
+		if tok != "" {
+			webCfg.Token = tok
+		}
 	}
 
 	lang := i18n.Detect(g.lang)
@@ -67,7 +131,7 @@ func run(args []string) int {
 	cli := client.New(client.Config{
 		HTTPURL:  g.coreURL,
 		IPCPath:  g.coreIPC,
-		Secret:   g.secret,
+		Secret:   coreSecret,
 		DataDir:  g.dataDir,
 		Language: string(lang),
 	})
@@ -75,11 +139,12 @@ func run(args []string) int {
 	switch cmd {
 	case "tui", "i":
 		app := tui.New(tui.Options{
-			Client:      cli,
-			Lang:        lang,
-			CoreBinary:  g.coreBin,
-			DataDir:     g.dataDir,
-			WebUIListen: g.webuiListen,
+			Client:          cli,
+			Lang:            lang,
+			CoreBinary:      g.coreBin,
+			DataDir:         g.dataDir,
+			WebUIConfig:     &webCfg,
+			WebUIConfigPath: webCfgPath,
 		})
 		if err := app.Run(ctx); err != nil {
 			fmt.Fprintf(os.Stderr, "TUI error: %v\n", err)
@@ -89,17 +154,39 @@ func run(args []string) int {
 
 	case "webui", "ui":
 		srv := webui.NewServer(webui.Options{
-			Listen:   g.webuiListen,
-			AllowLAN: g.allowLAN,
-			Client:   cli,
+			Listen:      webCfg.Listen,
+			AllowLAN:    webCfg.AllowLAN,
+			RequireAuth: webCfg.RequireAuth,
+			Token:       webCfg.Token,
+			TLSCertFile: webCfg.TLSCertFile,
+			TLSKeyFile:  webCfg.TLSKeyFile,
+			ConfigPath:  webCfgPath,
+			Client:      cli,
 		})
 		launchURL, err := srv.Start()
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "WebUI error: %v\n", err)
 			return 1
 		}
+		authDesc := "disabled (default)"
+		if webCfg.RequireAuth {
+			if webCfg.Token != "" {
+				authDesc = "enabled (custom token)"
+			} else {
+				authDesc = "enabled (ephemeral session token)"
+			}
+		}
+		bindDesc := "127.0.0.1 / loopback only (default)"
+		if webCfg.AllowLAN {
+			bindDesc = "LAN allowed"
+		}
 		fmt.Printf("NetworkHelper Built-in WebUI listening!\n")
 		fmt.Printf("  Launch URL : %s\n", launchURL)
+		fmt.Printf("  Bind Policy: %s\n", bindDesc)
+		fmt.Printf("  Auth Mode  : %s\n", authDesc)
+		if webCfgPath != "" {
+			fmt.Printf("  Config File: %s\n", webCfgPath)
+		}
 		fmt.Printf("  Core Target: %s\n", cli.EndpointSummary())
 		fmt.Printf("  Press Ctrl+C to stop.\n")
 		<-ctx.Done()
@@ -238,6 +325,33 @@ func run(args []string) int {
 		printJSON(out)
 		return 0
 
+	case "backups", "backup":
+		return runBackupsCommand(ctx, cli, subArgs, g.asJSON)
+
+	case "audit":
+		afs := flag.NewFlagSet("audit", flag.ContinueOnError)
+		limit := afs.Int("limit", 50, "Maximum number of audit records to return")
+		if err := afs.Parse(subArgs); err != nil {
+			return 2
+		}
+		entries, err := cli.AuditLogs(ctx, *limit)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "audit error: %v\n", err)
+			return 1
+		}
+		if g.asJSON {
+			printJSON(entries)
+			return 0
+		}
+		if len(entries) == 0 {
+			fmt.Println("No audit entries recorded.")
+			return 0
+		}
+		for _, e := range entries {
+			fmt.Printf("%s [%-8s] %-16s actor=%-8s %s\n", e.Timestamp.Format("2006-01-02 15:04:05"), e.Outcome, e.Action, e.Actor, e.Detail)
+		}
+		return 0
+
 	case "sub", "subs", "subscription", "subscriptions":
 		return runSubCommand(ctx, cli, subArgs, g.asJSON)
 
@@ -320,6 +434,50 @@ func printJSON(v any) {
 	_ = enc.Encode(v)
 }
 
+func runBackupsCommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
+	action := "list"
+	var rest []string
+	if len(args) > 0 {
+		action = strings.ToLower(args[0])
+		rest = args[1:]
+	}
+	switch action {
+	case "list", "ls":
+		list, err := cli.HostsBackups(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "backups list error: %v\n", err)
+			return 1
+		}
+		if asJSON {
+			printJSON(list)
+			return 0
+		}
+		if len(list) == 0 {
+			fmt.Println("No hosts backups available.")
+			return 0
+		}
+		for _, b := range list {
+			fmt.Printf("%-28s  %6d B  %s\n", b.ID, b.SizeBytes, b.CreatedAt.Format("2006-01-02 15:04:05"))
+		}
+		return 0
+	case "restore":
+		if len(rest) == 0 {
+			fmt.Fprintln(os.Stderr, "usage: nhctl backups restore <backupId>")
+			return 2
+		}
+		out, err := cli.RestoreBackupByID(ctx, rest[0])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "backups restore error: %v\n", err)
+			return 1
+		}
+		printJSON(out)
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "unknown backups action: %s (use list|restore)\n", action)
+		return 2
+	}
+}
+
 func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
 	action := "list"
 	var rest []string
@@ -357,11 +515,14 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 		autoApply := fs.Bool("auto-apply", true, "Automatically apply pulled rules locally")
 		enabled := fs.Bool("enabled", true, "Enable subscription")
 		prefix := fs.String("group-prefix", "", "Optional group prefix for imported rules")
+		sha := fs.String("sha256", "", "Optional pinned SHA-256 hex digest of remote pack")
+		pubKey := fs.String("ed25519-pubkey", "", "Optional hex/base64 Ed25519 public key for signature verification")
+		sig := fs.String("signature", "", "Optional hex/base64 Ed25519 signature")
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
 		if strings.TrimSpace(*id) == "" || strings.TrimSpace(*rawURL) == "" {
-			fmt.Fprintln(os.Stderr, "usage: nhctl sub add --id <id> --url <http(s)://...> [--name ...] [--interval 3600] [--auto-apply=true] [--group-prefix ...]")
+			fmt.Fprintln(os.Stderr, "usage: nhctl sub add --id <id> --url <http(s)://...> [--name ...] [--interval 3600] [--auto-apply=true] [--group-prefix ...] [--sha256 ...]")
 			return 2
 		}
 		resp, err := cli.UpsertSubscription(ctx, client.Subscription{
@@ -372,6 +533,9 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 			UpdateIntervalSec: *interval,
 			AutoApply:         *autoApply,
 			GroupPrefix:       *prefix,
+			ExpectedSHA256:    *sha,
+			Ed25519PublicKey:  *pubKey,
+			Signature:         *sig,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "sub add error: %v\n", err)
@@ -382,6 +546,19 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 		} else {
 			fmt.Printf("Saved subscription %s (%d total).\n", *id, len(resp.Subscriptions))
 		}
+		return 0
+
+	case "preview":
+		if len(rest) == 0 {
+			fmt.Fprintln(os.Stderr, "usage: nhctl sub preview <id>")
+			return 2
+		}
+		res, err := cli.PreviewSubscription(ctx, rest[0])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sub preview error: %v\n", err)
+			return 1
+		}
+		printJSON(res)
 		return 0
 
 	case "rm", "del", "delete":
@@ -442,7 +619,7 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 		return 0
 
 	default:
-		fmt.Fprintf(os.Stderr, "unknown sub action: %s (use list|add|rm|sync|sync-all)\n", action)
+		fmt.Fprintf(os.Stderr, "unknown sub action: %s (use list|add|preview|rm|sync|sync-all)\n", action)
 		return 2
 	}
 }

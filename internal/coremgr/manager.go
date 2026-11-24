@@ -1,7 +1,9 @@
 package coremgr
 
 import (
+	"bytes"
 	"context"
+	"encoding/xml"
 	"fmt"
 	"os"
 	"os/exec"
@@ -31,17 +33,58 @@ type LaunchOptions struct {
 	ControlIPC    string
 }
 
+// ValidateServiceArg rejects control characters, newlines, and NUL bytes before generating OS service descriptors.
+func ValidateServiceArg(label, val string) error {
+	if strings.ContainsAny(val, "\r\n\x00") {
+		return fmt.Errorf("%s contains forbidden control characters", label)
+	}
+	return nil
+}
+
+// ResolveSystemBinary resolves a standard OS management binary strictly from OS system directories.
+func ResolveSystemBinary(name string) (string, error) {
+	if runtime.GOOS == "windows" {
+		root := os.Getenv("SystemRoot")
+		if root == "" {
+			root = `C:\Windows`
+		}
+		sys32 := filepath.Join(root, "System32")
+		for _, cand := range []string{
+			filepath.Join(sys32, name),
+			filepath.Join(sys32, name+".exe"),
+			filepath.Join(sys32, "WindowsPowerShell", "v1.0", name+".exe"),
+		} {
+			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+				return cand, nil
+			}
+		}
+		return "", fmt.Errorf("system binary %q not found under %s", name, sys32)
+	}
+	for _, dir := range []string{"/usr/sbin", "/sbin", "/usr/bin", "/bin"} {
+		cand := filepath.Join(dir, name)
+		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+			return cand, nil
+		}
+	}
+	return "", fmt.Errorf("system binary %q not found in standard system directories", name)
+}
+
 // FindCoreBinary locates networkhelper-core beside nhctl, in sibling repo paths, or in PATH.
+// Symlinks are rejected to prevent path redirection when registering system services.
 func FindCoreBinary(explicit string) (string, error) {
 	if strings.TrimSpace(explicit) != "" {
 		abs, err := filepath.Abs(explicit)
 		if err != nil {
 			return "", err
 		}
-		if info, err := os.Stat(abs); err == nil && !info.IsDir() {
-			return abs, nil
+		info, err := os.Lstat(abs)
+		if err != nil {
+			return "", fmt.Errorf("specified core binary not found: %s", abs)
 		}
-		return "", fmt.Errorf("specified core binary not found: %s", abs)
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return "", fmt.Errorf("specified core binary must be a regular non-symlink file: %s", abs)
+		}
+		return abs, nil
 	}
 
 	binName := "networkhelper-core"
@@ -57,7 +100,7 @@ func FindCoreBinary(explicit string) (string, error) {
 			filepath.Join(dir, "..", "..", "NetworkHelper-Core", "bin", binName),
 		} {
 			if abs, err := filepath.Abs(cand); err == nil {
-				if info, serr := os.Stat(abs); serr == nil && !info.IsDir() {
+				if info, serr := os.Lstat(abs); serr == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
 					return abs, nil
 				}
 			}
@@ -65,7 +108,11 @@ func FindCoreBinary(explicit string) (string, error) {
 	}
 
 	if found, err := exec.LookPath(binName); err == nil {
-		return found, nil
+		if abs, aerr := filepath.Abs(found); aerr == nil {
+			if info, serr := os.Lstat(abs); serr == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
+				return abs, nil
+			}
+		}
 	}
 	return "", fmt.Errorf("could not locate %s (pass --core-bin or place it in PATH)", binName)
 }
@@ -79,6 +126,18 @@ func DefaultDataDir() string {
 		return filepath.Join(base, "networkhelper-core")
 	}
 	return filepath.Join(".", "data")
+}
+
+// DefaultSystemDataDir returns the unified system-level data directory matching Core and Desktop.
+func DefaultSystemDataDir() string {
+	switch runtime.GOOS {
+	case "windows":
+		return `C:\ProgramData\NetworkHelper\core`
+	case "darwin":
+		return "/Library/Application Support/NetworkHelper/core"
+	default:
+		return "/var/lib/networkhelper-core"
+	}
 }
 
 // StartDetached spawns networkhelper-core in the background and waits briefly for it to initialize.
@@ -122,7 +181,6 @@ func StartDetached(opts LaunchOptions) (int, error) {
 	_ = logFile.Close()
 	_ = cmd.Process.Release()
 
-	// Brief settle period so core-endpoint.json can be written.
 	time.Sleep(450 * time.Millisecond)
 	return pid, nil
 }
@@ -140,13 +198,23 @@ func InstallService(ctx context.Context, opts LaunchOptions) (ServiceStatus, err
 	}
 	opts.CoreBinary = bin
 	if opts.DataDir == "" {
-		opts.DataDir = DefaultDataDir()
+		opts.DataDir = DefaultSystemDataDir()
 	}
 	absData, err := filepath.Abs(opts.DataDir)
 	if err != nil {
 		return StatusService(ctx), err
 	}
 	opts.DataDir = absData
+	for _, pair := range [][2]string{
+		{"coreBinary", opts.CoreBinary},
+		{"dataDir", opts.DataDir},
+		{"controlListen", opts.ControlListen},
+		{"controlIPC", opts.ControlIPC},
+	} {
+		if err := ValidateServiceArg(pair[0], pair[1]); err != nil {
+			return StatusService(ctx), err
+		}
+	}
 	if err := platformInstallService(ctx, opts); err != nil {
 		return StatusService(ctx), err
 	}
@@ -161,14 +229,28 @@ func UninstallService(ctx context.Context) (ServiceStatus, error) {
 	return StatusService(ctx), nil
 }
 
-// BuildSystemdUnit renders a hardened systemd unit file for NetworkHelper-Core.
-func BuildSystemdUnit(coreBin, dataDir, listen, ipc string) string {
-	args := fmt.Sprintf("%q serve --mode service --data-dir %q", coreBin, dataDir)
+func escapeSystemdArg(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	s = strings.ReplaceAll(s, `%`, `%%`)
+	return `"` + s + `"`
+}
+
+// BuildSystemdUnit renders a hardened systemd unit file for NetworkHelper-Core with proper specifier escaping.
+func BuildSystemdUnit(coreBin, dataDir, listen, ipc string) (string, error) {
+	for _, pair := range [][2]string{
+		{"coreBin", coreBin}, {"dataDir", dataDir}, {"listen", listen}, {"ipc", ipc},
+	} {
+		if err := ValidateServiceArg(pair[0], pair[1]); err != nil {
+			return "", err
+		}
+	}
+	args := fmt.Sprintf("%s serve --mode service --data-dir %s", escapeSystemdArg(coreBin), escapeSystemdArg(dataDir))
 	if listen != "" {
-		args += fmt.Sprintf(" --control-listen %q", listen)
+		args += fmt.Sprintf(" --control-listen %s", escapeSystemdArg(listen))
 	}
 	if ipc != "" {
-		args += fmt.Sprintf(" --control-ipc %q", ipc)
+		args += fmt.Sprintf(" --control-ipc %s", escapeSystemdArg(ipc))
 	}
 	return fmt.Sprintf(`[Unit]
 Description=NetworkHelper-Core Headless Network Acceleration Daemon
@@ -182,21 +264,37 @@ Restart=on-failure
 RestartSec=3
 LimitNOFILE=65536
 UMask=0077
+PrivateTmp=true
 
 [Install]
 WantedBy=multi-user.target
-`, args)
+`, args), nil
 }
 
-// BuildLaunchdPlist renders a macOS launchd LaunchDaemon property list for NetworkHelper-Core.
-func BuildLaunchdPlist(coreBin, dataDir, listen, ipc string) string {
+func escapeXML(s string) string {
+	var buf bytes.Buffer
+	_ = xml.EscapeText(&buf, []byte(s))
+	return buf.String()
+}
+
+// BuildLaunchdPlist renders an XML-escaped macOS launchd LaunchDaemon property list for NetworkHelper-Core.
+func BuildLaunchdPlist(coreBin, dataDir, listen, ipc string) (string, error) {
+	for _, pair := range [][2]string{
+		{"coreBin", coreBin}, {"dataDir", dataDir}, {"listen", listen}, {"ipc", ipc},
+	} {
+		if err := ValidateServiceArg(pair[0], pair[1]); err != nil {
+			return "", err
+		}
+	}
 	var extra strings.Builder
 	if listen != "" {
-		extra.WriteString(fmt.Sprintf("    <string>--control-listen</string>\n    <string>%s</string>\n", listen))
+		extra.WriteString(fmt.Sprintf("    <string>--control-listen</string>\n    <string>%s</string>\n", escapeXML(listen)))
 	}
 	if ipc != "" {
-		extra.WriteString(fmt.Sprintf("    <string>--control-ipc</string>\n    <string>%s</string>\n", ipc))
+		extra.WriteString(fmt.Sprintf("    <string>--control-ipc</string>\n    <string>%s</string>\n", escapeXML(ipc)))
 	}
+	escBin := escapeXML(coreBin)
+	escData := escapeXML(dataDir)
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -222,5 +320,5 @@ func BuildLaunchdPlist(coreBin, dataDir, listen, ipc string) string {
   <string>%s/core-service.log</string>
 </dict>
 </plist>
-`, coreBin, dataDir, extra.String(), dataDir, dataDir)
+`, escBin, escData, extra.String(), escData, escData), nil
 }
