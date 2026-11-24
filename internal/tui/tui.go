@@ -116,17 +116,22 @@ func (a *App) Run(ctx context.Context) error {
 		case "w":
 			a.menuWebUI()
 		case "g":
-			if a.lang == i18n.EN {
-				a.lang = i18n.ZH
-			} else {
-				a.lang = i18n.EN
+			a.lang = i18n.Next(a.lang)
+			a.cli.SetLanguage(string(a.lang))
+			if snap.ConfigVersion > 0 {
+				_, _ = a.cli.PatchConfig(ctx, map[string]any{
+					"expectedVersion": snap.ConfigVersion,
+					"language":        string(a.lang),
+				})
 			}
+			info := i18n.Info(a.lang)
+			fmt.Fprintln(a.out, i18n.T(a.lang, "lang_switched", info.NativeName, string(info.Code)))
 		case "r", "":
 			continue
 		case "q", "quit", "exit":
 			return nil
 		default:
-			fmt.Fprintf(a.out, "Unknown choice: %s\n", choice)
+			fmt.Fprintln(a.out, i18n.T(a.lang, "unknown_choice", choice))
 		}
 	}
 }
@@ -195,7 +200,7 @@ func (a *App) menuRules(ctx context.Context) {
 			fmt.Fprintf(a.out, "Error listing rules: %v\n", err)
 			return
 		}
-		fmt.Fprintf(a.out, "\n--- Rules (%d total, v%d) ---\n", len(resp.Rules), resp.Version)
+		fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "rules_header", len(resp.Rules), resp.Version))
 		for i, r := range resp.Rules {
 			mark := "[ ]"
 			if r.Enabled {
@@ -203,7 +208,7 @@ func (a *App) menuRules(ctx context.Context) {
 			}
 			fmt.Fprintf(a.out, "  %2d) %s %-24s %-16s %s\n", i+1, mark, truncate(r.ID, 24), truncate(r.Group, 16), truncate(strings.Join(r.Domains, ", "), 38))
 		}
-		fmt.Fprintln(a.out, "\nCommands: <num> toggle | g) group batch on/off | a) add rule | d) delete rule | i) import pack | b) back")
+		fmt.Fprintln(a.out, "\n"+i18n.T(a.lang, "rules_cmds"))
 		cmd, ok := a.prompt("rules> ")
 		if !ok || strings.EqualFold(cmd, "b") || cmd == "" {
 			return
@@ -212,18 +217,18 @@ func (a *App) menuRules(ctx context.Context) {
 			r := resp.Rules[idx-1]
 			next := !r.Enabled
 			if _, err := a.cli.PatchRule(ctx, r.ID, client.RulePatch{Enabled: &next}); err != nil {
-				fmt.Fprintf(a.out, "Toggle failed: %v\n", err)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
-				fmt.Fprintf(a.out, "Rule %s -> enabled=%v\n", r.ID, next)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "rules_toggle_ok", r.ID, next))
 			}
 			continue
 		}
 		switch strings.ToLower(cmd) {
 		case "g":
 			for i, g := range resp.Groups {
-				fmt.Fprintf(a.out, "  %2d) %-20s (%d/%d enabled)\n", i+1, g.Name, g.Enabled, g.Total)
+				fmt.Fprintf(a.out, "  %2d) %-20s (%d/%d)\n", i+1, g.Name, g.Enabled, g.Total)
 			}
-			line, ok := a.prompt("Enter '<group-num> on|off'> ")
+			line, ok := a.prompt(i18n.T(a.lang, "rules_group_prompt"))
 			if !ok || line == "" {
 				continue
 			}
@@ -238,15 +243,15 @@ func (a *App) menuRules(ctx context.Context) {
 			en := strings.EqualFold(parts[1], "on") || parts[1] == "1" || strings.EqualFold(parts[1], "true")
 			res, err := a.cli.ToggleGroup(ctx, resp.Groups[gi-1].Name, en)
 			if err != nil {
-				fmt.Fprintf(a.out, "Group toggle failed: %v\n", err)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
-				fmt.Fprintf(a.out, "Group %s updated (%d/%d changed)\n", resp.Groups[gi-1].Name, res.Changed, res.Total)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "rules_group_ok", resp.Groups[gi-1].Name, res.Changed, res.Total))
 			}
 		case "a":
-			id, _ := a.prompt("Rule ID (kebab-case): ")
-			name, _ := a.prompt("Display name: ")
-			group, _ := a.prompt("Group (default Custom): ")
-			domsRaw, _ := a.prompt("Domains (comma-separated): ")
+			id, _ := a.prompt(i18n.T(a.lang, "rules_add_id"))
+			name, _ := a.prompt(i18n.T(a.lang, "rules_add_name"))
+			group, _ := a.prompt(i18n.T(a.lang, "rules_add_group"))
+			domsRaw, _ := a.prompt(i18n.T(a.lang, "rules_add_domains"))
 			if id == "" || domsRaw == "" {
 				continue
 			}
@@ -259,22 +264,22 @@ func (a *App) menuRules(ctx context.Context) {
 			if _, err := a.cli.UpsertRule(ctx, client.Rule{
 				ID: id, Name: name, Group: group, Enabled: true, Domains: doms,
 			}); err != nil {
-				fmt.Fprintf(a.out, "Add rule failed: %v\n", err)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
-				fmt.Fprintf(a.out, "Rule %s saved.\n", id)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "rules_saved", id))
 			}
 		case "d":
-			id, _ := a.prompt("Rule ID to delete: ")
+			id, _ := a.prompt(i18n.T(a.lang, "rules_del_prompt"))
 			if id == "" {
 				continue
 			}
 			if _, err := a.cli.DeleteRule(ctx, id); err != nil {
-				fmt.Fprintf(a.out, "Delete failed: %v\n", err)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
-				fmt.Fprintf(a.out, "Rule %s deleted.\n", id)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "rules_deleted", id))
 			}
 		case "i":
-			src, _ := a.prompt("Local YAML/JSON file path or HTTP(S) URL: ")
+			src, _ := a.prompt(i18n.T(a.lang, "rules_import_prompt"))
 			if src == "" {
 				continue
 			}
@@ -285,24 +290,24 @@ func (a *App) menuRules(ctx context.Context) {
 			} else {
 				raw, rerr := os.ReadFile(src)
 				if rerr != nil {
-					fmt.Fprintf(a.out, "Read file failed: %v\n", rerr)
+					fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", rerr))
 					continue
 				}
 				res, ierr = a.cli.ImportRules(ctx, string(raw), "")
 			}
 			if ierr != nil {
-				fmt.Fprintf(a.out, "Import failed: %v\n", ierr)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", ierr))
 			} else {
-				fmt.Fprintf(a.out, "Imported %d rules (total %d).\n", res.Imported, res.Total)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "rules_imported", res.Imported, res.Total))
 			}
 		}
 	}
 }
 
 func (a *App) runProbeOrPreview(ctx context.Context, withPreview bool) {
-	freshStr, _ := a.prompt("Force fresh measurement (bypass reuse window)? (y/N): ")
+	freshStr, _ := a.prompt(i18n.T(a.lang, "probe_fresh_prompt"))
 	fresh := strings.EqualFold(freshStr, "y")
-	speedStr, _ := a.prompt("Include HTTP download speed test? (y/N): ")
+	speedStr, _ := a.prompt(i18n.T(a.lang, "probe_speed_prompt"))
 	withSpeed := strings.EqualFold(speedStr, "y")
 
 	var job client.JobSnapshot
@@ -313,15 +318,15 @@ func (a *App) runProbeOrPreview(ctx context.Context, withPreview bool) {
 		job, err = a.cli.StartProbe(ctx, nil, fresh, withSpeed)
 	}
 	if err != nil {
-		fmt.Fprintf(a.out, "Failed to start job: %v\n", err)
+		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
 	}
-	fmt.Fprintf(a.out, "Started %s (%s)...\n", job.Kind, job.JobID)
+	fmt.Fprintln(a.out, i18n.T(a.lang, "probe_started", job.Kind, job.JobID))
 	final, err := a.cli.WaitJob(ctx, job.JobID, func(s client.JobSnapshot) {
 		fmt.Fprintf(a.out, "  [%s] %d/%d %s\n", s.Phase, s.Done, s.Total, s.Message)
 	})
 	if err != nil {
-		fmt.Fprintf(a.out, "Job error: %v\n", err)
+		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
 	}
 	if final.Status != "completed" {
@@ -329,19 +334,17 @@ func (a *App) runProbeOrPreview(ctx context.Context, withPreview bool) {
 		return
 	}
 	if !withPreview {
-		fmt.Fprintln(a.out, "Probe completed! View option 4 for detailed results.")
+		fmt.Fprintln(a.out, i18n.T(a.lang, "probe_completed"))
 		return
 	}
 
 	raw, _ := json.Marshal(final.Report)
 	var plan client.ApplyPlan
 	if json.Unmarshal(raw, &plan) != nil || plan.PlanID == "" {
-		fmt.Fprintln(a.out, "Preview finished but returned empty plan.")
 		return
 	}
-	fmt.Fprintf(a.out, "\nPreview Plan %s (expires %s)\n", plan.PlanID, plan.ExpiresAt.Format(time.RFC3339))
-	fmt.Fprintf(a.out, "Summary: +%d added, ~%d replaced, -%d removed, =%d unchanged\n",
-		plan.Summary.Added, plan.Summary.Replaced, plan.Summary.Removed, plan.Summary.Unchanged)
+	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "preview_header", plan.PlanID, plan.ExpiresAt.Format(time.RFC3339)))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "preview_summary", plan.Summary.Added, plan.Summary.Replaced, plan.Summary.Removed, plan.Summary.Unchanged))
 	for _, ch := range plan.Changes {
 		if ch.Action == "unchanged" {
 			continue
@@ -352,9 +355,9 @@ func (a *App) runProbeOrPreview(ctx context.Context, withPreview bool) {
 	if strings.EqualFold(confirm, "y") {
 		out, err := a.cli.CommitPreview(ctx, plan.PlanID)
 		if err != nil {
-			fmt.Fprintf(a.out, "Commit failed: %v\n", err)
+			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		} else {
-			fmt.Fprintf(a.out, "Committed %d entries! DNS flush=%s (%d/%d)\n", out.EntryCount, out.Flush.Status, out.Flush.Successes, out.Flush.Attempts)
+			fmt.Fprintln(a.out, i18n.T(a.lang, "preview_committed", out.EntryCount, out.Flush.Status, out.Flush.Successes, out.Flush.Attempts))
 		}
 	}
 }
@@ -362,10 +365,10 @@ func (a *App) runProbeOrPreview(ctx context.Context, withPreview bool) {
 func (a *App) showLastResults(ctx context.Context) {
 	snap, err := a.cli.Snapshot(ctx)
 	if err != nil {
-		fmt.Fprintf(a.out, "Error: %v\n", err)
+		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
 	}
-	fmt.Fprintf(a.out, "\n--- Latest Probe Results (%d rules) ---\n", len(snap.LastResults))
+	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "results_header", len(snap.LastResults)))
 	for _, r := range snap.LastResults {
 		fmt.Fprintf(a.out, "  %-24s %-11s %-18s %6.1fms  %s\n",
 			truncate(r.RuleName, 24), r.Status, truncate(r.SelectedIP, 18), r.BestLatencyMs, truncate(r.Reason, 40))
@@ -375,13 +378,12 @@ func (a *App) showLastResults(ctx context.Context) {
 func (a *App) menuScheduler(ctx context.Context) {
 	snap, err := a.cli.Snapshot(ctx)
 	if err != nil {
-		fmt.Fprintf(a.out, "Error: %v\n", err)
+		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
 	}
 	sc := snap.Scheduler
-	fmt.Fprintf(a.out, "\n--- Scheduler (running=%v, refresh=%ds, health=%ds, runs=%d) ---\n",
-		sc.Running, sc.RefreshIntervalSec, sc.HealthCheckSec, sc.RunCount)
-	fmt.Fprintln(a.out, "  1) Start Scheduler   2) Stop Scheduler   b) Back")
+	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "scheduler_header", sc.Running, sc.RefreshIntervalSec, sc.HealthCheckSec, sc.RunCount))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "scheduler_menu"))
 	c, ok := a.prompt("scheduler> ")
 	if !ok {
 		return
@@ -389,38 +391,38 @@ func (a *App) menuScheduler(ctx context.Context) {
 	switch c {
 	case "1":
 		if _, err := a.cli.SchedulerStart(ctx, nil, nil); err != nil {
-			fmt.Fprintf(a.out, "Start failed: %v\n", err)
+			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		} else {
-			fmt.Fprintln(a.out, "Scheduler started.")
+			fmt.Fprintln(a.out, i18n.T(a.lang, "scheduler_started"))
 		}
 	case "2":
 		if _, err := a.cli.SchedulerStop(ctx); err != nil {
-			fmt.Fprintf(a.out, "Stop failed: %v\n", err)
+			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		} else {
-			fmt.Fprintln(a.out, "Scheduler stopped.")
+			fmt.Fprintln(a.out, i18n.T(a.lang, "scheduler_stopped"))
 		}
 	}
 }
 
 func (a *App) runResolverBench(ctx context.Context) {
-	dom, _ := a.prompt("Domain to benchmark (default store.steampowered.com): ")
+	dom, _ := a.prompt(i18n.T(a.lang, "resolver_prompt"))
 	if dom == "" {
 		dom = "store.steampowered.com"
 	}
 	job, err := a.cli.StartResolverBench(ctx, dom)
 	if err != nil {
-		fmt.Fprintf(a.out, "Error: %v\n", err)
+		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
 	}
 	final, err := a.cli.WaitJob(ctx, job.JobID, nil)
 	if err != nil {
-		fmt.Fprintf(a.out, "Error: %v\n", err)
+		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
 	}
 	raw, _ := json.Marshal(final.Report)
 	var list []client.ResolverNodeResult
 	_ = json.Unmarshal(raw, &list)
-	fmt.Fprintf(a.out, "\n--- DNS Resolver Benchmark (%s) ---\n", dom)
+	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "resolver_header", dom))
 	for _, r := range list {
 		st := "OK"
 		if !r.Success {
@@ -433,18 +435,18 @@ func (a *App) runResolverBench(ctx context.Context) {
 func (a *App) runHealthCheck(ctx context.Context) {
 	job, err := a.cli.StartHealthCheck(ctx)
 	if err != nil {
-		fmt.Fprintf(a.out, "Error: %v\n", err)
+		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
 	}
 	final, err := a.cli.WaitJob(ctx, job.JobID, nil)
 	if err != nil {
-		fmt.Fprintf(a.out, "Error: %v\n", err)
+		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
 	}
 	raw, _ := json.Marshal(final.Report)
 	var rep client.HealthReport
 	_ = json.Unmarshal(raw, &rep)
-	fmt.Fprintf(a.out, "\n--- Health Check (%d/%d healthy) ---\n", rep.Healthy, rep.Total)
+	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "health_header", rep.Healthy, rep.Total))
 	for _, it := range rep.Items {
 		st := "OK"
 		if !it.Healthy {
@@ -455,7 +457,7 @@ func (a *App) runHealthCheck(ctx context.Context) {
 }
 
 func (a *App) menuRestore(ctx context.Context) {
-	fmt.Fprintln(a.out, "\n  1) Remove managed hosts block (recommended)\n  2) Restore latest full hosts backup\n  b) Cancel")
+	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "restore_menu"))
 	c, ok := a.prompt("restore> ")
 	if !ok {
 		return
@@ -463,9 +465,9 @@ func (a *App) menuRestore(ctx context.Context) {
 	if c == "1" || c == "2" {
 		out, err := a.cli.RestoreHosts(ctx, c == "2")
 		if err != nil {
-			fmt.Fprintf(a.out, "Restore failed: %v\n", err)
+			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		} else {
-			fmt.Fprintf(a.out, "Restored hosts cleanly (DNS flush=%s)\n", out.Flush.Status)
+			fmt.Fprintln(a.out, i18n.T(a.lang, "restore_done", out.Flush.Status))
 		}
 	}
 }
@@ -473,14 +475,14 @@ func (a *App) menuRestore(ctx context.Context) {
 func (a *App) menuProxyAndCA(ctx context.Context) {
 	snap, err := a.cli.Snapshot(ctx)
 	if err != nil {
-		fmt.Fprintf(a.out, "Error: %v\n", err)
+		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
 	}
-	fmt.Fprintf(a.out, "\n--- Local Proxy (running=%v, listen=%s, SNI=%s) ---\n", snap.Proxy.Running, snap.Proxy.Listen, snap.Proxy.SNIMode)
-	fmt.Fprintf(a.out, "--- Local Root CA (exists=%v, trusted=%v) %s ---\n", snap.CA.Exists, snap.CA.SystemTrusted, snap.CA.CertPath)
-	fmt.Fprintln(a.out, "  1) Start Proxy   2) Stop Proxy   3) Restart Proxy")
-	fmt.Fprintln(a.out, "  4) Init Root CA  5) Install CA Trust  6) Remove CA Trust")
-	fmt.Fprintln(a.out, "  7) Install Linux 443 Redirect  8) Remove Redirect  b) Back")
+	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "proxy_header", snap.Proxy.Running, snap.Proxy.Listen, snap.Proxy.SNIMode))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "ca_header", snap.CA.Exists, snap.CA.SystemTrusted, snap.CA.CertPath))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "proxy_menu_1"))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "proxy_menu_2"))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "proxy_menu_3"))
 	c, ok := a.prompt("proxy> ")
 	if !ok {
 		return
@@ -506,18 +508,18 @@ func (a *App) menuProxyAndCA(ctx context.Context) {
 		return
 	}
 	if err != nil {
-		fmt.Fprintf(a.out, "Operation failed: %v\n", err)
+		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 	} else {
-		fmt.Fprintln(a.out, "Operation succeeded.")
+		fmt.Fprintln(a.out, i18n.T(a.lang, "op_succeeded"))
 	}
 }
 
 func (a *App) menuCoreAndService(ctx context.Context) {
 	svc := coremgr.StatusService(ctx)
-	fmt.Fprintf(a.out, "\n--- Core Daemon & OS Service (%s / %s) ---\n", svc.Platform, svc.Manager)
-	fmt.Fprintf(a.out, "  OS Service Installed : %v (running=%v) %s\n", svc.Installed, svc.Running, svc.Detail)
-	fmt.Fprintln(a.out, "  1) Start detached Core daemon   2) Stop connected Core daemon")
-	fmt.Fprintln(a.out, "  3) Install OS Service           4) Uninstall OS Service   b) Back")
+	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "core_header", svc.Platform, svc.Manager))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "core_svc_line", svc.Installed, svc.Running, svc.Detail))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "core_menu_1"))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "core_menu_2"))
 	c, ok := a.prompt("core> ")
 	if !ok {
 		return
@@ -526,29 +528,29 @@ func (a *App) menuCoreAndService(ctx context.Context) {
 	case "1":
 		pid, err := coremgr.StartDetached(coremgr.LaunchOptions{CoreBinary: a.coreBin, DataDir: a.dataDir})
 		if err != nil {
-			fmt.Fprintf(a.out, "Start Core failed: %v\n", err)
+			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		} else {
-			fmt.Fprintf(a.out, "Started NetworkHelper-Core (PID %d)\n", pid)
-			a.cli = client.New(client.Config{DataDir: a.dataDir})
+			fmt.Fprintln(a.out, i18n.T(a.lang, "core_started", pid))
+			a.cli = client.New(client.Config{DataDir: a.dataDir, Language: string(a.lang)})
 		}
 	case "2":
 		if err := a.cli.ShutdownCore(ctx); err != nil {
-			fmt.Fprintf(a.out, "Shutdown Core failed: %v\n", err)
+			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		} else {
-			fmt.Fprintln(a.out, "Shutdown signal sent to Core.")
+			fmt.Fprintln(a.out, i18n.T(a.lang, "core_stopped"))
 		}
 	case "3":
 		st, err := coremgr.InstallService(ctx, coremgr.LaunchOptions{CoreBinary: a.coreBin, DataDir: a.dataDir})
 		if err != nil {
-			fmt.Fprintf(a.out, "Service install failed: %v\n", err)
+			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		} else {
-			fmt.Fprintf(a.out, "OS service installed (%s, running=%v)\n", st.UnitPath, st.Running)
+			fmt.Fprintln(a.out, i18n.T(a.lang, "svc_installed", st.UnitPath, st.Running))
 		}
 	case "4":
 		if _, err := coremgr.UninstallService(ctx); err != nil {
-			fmt.Fprintf(a.out, "Service uninstall failed: %v\n", err)
+			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		} else {
-			fmt.Fprintln(a.out, "OS service removed.")
+			fmt.Fprintln(a.out, i18n.T(a.lang, "svc_removed"))
 		}
 	}
 }
@@ -556,10 +558,10 @@ func (a *App) menuCoreAndService(ctx context.Context) {
 func (a *App) showDoctor(ctx context.Context) {
 	rep, err := a.cli.Doctor(ctx)
 	if err != nil {
-		fmt.Fprintf(a.out, "Doctor error: %v\n", err)
+		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
 	}
-	fmt.Fprintf(a.out, "\n--- System Doctor (problems=%d, warnings=%d) ---\n", rep.Problems, rep.Warnings)
+	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "doctor_header", rep.Problems, rep.Warnings))
 	for _, it := range rep.Items {
 		fmt.Fprintf(a.out, "  [%-4s] %-22s %s\n", strings.ToUpper(it.Status), it.Name, it.Detail)
 		if it.Hint != "" {
@@ -571,10 +573,10 @@ func (a *App) showDoctor(ctx context.Context) {
 func (a *App) showLogs(ctx context.Context) {
 	list, err := a.cli.Logs(ctx, "", 30)
 	if err != nil {
-		fmt.Fprintf(a.out, "Logs error: %v\n", err)
+		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
 	}
-	fmt.Fprintf(a.out, "\n--- Recent Core Logs (%d) ---\n", len(list))
+	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "logs_header", len(list)))
 	for _, l := range list {
 		fmt.Fprintf(a.out, "  %s [%-5s] %s: %s\n", l.Timestamp.Format("15:04:05"), strings.ToUpper(l.Level), l.Component, l.Message)
 	}
@@ -583,16 +585,16 @@ func (a *App) showLogs(ctx context.Context) {
 func (a *App) menuModes(ctx context.Context) {
 	snap, err := a.cli.Snapshot(ctx)
 	if err != nil {
-		fmt.Fprintf(a.out, "Error: %v\n", err)
+		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
 	}
 	m := snap.Modes
-	fmt.Fprintf(a.out, "\n--- Operating Modes (effective=%s) ---\n", m.EffectiveMode)
-	fmt.Fprintf(a.out, "  Hosts Optimize : [%s] (optimize fastest IP routing)\n", onOff(m.HostsOptimize))
-	fmt.Fprintf(a.out, "  SNI Guard      : [%s] (anti-SNI blocking via local proxy)\n", onOff(m.SNIGuard))
-	fmt.Fprintln(a.out, "  1) Toggle Hosts Optimize     2) Toggle SNI Guard")
-	fmt.Fprintln(a.out, "  3) Hosts Optimize Only       4) SNI Guard Only")
-	fmt.Fprintln(a.out, "  5) Both (Optimize + Guard)   b) Back")
+	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "modes_header", m.EffectiveMode))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "modes_ho_line", a.onOffLabel(m.HostsOptimize)))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "modes_sg_line", a.onOffLabel(m.SNIGuard)))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "modes_menu_1"))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "modes_menu_2"))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "modes_menu_3"))
 	c, ok := a.prompt("modes> ")
 	if !ok {
 		return
@@ -617,10 +619,17 @@ func (a *App) menuModes(ctx context.Context) {
 		"hostsOptimize":   ho,
 		"sniGuard":        sg,
 	}); err != nil {
-		fmt.Fprintf(a.out, "Update modes failed: %v\n", err)
+		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 	} else {
-		fmt.Fprintf(a.out, "Modes updated: Hosts Optimize=%s, SNI Guard=%s\n", onOff(ho), onOff(sg))
+		fmt.Fprintln(a.out, i18n.T(a.lang, "modes_updated", a.onOffLabel(ho), a.onOffLabel(sg)))
 	}
+}
+
+func (a *App) onOffLabel(v bool) string {
+	if v {
+		return i18n.T(a.lang, "on")
+	}
+	return i18n.T(a.lang, "off")
 }
 
 func onOff(v bool) string {
@@ -634,10 +643,10 @@ func (a *App) menuSubscriptions(ctx context.Context) {
 	for {
 		resp, err := a.cli.ListSubscriptions(ctx)
 		if err != nil {
-			fmt.Fprintf(a.out, "Error listing subscriptions: %v\n", err)
+			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			return
 		}
-		fmt.Fprintf(a.out, "\n--- Cloud Subscriptions (%d total, v%d) ---\n", len(resp.Subscriptions), resp.Version)
+		fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "subs_header", len(resp.Subscriptions), resp.Version))
 		for i, s := range resp.Subscriptions {
 			mark := "[ ]"
 			if s.Enabled {
@@ -650,7 +659,7 @@ func (a *App) menuSubscriptions(ctx context.Context) {
 			fmt.Fprintf(a.out, "  %2d) %s %-18s rules=%-3d int=%ds autoApply=%v %s%s\n",
 				i+1, mark, truncate(s.ID, 18), s.RuleCount, s.UpdateIntervalSec, s.AutoApply, truncate(s.URL, 34), errInfo)
 		}
-		fmt.Fprintln(a.out, "\nCommands: <num> toggle | a) add/update | s) sync one | x) sync all | d) delete | b) back")
+		fmt.Fprintln(a.out, "\n"+i18n.T(a.lang, "subs_cmds"))
 		cmd, ok := a.prompt("subs> ")
 		if !ok || strings.EqualFold(cmd, "b") || cmd == "" {
 			return
@@ -659,20 +668,20 @@ func (a *App) menuSubscriptions(ctx context.Context) {
 			s := resp.Subscriptions[idx-1]
 			next := !s.Enabled
 			if _, err := a.cli.PatchSubscription(ctx, s.ID, client.SubscriptionPatch{Enabled: &next}); err != nil {
-				fmt.Fprintf(a.out, "Toggle failed: %v\n", err)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
-				fmt.Fprintf(a.out, "Subscription %s -> enabled=%v\n", s.ID, next)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "op_succeeded"))
 			}
 			continue
 		}
 		switch strings.ToLower(cmd) {
 		case "a":
-			id, _ := a.prompt("Subscription ID (kebab-case): ")
-			name, _ := a.prompt("Display name: ")
-			rawURL, _ := a.prompt("Cloud configuration URL (http/https): ")
-			intStr, _ := a.prompt("Update interval seconds (default 3600, 0=manual): ")
-			autoStr, _ := a.prompt("Auto-apply pulled cloud rules locally? (Y/n): ")
-			prefix, _ := a.prompt("Optional group prefix (leave blank for none): ")
+			id, _ := a.prompt(i18n.T(a.lang, "subs_add_id"))
+			name, _ := a.prompt(i18n.T(a.lang, "subs_add_name"))
+			rawURL, _ := a.prompt(i18n.T(a.lang, "subs_add_url"))
+			intStr, _ := a.prompt(i18n.T(a.lang, "subs_add_interval"))
+			autoStr, _ := a.prompt(i18n.T(a.lang, "subs_add_auto"))
+			prefix, _ := a.prompt(i18n.T(a.lang, "subs_add_prefix"))
 			if id == "" || rawURL == "" {
 				continue
 			}
@@ -687,31 +696,31 @@ func (a *App) menuSubscriptions(ctx context.Context) {
 				ID: id, Name: name, URL: rawURL, Enabled: true,
 				UpdateIntervalSec: interval, AutoApply: autoApply, GroupPrefix: prefix,
 			}); err != nil {
-				fmt.Fprintf(a.out, "Save subscription failed: %v\n", err)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
-				fmt.Fprintf(a.out, "Subscription %s saved.\n", id)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "subs_saved", id))
 			}
 		case "s":
-			id, _ := a.prompt("Subscription ID to sync: ")
+			id, _ := a.prompt(i18n.T(a.lang, "subs_sync_id"))
 			if id == "" {
 				continue
 			}
-			forceStr, _ := a.prompt("Force pull (ignore ETag)? (y/N): ")
-			applyStr, _ := a.prompt("Apply locally now? (y/N): ")
+			forceStr, _ := a.prompt(i18n.T(a.lang, "subs_sync_force"))
+			applyStr, _ := a.prompt(i18n.T(a.lang, "subs_sync_apply"))
 			res, err := a.cli.SyncSubscription(ctx, id, client.SubscriptionSyncRequest{
 				Force: strings.EqualFold(forceStr, "y"),
 				Apply: strings.EqualFold(applyStr, "y"),
 			})
 			if err != nil {
-				fmt.Fprintf(a.out, "Sync failed: %v\n", err)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
-				fmt.Fprintf(a.out, "Synced %s: changed=%v notModified=%v rules=%d applied=%v %s\n",
+				fmt.Fprintf(a.out, "%s: changed=%v notModified=%v rules=%d applied=%v %s\n",
 					res.SubscriptionID, res.Changed, res.NotModified, res.RuleCount, res.Applied, res.Error)
 			}
 		case "x":
 			results, err := a.cli.SyncAllSubscriptions(ctx, client.SubscriptionSyncRequest{})
 			if err != nil {
-				fmt.Fprintf(a.out, "Sync all failed: %v\n", err)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
 				for _, r := range results {
 					fmt.Fprintf(a.out, "  %-18s changed=%-5v rules=%-3d applied=%-5v %s\n",
@@ -719,15 +728,15 @@ func (a *App) menuSubscriptions(ctx context.Context) {
 				}
 			}
 		case "d":
-			id, _ := a.prompt("Subscription ID to delete: ")
+			id, _ := a.prompt(i18n.T(a.lang, "subs_del_id"))
 			if id == "" {
 				continue
 			}
-			keepStr, _ := a.prompt("Keep imported rules? (y/N): ")
+			keepStr, _ := a.prompt(i18n.T(a.lang, "subs_del_keep"))
 			if _, err := a.cli.DeleteSubscription(ctx, id, !strings.EqualFold(keepStr, "y")); err != nil {
-				fmt.Fprintf(a.out, "Delete failed: %v\n", err)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
-				fmt.Fprintf(a.out, "Subscription %s deleted.\n", id)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "subs_deleted", id))
 			}
 		}
 	}
@@ -737,41 +746,41 @@ func (a *App) menuIPAutoUpdate(ctx context.Context) {
 	for {
 		snap, err := a.cli.Snapshot(ctx)
 		if err != nil {
-			fmt.Fprintf(a.out, "Error: %v\n", err)
+			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			return
 		}
 		st := snap.IPAutoUpdate
-		fmt.Fprintf(a.out, "\n--- Scheduled IP-List Auto-Update (running=%v, enabled=%v) ---\n", st.Running, st.Enabled)
-		fmt.Fprintf(a.out, "  Window         : %d attempts per %ds (spacing=%ds, retryBackoff=%ds)\n",
+		fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "ipup_header", st.Running, st.Enabled))
+		fmt.Fprintf(a.out, "  Window         : %d / %ds (spacing=%ds, retryBackoff=%ds)\n",
 			st.AttemptsPerInterval, st.IntervalSec, st.AttemptSpacingSec, st.RetryBackoffSec)
-		fmt.Fprintf(a.out, "  Actions        : refreshCloudflare=%v  probeOnUpdate=%v  applyOnUpdate=%v\n",
+		fmt.Fprintf(a.out, "  Actions        : refreshCF=%v  probe=%v  apply=%v\n",
 			st.RefreshCloudflarePool, st.ProbeOnUpdate, st.ApplyOnUpdate)
-		fmt.Fprintf(a.out, "  Telemetry      : windowAttempts=%d  totalAttempts=%d  poolSize=%d\n",
+		fmt.Fprintf(a.out, "  Telemetry      : window=%d  total=%d  pool=%d\n",
 			st.AttemptsInWindow, st.TotalAttempts, st.LastPoolSize)
 		if len(st.CustomFeedURLs) > 0 {
-			fmt.Fprintf(a.out, "  Custom Feeds   : %s\n", strings.Join(st.CustomFeedURLs, ", "))
+			fmt.Fprintf(a.out, "  Feeds          : %s\n", strings.Join(st.CustomFeedURLs, ", "))
 		}
 		if st.LastError != "" {
-			fmt.Fprintf(a.out, "  Last Error     : %s\n", st.LastError)
+			fmt.Fprintf(a.out, "  Error          : %s\n", st.LastError)
 		}
 		for _, ev := range st.RecentEvents {
 			fmt.Fprintf(a.out, "    %s [%-7s] %s\n", ev.Timestamp.Format("15:04:05"), ev.Kind, ev.Message)
 		}
-		fmt.Fprintln(a.out, "\n  1) Configure interval & attempts   2) Run Update Attempt Now")
-		fmt.Fprintln(a.out, "  3) Start                           4) Stop   b) Back")
+		fmt.Fprintln(a.out, "\n"+i18n.T(a.lang, "ipup_menu_1"))
+		fmt.Fprintln(a.out, i18n.T(a.lang, "ipup_menu_2"))
 		c, ok := a.prompt("ip-update> ")
 		if !ok || strings.EqualFold(c, "b") || c == "" {
 			return
 		}
 		switch c {
 		case "1":
-			enStr, _ := a.prompt(fmt.Sprintf("Enabled [%v] (true/false, Enter=keep): ", st.Enabled))
-			intStr, _ := a.prompt(fmt.Sprintf("Interval seconds [%d]: ", st.IntervalSec))
-			attStr, _ := a.prompt(fmt.Sprintf("Attempts per interval [%d]: ", st.AttemptsPerInterval))
-			retStr, _ := a.prompt(fmt.Sprintf("Retry backoff seconds [%d]: ", st.RetryBackoffSec))
-			probeStr, _ := a.prompt(fmt.Sprintf("Probe rules on update [%v] (true/false): ", st.ProbeOnUpdate))
-			applyStr, _ := a.prompt(fmt.Sprintf("Apply optimal IPs on update [%v] (true/false): ", st.ApplyOnUpdate))
-			feedsStr, _ := a.prompt("Custom IP/CIDR feed URLs (comma-separated, '-' to clear, Enter=keep): ")
+			enStr, _ := a.prompt(fmt.Sprintf("Enabled [%v] (true/false): ", st.Enabled))
+			intStr, _ := a.prompt(fmt.Sprintf("Interval sec [%d]: ", st.IntervalSec))
+			attStr, _ := a.prompt(fmt.Sprintf("Attempts/interval [%d]: ", st.AttemptsPerInterval))
+			retStr, _ := a.prompt(fmt.Sprintf("Retry backoff sec [%d]: ", st.RetryBackoffSec))
+			probeStr, _ := a.prompt(fmt.Sprintf("Probe on update [%v] (true/false): ", st.ProbeOnUpdate))
+			applyStr, _ := a.prompt(fmt.Sprintf("Apply on update [%v] (true/false): ", st.ApplyOnUpdate))
+			feedsStr, _ := a.prompt("Custom feed URLs (comma-separated, '-' clear): ")
 
 			next := client.IPAutoUpdateConfig{
 				Enabled:               st.Enabled,
@@ -816,28 +825,28 @@ func (a *App) menuIPAutoUpdate(ctx context.Context) {
 				"expectedVersion": snap.ConfigVersion,
 				"ipAutoUpdate":    next,
 			}); err != nil {
-				fmt.Fprintf(a.out, "Update failed: %v\n", err)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
-				fmt.Fprintln(a.out, "IP Auto-Update configuration saved.")
+				fmt.Fprintln(a.out, i18n.T(a.lang, "ipup_saved"))
 			}
 		case "2":
 			res, err := a.cli.IPAutoUpdateRunNow(ctx)
 			if err != nil {
-				fmt.Fprintf(a.out, "Run failed: %v\n", err)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
-				fmt.Fprintf(a.out, "Completed attempt #%d (pool=%d, err=%q)\n", res.TotalAttempts, res.LastPoolSize, res.LastError)
+				fmt.Fprintf(a.out, "#%d (pool=%d, err=%q)\n", res.TotalAttempts, res.LastPoolSize, res.LastError)
 			}
 		case "3":
 			if _, err := a.cli.IPAutoUpdateStart(ctx); err != nil {
-				fmt.Fprintf(a.out, "Start failed: %v\n", err)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
-				fmt.Fprintln(a.out, "IP Auto-Update started.")
+				fmt.Fprintln(a.out, i18n.T(a.lang, "ipup_started"))
 			}
 		case "4":
 			if _, err := a.cli.IPAutoUpdateStop(ctx); err != nil {
-				fmt.Fprintf(a.out, "Stop failed: %v\n", err)
+				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			} else {
-				fmt.Fprintln(a.out, "IP Auto-Update stopped.")
+				fmt.Fprintln(a.out, i18n.T(a.lang, "ipup_stopped"))
 			}
 		}
 	}
@@ -845,26 +854,26 @@ func (a *App) menuIPAutoUpdate(ctx context.Context) {
 
 func (a *App) menuWebUI() {
 	on, u := a.web.Running()
-	fmt.Fprintf(a.out, "\n--- Built-in WebUI (running=%v) ---\n", on)
+	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "webui_header", on))
 	if on {
-		fmt.Fprintf(a.out, "  Launch URL: %s\n", u)
-		fmt.Fprintln(a.out, "  1) Stop WebUI   b) Back")
+		fmt.Fprintf(a.out, "  URL: %s\n", u)
+		fmt.Fprintln(a.out, i18n.T(a.lang, "webui_stop_menu"))
 		c, _ := a.prompt("webui> ")
 		if c == "1" {
 			_ = a.web.Stop()
-			fmt.Fprintln(a.out, "Built-in WebUI stopped.")
+			fmt.Fprintln(a.out, i18n.T(a.lang, "webui_stopped"))
 		}
 		return
 	}
-	fmt.Fprintln(a.out, "  1) Start Built-in WebUI (loopback only)   b) Back")
+	fmt.Fprintln(a.out, i18n.T(a.lang, "webui_start_menu"))
 	c, _ := a.prompt("webui> ")
 	if c == "1" {
 		launchURL, err := a.web.Start()
 		if err != nil {
-			fmt.Fprintf(a.out, "Start WebUI failed: %v\n", err)
+			fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 			return
 		}
-		fmt.Fprintf(a.out, "Built-in WebUI started!\n  Open: %s\n  (Remote SSH tunnel: ssh -L 35567:127.0.0.1:35567 user@host)\n", launchURL)
+		fmt.Fprintln(a.out, i18n.T(a.lang, "webui_started", launchURL))
 	}
 }
 

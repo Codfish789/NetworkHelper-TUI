@@ -1,17 +1,83 @@
 package i18n
 
 import (
+	"embed"
+	"encoding/json"
+	"fmt"
 	"os"
 	"strings"
 )
 
-// Lang represents a supported UI locale.
+//go:embed locales/*.json
+var localeFS embed.FS
+
+// Lang represents a canonical BCP-47 UI locale supported by NetworkHelper-TUI.
 type Lang string
 
 const (
-	EN Lang = "en-US"
-	ZH Lang = "zh-CN"
+	EN   Lang = "en-US"
+	ZH   Lang = "zh-CN"
+	ZHTW Lang = "zh-TW"
+	JA   Lang = "ja-JP"
 )
+
+// LocaleInfo describes a supported locale option.
+type LocaleInfo struct {
+	Code       Lang
+	Name       string
+	NativeName string
+}
+
+var supported = []LocaleInfo{
+	{Code: EN, Name: "English (US)", NativeName: "English"},
+	{Code: ZH, Name: "Chinese (Simplified)", NativeName: "简体中文"},
+	{Code: ZHTW, Name: "Chinese (Traditional)", NativeName: "繁體中文"},
+	{Code: JA, Name: "Japanese", NativeName: "日本語"},
+}
+
+var catalogs map[Lang]map[string]string
+
+func init() {
+	catalogs = make(map[Lang]map[string]string, len(supported))
+	for _, info := range supported {
+		raw, err := localeFS.ReadFile("locales/" + string(info.Code) + ".json")
+		if err != nil {
+			panic(fmt.Sprintf("missing embedded TUI locale %s: %v", info.Code, err))
+		}
+		var m map[string]string
+		if err := json.Unmarshal(raw, &m); err != nil {
+			panic(fmt.Sprintf("invalid embedded TUI locale %s: %v", info.Code, err))
+		}
+		catalogs[info.Code] = m
+	}
+}
+
+// Supported returns all supported TUI/CLI locales in canonical cycle order.
+func Supported() []LocaleInfo {
+	cp := make([]LocaleInfo, len(supported))
+	copy(cp, supported)
+	return cp
+}
+
+// Info returns metadata for lang (falling back to EN).
+func Info(lang Lang) LocaleInfo {
+	for _, s := range supported {
+		if s.Code == lang {
+			return s
+		}
+	}
+	return supported[0]
+}
+
+// Next cycles to the next supported locale (en-US -> zh-CN -> zh-TW -> ja-JP -> en-US).
+func Next(cur Lang) Lang {
+	for i, s := range supported {
+		if s.Code == cur {
+			return supported[(i+1)%len(supported)].Code
+		}
+	}
+	return ZH
+}
 
 // Detect resolves the active language from explicit flag, env var, or OS locale.
 func Detect(explicit string) Lang {
@@ -27,92 +93,51 @@ func Detect(explicit string) Lang {
 			}
 		}
 	}
-	low := strings.ToLower(cand)
-	if strings.HasPrefix(low, "zh") {
-		return ZH
+	if loc, ok := matchTag(cand); ok {
+		return loc
 	}
 	return EN
 }
 
-// T returns the localized phrase for key, falling back to EN.
-func T(lang Lang, key string) string {
-	if lang == ZH {
-		if v, ok := zhCatalog[key]; ok {
-			return v
+func matchTag(raw string) (Lang, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", false
+	}
+	if idx := strings.IndexAny(s, ".@"); idx >= 0 {
+		s = s[:idx]
+	}
+	s = strings.ToLower(strings.ReplaceAll(s, "_", "-"))
+	switch {
+	case strings.HasPrefix(s, "zh-tw"), strings.HasPrefix(s, "zh-hk"), strings.HasPrefix(s, "zh-mo"), strings.HasPrefix(s, "zh-hant"):
+		return ZHTW, true
+	case strings.HasPrefix(s, "zh"):
+		return ZH, true
+	case strings.HasPrefix(s, "ja"):
+		return JA, true
+	case strings.HasPrefix(s, "en"):
+		return EN, true
+	default:
+		return "", false
+	}
+}
+
+// T returns the localized phrase for key (with optional fmt.Sprintf args), falling back to EN.
+func T(lang Lang, key string, args ...any) string {
+	tmpl := ""
+	if m, ok := catalogs[lang]; ok {
+		tmpl = m[key]
+	}
+	if tmpl == "" {
+		if m, ok := catalogs[EN]; ok {
+			tmpl = m[key]
 		}
 	}
-	if v, ok := enCatalog[key]; ok {
-		return v
+	if tmpl == "" {
+		return key
 	}
-	return key
-}
-
-var enCatalog = map[string]string{
-	"title":            "NetworkHelper-TUI (nhctl)",
-	"core_status":      "Core Daemon",
-	"modes_status":     "Operating Modes",
-	"connected":        "Connected",
-	"disconnected":     "Disconnected",
-	"hosts_status":     "Hosts",
-	"proxy_status":     "Local Proxy",
-	"scheduler_status": "Scheduler",
-	"ipupdate_status":  "IP Auto-Update",
-	"subs_status":      "Subscriptions",
-	"rules_status":     "Active Rules",
-	"webui_status":     "Built-in WebUI",
-	"running":          "Running",
-	"stopped":          "Stopped",
-	"writable":         "Writable",
-	"readonly":         "Read-only (elevate Core)",
-	"menu_rules":       "1) Rules & Groups (toggle/add/edit/del/import)",
-	"menu_probe":       "2) Probe Latency (dry test, no hosts write)",
-	"menu_optimize":    "3) Preview & Apply Optimization (safe diff)",
-	"menu_results":     "4) View Last Probe Results & SNI Status",
-	"menu_scheduler":   "5) Dual-Cycle Scheduler",
-	"menu_resolvers":   "6) DNS Resolvers Benchmark",
-	"menu_health":      "7) Health Check & Active Hosts",
-	"menu_restore":     "8) Restore Hosts",
-	"menu_proxy":       "9) Local MITM Proxy, Root CA & Redirect",
-	"menu_core":        "0) Core Daemon & OS Service Manager",
-	"menu_extra":       "m) Modes  s) Subscriptions  u) IP Auto-Update  d) Doctor  l) Logs  w) WebUI  g) EN/中  r) Refresh  q) Quit",
-	"prompt_choice":    "Select option> ",
-	"press_enter":      "Press Enter to continue...",
-	"canceled":         "Operation canceled.",
-	"confirm_commit":   "Commit these hosts changes now? (y/N): ",
-	"no_core_hint":     "NetworkHelper-Core is not reachable. Press 0 to start Core or configure endpoint.",
-}
-
-var zhCatalog = map[string]string{
-	"title":            "NetworkHelper-TUI 终端控制台 (nhctl)",
-	"core_status":      "Core 核心",
-	"modes_status":     "运行模式",
-	"connected":        "已连接",
-	"disconnected":     "未连接",
-	"hosts_status":     "Hosts 状态",
-	"proxy_status":     "本地反代",
-	"scheduler_status": "定时守护",
-	"ipupdate_status":  "IP 自动更新",
-	"subs_status":      "云端订阅",
-	"rules_status":     "已启用规则",
-	"webui_status":     "内置 WebUI",
-	"running":          "运行中",
-	"stopped":          "已停止",
-	"writable":         "可写",
-	"readonly":         "只读（需提权运行 Core）",
-	"menu_rules":       "1) 加速规则与分组（开关/增删改/导入导出）",
-	"menu_probe":       "2) 测速评估（仅测速，不写入 hosts）",
-	"menu_optimize":    "3) 预览并应用优化（先审变更再写入）",
-	"menu_results":     "4) 查看上次测速结果与 SNI 诊断",
-	"menu_scheduler":   "5) 定时刷新与健康检查守护",
-	"menu_resolvers":   "6) DNS 解析节点实测",
-	"menu_health":      "7) 生效条目健康检查",
-	"menu_restore":     "8) 还原 Hosts",
-	"menu_proxy":       "9) 本地反代 / 根证书 CA / 回环重定向",
-	"menu_core":        "0) Core 核心与系统服务管理",
-	"menu_extra":       "m) 模式  s) 云端订阅  u) IP自动更新  d) 自检  l) 日志  w) WebUI  g) EN/中  r) 刷新  q) 退出",
-	"prompt_choice":    "请输入编号> ",
-	"press_enter":      "按回车继续...",
-	"canceled":         "操作已取消。",
-	"confirm_commit":   "确认写入上述 hosts 变更？(y/N): ",
-	"no_core_hint":     "未能连接到 NetworkHelper-Core，请按 0 启动 Core 或配置连接端点。",
+	if len(args) == 0 {
+		return tmpl
+	}
+	return fmt.Sprintf(tmpl, args...)
 }

@@ -32,8 +32,13 @@
       <div class="sidebar-footer">
         <div class="pill" id="sseBadge">SSE: connecting</div>
         <div class="footer-controls">
-          <button class="btn-ghost" id="btnLang">EN / 中</button>
-          <button class="btn-ghost" id="btnTheme">Theme</button>
+          <select id="langSelect" class="btn-ghost" aria-label="Language" style="padding:4px 6px;border-radius:6px;background:var(--panel-alt);color:var(--text);border:1px solid var(--border)">
+            <option value="en-US">English</option>
+            <option value="zh-CN">简体中文</option>
+            <option value="zh-TW">繁體中文</option>
+            <option value="ja-JP">日本語</option>
+          </select>
+          <button class="btn-ghost" id="btnTheme" data-i18n="btn_theme">Theme</button>
         </div>
       </div>
     </aside>
@@ -77,6 +82,7 @@
   </div>
 
   <div class="toast-stack" id="toastStack"></div>
+  <script src="/i18n.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

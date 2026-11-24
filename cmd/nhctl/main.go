@@ -44,7 +44,7 @@ func run(args []string) int {
 	fs.StringVar(&g.secret, "secret", os.Getenv("NETWORKHELPER_SECRET"), "NetworkHelper-Core Bearer secret")
 	fs.StringVar(&g.dataDir, "data-dir", coremgr.DefaultDataDir(), "Core data directory for endpoint auto-discovery")
 	fs.StringVar(&g.coreBin, "core-bin", "", "Path to networkhelper-core binary")
-	fs.StringVar(&g.lang, "lang", "auto", "UI language: auto | en-US | zh-CN")
+	fs.StringVar(&g.lang, "lang", "auto", "UI language: auto | en-US | zh-CN | zh-TW | ja-JP")
 	fs.BoolVar(&g.asJSON, "json", false, "Emit machine-readable JSON output")
 	fs.StringVar(&g.webuiListen, "webui-listen", "127.0.0.1:35567", "Built-in WebUI listen address")
 	fs.BoolVar(&g.allowLAN, "allow-lan", false, "Allow binding WebUI to non-loopback address (not recommended; prefer SSH tunnel)")
@@ -52,6 +52,7 @@ func run(args []string) int {
 		return 2
 	}
 
+	lang := i18n.Detect(g.lang)
 	rest := fs.Args()
 	cmd := "tui"
 	var subArgs []string
@@ -64,17 +65,18 @@ func run(args []string) int {
 	defer stop()
 
 	cli := client.New(client.Config{
-		HTTPURL: g.coreURL,
-		IPCPath: g.coreIPC,
-		Secret:  g.secret,
-		DataDir: g.dataDir,
+		HTTPURL:  g.coreURL,
+		IPCPath:  g.coreIPC,
+		Secret:   g.secret,
+		DataDir:  g.dataDir,
+		Language: string(lang),
 	})
 
 	switch cmd {
 	case "tui", "i":
 		app := tui.New(tui.Options{
 			Client:      cli,
-			Lang:        i18n.Detect(g.lang),
+			Lang:        lang,
 			CoreBinary:  g.coreBin,
 			DataDir:     g.dataDir,
 			WebUIListen: g.webuiListen,
@@ -302,12 +304,12 @@ func run(args []string) int {
 		return 0
 
 	case "help", "-h", "--help":
-		printUsage()
+		printUsage(lang)
 		return 0
 
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n", cmd)
-		printUsage()
+		printUsage(lang)
 		return 2
 	}
 }
@@ -569,34 +571,6 @@ func runIPUpdateCommand(ctx context.Context, cli *client.Client, args []string, 
 	}
 }
 
-func printUsage() {
-	fmt.Println(`NetworkHelper-TUI (nhctl) — Cross-platform CLI, Interactive TUI & Built-in WebUI for NetworkHelper-Core
-
-Usage:
-  nhctl [global flags] [command] [args]
-
-Commands:
-  tui (default)           Launch interactive terminal menu controlling NetworkHelper-Core
-  webui                   Start built-in loopback SPA WebUI proxying to NetworkHelper-Core
-  status                  Display connected Core, modes, hosts, proxy, and scheduler status
-  mode                    Inspect or switch Hosts Optimize and SNI Guard modes
-  doctor                  Run read-only diagnostics on Core
-  test [ruleIds...]       Probe latency without modifying hosts
-  apply [ruleIds...]      Probe and apply optimized hosts entries
-  restore [--from-backup] Restore hosts (remove managed block or full backup)
-  sub list|add|rm|sync|sync-all     Manage remote cloud subscription acceleration sources
-  ip-update status|start|stop|run|config  Configure & run scheduled IP-list auto-update
-  core start|stop         Launch or gracefully stop background NetworkHelper-Core daemon
-  service status|install|uninstall  Manage OS startup service (systemd / launchd / Windows Task)
-  version                 Print nhctl version and supported protocol version
-
-Global Flags:
-  --core-url URL          Explicit Core HTTP endpoint (auto-discovered via core-endpoint.json if omitted)
-  --core-ipc PATH         Explicit Unix socket or Windows Named Pipe path
-  --secret TOKEN          Core Control API Bearer secret
-  --data-dir PATH         Core data directory for endpoint discovery & service management
-  --core-bin PATH         Explicit path to networkhelper-core executable
-  --webui-listen ADDR     Loopback listen address for built-in WebUI (default 127.0.0.1:35567)
-  --lang auto|en-US|zh-CN Terminal UI language
-  --json                  Machine-readable JSON output`)
+func printUsage(lang i18n.Lang) {
+	fmt.Println(i18n.T(lang, "cli_usage"))
 }

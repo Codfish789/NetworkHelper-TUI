@@ -14,16 +14,18 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 // Config configures how NetworkHelper-TUI connects to NetworkHelper-Core.
 type Config struct {
-	HTTPURL string
-	IPCPath string
-	Secret  string
-	DataDir string
-	Timeout time.Duration
+	HTTPURL  string
+	IPCPath  string
+	Secret   string
+	DataDir  string
+	Language string
+	Timeout  time.Duration
 }
 
 // Client is a completely decoupled Control API v1 HTTP/SSE/IPC client.
@@ -33,6 +35,8 @@ type Client struct {
 	transport  *http.Transport
 	httpClient *http.Client
 	sseClient  *http.Client
+	langMu     sync.RWMutex
+	lang       string
 }
 
 // Discover reads core-endpoint.json from dataDir or standard OS config directories.
@@ -109,7 +113,21 @@ func New(cfg Config) *Client {
 		sseClient: &http.Client{
 			Transport: tr.Clone(),
 		},
+		lang: strings.TrimSpace(cfg.Language),
 	}
+}
+
+// SetLanguage sets the Accept-Language header sent on subsequent API requests to Core.
+func (c *Client) SetLanguage(lang string) {
+	c.langMu.Lock()
+	c.lang = strings.TrimSpace(lang)
+	c.langMu.Unlock()
+}
+
+func (c *Client) currentLanguage() string {
+	c.langMu.RLock()
+	defer c.langMu.RUnlock()
+	return c.lang
 }
 
 // BaseURL returns the resolved HTTP base URL for proxy forwarding.
@@ -151,6 +169,9 @@ func (c *Client) do(ctx context.Context, method, path string, reqBody any, dst a
 	}
 	if c.cfg.Secret != "" {
 		req.Header.Set("Authorization", "Bearer "+c.cfg.Secret)
+	}
+	if lang := c.currentLanguage(); lang != "" {
+		req.Header.Set("Accept-Language", lang)
 	}
 
 	resp, err := c.httpClient.Do(req)
@@ -291,6 +312,9 @@ func (c *Client) ExportRulesYAML(ctx context.Context) ([]byte, error) {
 	}
 	if c.cfg.Secret != "" {
 		req.Header.Set("Authorization", "Bearer "+c.cfg.Secret)
+	}
+	if lang := c.currentLanguage(); lang != "" {
+		req.Header.Set("Accept-Language", lang)
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -491,6 +515,9 @@ func (c *Client) StreamEvents(ctx context.Context, cursor int64, fn func(EventEn
 	req.Header.Set("Accept", "text/event-stream")
 	if c.cfg.Secret != "" {
 		req.Header.Set("Authorization", "Bearer "+c.cfg.Secret)
+	}
+	if lang := c.currentLanguage(); lang != "" {
+		req.Header.Set("Accept-Language", lang)
 	}
 	resp, err := c.sseClient.Do(req)
 	if err != nil {

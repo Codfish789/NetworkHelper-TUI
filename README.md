@@ -12,6 +12,7 @@
 - **Built-In Embedded WebUI (`nhctl webui` or `w` inside TUI)**: Self-contained dark/light responsive Web dashboard bound strictly to loopback (`127.0.0.1:35567`), protected with per-session Bearer tokens (`#token=...` -> `sessionStorage`) and Origin/CSRF guards, proxying directly to `NetworkHelper-Core` over HTTP, Unix socket, or Named Pipe.
 - **Scriptable CLI (`--json`)**: `status`, `mode`, `sub` (`list`/`add`/`rm`/`sync`/`sync-all`), `ip-update` (`status`/`start`/`stop`/`run`/`config`), `doctor`, `test`, `apply`, `restore`, `core`, `service`, `webui`, `tui`, `version`.
 - **Cloud Subscriptions & Scheduled IP-List Auto-Update**: Manage remote HTTP(S) cloud subscription rule sources (with periodic pulling & automatic local apply) and configure scheduled IP-list update attempts within a time window across interactive TUI (`s` / `u`), CLI, and embedded WebUI.
+- **Full Multi-Locale Internationalization (i18n)**: Embedded 4-locale catalogs (`en-US`, `zh-CN`, `zh-TW`, `ja-JP`, plus `auto` detection) across the interactive TUI (`g` to cycle & sync with Core), CLI (`--lang`), and embedded WebUI language selector with `Accept-Language` forwarding to Core diagnostics.
 
 ## Quick Start
 
