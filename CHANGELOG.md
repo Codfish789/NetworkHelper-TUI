@@ -1,0 +1,11 @@
+# Changelog
+
+## [1.0.0-alpha.1] - 2026-11-24
+
+### Added
+- Decoupled Control API v1 wire client supporting Loopback HTTP+SSE, Unix Domain Sockets, Windows Named Pipes, and `core-endpoint.json` auto-discovery.
+- Operating Modes control (`Hosts Optimize`, `SNI Guard`, and Combined mode) across interactive TUI, CLI (`nhctl mode`), and built-in WebUI.
+- Core process launcher and cross-platform OS service manager (Linux `systemd`, macOS `launchd`, Windows Task Scheduler).
+- Bilingual (EN / ZH-CN) interactive TUI covering full Core capabilities with real-time job progress.
+- Embedded dark/light single-page WebUI with Bearer session authentication, Preview-then-Commit diff workflow, Rules/Groups, Results/SNI diagnostics, Proxy/CA/Redirect, Scheduler, Doctor, and live SSE logs.
+- Scriptable one-shot CLI commands with `--json` output.

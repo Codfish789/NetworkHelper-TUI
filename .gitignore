@@ -1,0 +1,10 @@
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+coverage.txt
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
