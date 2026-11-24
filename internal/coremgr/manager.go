@@ -69,22 +69,38 @@ func ResolveSystemBinary(name string) (string, error) {
 	return "", fmt.Errorf("system binary %q not found in standard system directories", name)
 }
 
+func resolveRegularNonSymlink(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return "", fmt.Errorf("must be a regular non-symlink file: %s", abs)
+	}
+	realPath, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", fmt.Errorf("resolve canonical path for %s: %w", abs, err)
+	}
+	realInfo, err := os.Lstat(realPath)
+	if err != nil || realInfo.Mode()&os.ModeSymlink != 0 || !realInfo.Mode().IsRegular() {
+		return "", fmt.Errorf("canonical target must be a regular non-symlink file: %s", realPath)
+	}
+	return realPath, nil
+}
+
 // FindCoreBinary locates networkhelper-core beside nhctl, in sibling repo paths, or in PATH.
-// Symlinks are rejected to prevent path redirection when registering system services.
+// Symlinks are rejected and ancestor symlinks are canonicalized before returning.
 func FindCoreBinary(explicit string) (string, error) {
 	if strings.TrimSpace(explicit) != "" {
-		abs, err := filepath.Abs(explicit)
+		realPath, err := resolveRegularNonSymlink(explicit)
 		if err != nil {
-			return "", err
+			return "", fmt.Errorf("specified core binary invalid: %w", err)
 		}
-		info, err := os.Lstat(abs)
-		if err != nil {
-			return "", fmt.Errorf("specified core binary not found: %s", abs)
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return "", fmt.Errorf("specified core binary must be a regular non-symlink file: %s", abs)
-		}
-		return abs, nil
+		return realPath, nil
 	}
 
 	binName := "networkhelper-core"
@@ -99,19 +115,15 @@ func FindCoreBinary(explicit string) (string, error) {
 			filepath.Join(dir, "..", "NetworkHelper-Core", "bin", binName),
 			filepath.Join(dir, "..", "..", "NetworkHelper-Core", "bin", binName),
 		} {
-			if abs, err := filepath.Abs(cand); err == nil {
-				if info, serr := os.Lstat(abs); serr == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
-					return abs, nil
-				}
+			if realPath, rerr := resolveRegularNonSymlink(cand); rerr == nil {
+				return realPath, nil
 			}
 		}
 	}
 
 	if found, err := exec.LookPath(binName); err == nil {
-		if abs, aerr := filepath.Abs(found); aerr == nil {
-			if info, serr := os.Lstat(abs); serr == nil && info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
-				return abs, nil
-			}
+		if realPath, rerr := resolveRegularNonSymlink(found); rerr == nil {
+			return realPath, nil
 		}
 	}
 	return "", fmt.Errorf("could not locate %s (pass --core-bin or place it in PATH)", binName)
@@ -140,7 +152,7 @@ func DefaultSystemDataDir() string {
 	}
 }
 
-// StartDetached spawns networkhelper-core in the background and waits briefly for it to initialize.
+// StartDetached spawns networkhelper-core in the background and polls briefly for endpoint readiness.
 func StartDetached(opts LaunchOptions) (int, error) {
 	bin, err := FindCoreBinary(opts.CoreBinary)
 	if err != nil {
@@ -150,7 +162,7 @@ func StartDetached(opts LaunchOptions) (int, error) {
 	if dataDir == "" {
 		dataDir = DefaultDataDir()
 	}
-	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return 0, fmt.Errorf("create dataDir: %w", err)
 	}
 
@@ -163,11 +175,17 @@ func StartDetached(opts LaunchOptions) (int, error) {
 	}
 
 	logPath := filepath.Join(dataDir, "core-daemon.log")
+	if info, err := os.Lstat(logPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return 0, fmt.Errorf("refusing to open non-regular or symlink log file %s", logPath)
+		}
+	}
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return 0, fmt.Errorf("open core log: %w", err)
 	}
 
+	launchedAt := time.Now().Add(-500 * time.Millisecond)
 	cmd := exec.Command(bin, args...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
@@ -181,7 +199,15 @@ func StartDetached(opts LaunchOptions) (int, error) {
 	_ = logFile.Close()
 	_ = cmd.Process.Release()
 
-	time.Sleep(450 * time.Millisecond)
+	// Poll up to 3s for Core to publish a fresh core-endpoint.json.
+	epPath := filepath.Join(dataDir, "core-endpoint.json")
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if info, serr := os.Lstat(epPath); serr == nil && info.Mode().IsRegular() && info.Size() > 0 && info.ModTime().After(launchedAt) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	return pid, nil
 }
 
@@ -194,6 +220,9 @@ func StatusService(ctx context.Context) ServiceStatus {
 func InstallService(ctx context.Context, opts LaunchOptions) (ServiceStatus, error) {
 	bin, err := FindCoreBinary(opts.CoreBinary)
 	if err != nil {
+		return StatusService(ctx), err
+	}
+	if err := verifyServiceBinarySafe(bin); err != nil {
 		return StatusService(ctx), err
 	}
 	opts.CoreBinary = bin
@@ -233,10 +262,11 @@ func escapeSystemdArg(s string) string {
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, `"`, `\"`)
 	s = strings.ReplaceAll(s, `%`, `%%`)
+	s = strings.ReplaceAll(s, `$`, `$$`)
 	return `"` + s + `"`
 }
 
-// BuildSystemdUnit renders a hardened systemd unit file for NetworkHelper-Core with proper specifier escaping.
+// BuildSystemdUnit renders a hardened systemd unit file for NetworkHelper-Core with proper specifier and variable escaping.
 func BuildSystemdUnit(coreBin, dataDir, listen, ipc string) (string, error) {
 	for _, pair := range [][2]string{
 		{"coreBin", coreBin}, {"dataDir", dataDir}, {"listen", listen}, {"ipc", ipc},
@@ -260,6 +290,8 @@ Wants=network-online.target
 [Service]
 Type=simple
 ExecStart=%s
+RuntimeDirectory=networkhelper-core
+RuntimeDirectoryMode=0750
 Restart=on-failure
 RestartSec=3
 LimitNOFILE=65536
@@ -314,6 +346,10 @@ func BuildLaunchdPlist(coreBin, dataDir, listen, ipc string) (string, error) {
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>ExitTimeOut</key>
+  <integer>15</integer>
   <key>StandardOutPath</key>
   <string>%s/core-service.log</string>
   <key>StandardErrorPath</key>

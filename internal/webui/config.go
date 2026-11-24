@@ -6,13 +6,14 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 )
 
 // DefaultListen is the default loopback-only WebUI bind address.
 const DefaultListen = "127.0.0.1:35567"
+
+const minStaticTokenLen = 16
 
 // Config holds persisted user customization for the built-in WebUI server.
 // By default, WebUI listens only on 127.0.0.1 and does not require token login;
@@ -35,7 +36,7 @@ func DefaultConfig() Config {
 	}
 }
 
-// ValidateConfig checks listen address, port safety, LAN binding policy, and TLS pairing.
+// ValidateConfig checks listen address, port safety, LAN binding policy, token strength, and TLS pairing.
 func ValidateConfig(cfg Config) error {
 	listen := strings.TrimSpace(cfg.Listen)
 	if listen == "" {
@@ -53,10 +54,16 @@ func ValidateConfig(cfg Config) error {
 		return fmt.Errorf("WebUI refuses port %d (reserved for NetworkHelper-Core local proxy)", port)
 	}
 	if !cfg.AllowLAN && !isLoopback(host) {
-		return fmt.Errorf("WebUI is restricted to loopback addresses by default (got %q); enable allowLan or use SSH port forwarding", host)
+		return fmt.Errorf("WebUI is restricted to loopback addresses by default (got %q); enable allowLan (with requireAuth) or use SSH port forwarding", host)
+	}
+	if cfg.AllowLAN && !cfg.RequireAuth {
+		return errors.New("WebUI allowLan=true requires requireAuth=true to prevent unauthenticated LAN exposure")
 	}
 	if strings.ContainsAny(cfg.Token, "\r\n\x00") {
 		return errors.New("WebUI token must not contain control characters")
+	}
+	if cfg.Token != "" && len(cfg.Token) < minStaticTokenLen {
+		return fmt.Errorf("WebUI custom static token must be at least %d characters", minStaticTokenLen)
 	}
 	cert := strings.TrimSpace(cfg.TLSCertFile)
 	key := strings.TrimSpace(cfg.TLSKeyFile)
@@ -87,11 +94,21 @@ func LoadConfig(path string) (Config, error) {
 	if strings.TrimSpace(path) == "" {
 		return cfg, nil
 	}
-	raw, err := os.ReadFile(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return cfg, nil
 		}
+		return cfg, fmt.Errorf("stat WebUI config %s: %w", path, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return DefaultConfig(), fmt.Errorf("WebUI config %s must be a regular non-symlink file", path)
+	}
+	if info.Size() > maxConfigBytes {
+		return DefaultConfig(), fmt.Errorf("WebUI config %s exceeds maximum size (%d bytes)", path, maxConfigBytes)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
 		return cfg, fmt.Errorf("read WebUI config %s: %w", path, err)
 	}
 	if err := json.Unmarshal(raw, &cfg); err != nil {
@@ -113,44 +130,10 @@ func SaveConfig(path string, cfg Config) error {
 	if err := ValidateConfig(cfg); err != nil {
 		return err
 	}
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create WebUI config dir: %w", err)
-	}
 	raw, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
 	raw = append(raw, '\n')
-
-	tmp, err := os.CreateTemp(dir, ".webui-config-*.tmp")
-	if err != nil {
-		return fmt.Errorf("create temp WebUI config: %w", err)
-	}
-	tmpName := tmp.Name()
-	_ = tmp.Chmod(0o600)
-	if _, err := tmp.Write(raw); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("write temp WebUI config: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return fmt.Errorf("sync temp WebUI config: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		// Windows os.Rename fails if target exists; remove-then-rename fallback.
-		_ = os.Remove(path)
-		if err2 := os.Rename(tmpName, path); err2 != nil {
-			_ = os.Remove(tmpName)
-			return fmt.Errorf("replace WebUI config: %w", err2)
-		}
-	}
-	_ = os.Chmod(path, 0o600)
-	return nil
+	return writePrivateConfigAtomic(path, raw)
 }

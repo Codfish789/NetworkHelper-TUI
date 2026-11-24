@@ -25,6 +25,7 @@
   let logsList = [];
   let auditList = [];
   let resolverBench = [];
+  let lastEventCursor = 0;
   let refreshTimer = null;
   let sse = null;
   let sseReconnectTimer = null;
@@ -32,6 +33,7 @@
   const $ = (id) => document.getElementById(id);
   const t = (key, params) => I18N.t(lang, key, params);
   const token = () => sessionStorage.getItem("nh_webui_token") || "";
+  const asArray = (v) => (Array.isArray(v) ? v : []);
 
   function toast(msg, isErr = false) {
     const el = document.createElement("div");
@@ -47,6 +49,39 @@
 
   function closeModal() {
     $("modalBackdrop").classList.add("hidden");
+  }
+
+  function closeSSE() {
+    if (sseReconnectTimer) {
+      clearTimeout(sseReconnectTimer);
+      sseReconnectTimer = null;
+    }
+    if (sse) {
+      sse.close();
+      sse = null;
+    }
+  }
+
+  function clearSessionState() {
+    closeSSE();
+    if (refreshTimer) {
+      clearTimeout(refreshTimer);
+      refreshTimer = null;
+    }
+    snapshot = null;
+    backupsList = [];
+    doctorReport = null;
+    logsList = [];
+    auditList = [];
+    resolverBench = [];
+    lastEventCursor = 0;
+    $("coreVersion").textContent = "Disconnected";
+    $("modeBadge").textContent = "MODE: --";
+    $("hostsBadge").textContent = "HOSTS: --";
+    $("hostsBadge").className = "badge";
+    $("jobBanner").classList.add("hidden");
+    $("sseBadge").textContent = t("sse_connecting");
+    renderView();
   }
 
   function openAuthModal() {
@@ -66,6 +101,7 @@
       if (!val) return;
       sessionStorage.setItem("nh_webui_token", val);
       closeModal();
+      await loadWebUIConfig();
       await loadSnapshot();
       await connectSSE();
     };
@@ -94,6 +130,8 @@
     });
     const text = await res.text();
     if (res.status === 401 && webuiCfg.authActive) {
+      sessionStorage.removeItem("nh_webui_token");
+      clearSessionState();
       openAuthModal();
     }
     if (opts.rawText) {
@@ -139,13 +177,23 @@
   async function loadBackups() {
     try {
       const list = await api("GET", "/api/v1/hosts/backups");
-      backupsList = Array.isArray(list) ? list : [];
+      backupsList = asArray(list);
     } catch {}
   }
 
   async function loadSnapshot() {
     try {
-      snapshot = await api("GET", "/api/v1/snapshot");
+      const next = await api("GET", "/api/v1/snapshot");
+      if (!next) return;
+      next.rules = asArray(next.rules);
+      next.groups = asArray(next.groups);
+      next.subscriptions = asArray(next.subscriptions);
+      next.lastResults = asArray(next.lastResults);
+      if (next.hosts) next.hosts.entries = asArray(next.hosts.entries);
+      snapshot = next;
+      if (typeof snapshot.eventCursor === "number" && snapshot.eventCursor > lastEventCursor) {
+        lastEventCursor = snapshot.eventCursor;
+      }
       if (activeView === "overview") {
         await loadBackups();
       }
@@ -166,7 +214,7 @@
       combined: t("mode_combined"),
       disabled: t("mode_disabled"),
     };
-    $("modeBadge").textContent = `MODE: ${modeLabels[eff] || eff.toUpperCase()}`;
+    $("modeBadge").textContent = `MODE: ${modeLabels[eff] || String(eff || "").toUpperCase()}`;
     const hb = $("hostsBadge");
     hb.textContent = `HOSTS: ${snapshot.hosts.entryCount} (${snapshot.hosts.writable ? t("status_writable") : t("status_readonly")})`;
     hb.className = "badge " + (snapshot.hosts.writable ? "ok" : "warn");
@@ -175,7 +223,7 @@
     const banner = $("jobBanner");
     if (job && (job.status === "running" || job.status === "canceling")) {
       banner.classList.remove("hidden");
-      $("jobTitle").textContent = `${job.kind.toUpperCase()} (${job.status})`;
+      $("jobTitle").textContent = `${String(job.kind || "").toUpperCase()} (${job.status})`;
       $("jobMessage").textContent = `${job.message || job.phase || ""} ${job.total ? `(${job.done}/${job.total})` : ""}`;
       const pct = job.total > 0 ? Math.max(8, Math.round((job.done / job.total) * 100)) : 35;
       $("jobBar").style.width = pct + "%";
@@ -185,16 +233,9 @@
   }
 
   async function connectSSE() {
-    if (sseReconnectTimer) {
-      clearTimeout(sseReconnectTimer);
-      sseReconnectTimer = null;
-    }
-    if (sse) {
-      sse.close();
-      sse = null;
-    }
-    const cursor = snapshot ? snapshot.eventCursor : 0;
-    let url = `/api/v1/events?cursor=${cursor}`;
+    closeSSE();
+    const cursor = lastEventCursor || (snapshot ? snapshot.eventCursor : 0) || 0;
+    let url = `/api/v1/events?cursor=${encodeURIComponent(String(cursor))}`;
     if (webuiCfg.authActive) {
       if (!token()) return;
       try {
@@ -214,19 +255,31 @@
         // Tickets are single-use; close and acquire a fresh ticket before reconnecting.
         sse.close();
         sse = null;
-        sseReconnectTimer = setTimeout(() => { connectSSE(); }, 2000);
+        if (token()) {
+          sseReconnectTimer = setTimeout(() => { connectSSE(); }, 2000);
+        }
       }
     };
     const handle = (ev) => {
       try {
         const env = JSON.parse(ev.data);
+        if (typeof env.seq === "number" && env.seq > lastEventCursor) {
+          lastEventCursor = env.seq;
+        }
         if (env.type === "job.completed" && env.payload?.kind === "preview" && env.payload?.report?.planId) {
           openPreviewModal(env.payload.report);
+        }
+        if (env.type === "job.completed" && env.payload?.kind === "health" && env.payload?.report) {
+          openHealthModal(env.payload.report);
         }
         if (env.type === "job.completed" && env.payload?.kind === "resolvers" && Array.isArray(env.payload?.report)) {
           resolverBench = env.payload.report;
         }
-        if (env.type === "job.progress" && env.payload && snapshot) {
+        if (env.type === "job.failed" && env.payload) {
+          const msg = env.payload.error?.message || env.payload.message || "Job failed";
+          toast(`${env.payload.kind || "job"}: ${msg}`, true);
+        }
+        if ((env.type === "job.progress" || env.type === "job.canceling") && env.payload && snapshot) {
           snapshot.activeJob = env.payload;
           updateChrome();
           return;
@@ -240,7 +293,15 @@
         scheduleRefresh();
       } catch {}
     };
-    ["job.started", "job.progress", "job.completed", "job.failed", "job.canceled", "rules.updated", "config.updated", "hosts.applied", "hosts.restored", "proxy.started", "proxy.stopped", "scheduler.event", "subscriptions.updated", "subscription.synced", "ip_update.started", "ip_update.stopped", "ip_update.event", "log.entry", "resync_required"].forEach((evType) => {
+    [
+      "job.started", "job.progress", "job.canceling", "job.completed", "job.failed", "job.canceled",
+      "rule.probed", "rules.updated", "config.updated", "hosts.applied", "hosts.restored",
+      "proxy.started", "proxy.stopped", "ca.updated",
+      "scheduler.started", "scheduler.stopped", "scheduler.event",
+      "subscriptions.updated", "subscription.synced",
+      "ip_update.started", "ip_update.stopped", "ip_update.event",
+      "log.entry", "resync_required",
+    ].forEach((evType) => {
       sse.addEventListener(evType, handle);
     });
   }
@@ -248,7 +309,7 @@
   function openPreviewModal(plan) {
     $("modalTitle").textContent = t("modal_preview_title", { id: plan.planId });
     const sum = plan.summary || { added: 0, replaced: 0, removed: 0, unchanged: 0 };
-    const rows = (plan.changes || []).map((c) => `
+    const rows = asArray(plan.changes).map((c) => `
       <tr>
         <td><span class="badge ${c.action === "add" || c.action === "replace" ? "ok" : c.action === "remove" ? "fail" : ""}">${esc(c.action)}</span></td>
         <td>${esc(c.domain)}</td>
@@ -258,9 +319,9 @@
 
     $("modalBody").innerHTML = `
       <p style="margin-bottom:12px;color:var(--muted)">
-        +<strong>${sum.added}</strong> · ~<strong>${sum.replaced}</strong> · -<strong>${sum.removed}</strong> · =<strong>${sum.unchanged}</strong>
+        +<strong>${esc(sum.added)}</strong> · ~<strong>${esc(sum.replaced)}</strong> · -<strong>${esc(sum.removed)}</strong> · =<strong>${esc(sum.unchanged)}</strong>
       </p>
-      <table><thead><tr><th>${esc(t("th_action"))}</th><th>${esc(t("th_domain"))}</th><th>${esc(t("th_current_ip"))}</th><th>${esc(t("th_planned_ip"))}</th></tr></thead><tbody>${rows || `<tr><td colspan=4>${esc(t("modal_no_changes"))}</td></tr>`}</tbody></table>
+      <table><thead><tr><th>${esc(t("th_action"))}</th><th>${esc(t("th_domain"))}</th><th>${esc(t("th_current_ip"))}</th><th>${esc(t("th_planned_ip"))}</th></tr></thead><tbody>${rows || `<tr><td colspan="4">${esc(t("modal_no_changes"))}</td></tr>`}</tbody></table>
     `;
     $("modalFoot").innerHTML = `
       <button class="btn" id="btnCancelModal">${esc(t("modal_close"))}</button>
@@ -271,7 +332,7 @@
     $("btnConfirmCommit").onclick = async () => {
       try {
         const out = await api("POST", `/api/v1/apply/previews/${encodeURIComponent(plan.planId)}/commit`, {});
-        toast(`Applied ${out.entryCount} (DNS flush: ${out.flush.status})`);
+        toast(`Applied ${out.entryCount} (DNS flush: ${out.flush?.status || "ok"})`);
         closeModal();
         await loadSnapshot();
       } catch (e) {
@@ -280,13 +341,33 @@
     };
   }
 
+  function openHealthModal(rep) {
+    $("modalTitle").textContent = t("health_modal_title");
+    const items = asArray(rep.items);
+    const rows = items.map((it) => `
+      <tr>
+        <td><span class="badge ${it.healthy ? "ok" : "fail"}">${it.healthy ? "OK" : "BAD"}</span></td>
+        <td>${esc(it.domain)}</td>
+        <td><code>${esc(it.ip || "-")}</code></td>
+        <td>${esc(typeof it.latencyMs === "number" ? it.latencyMs.toFixed(1) + " ms" : "-")}</td>
+        <td>${esc(it.error || "-")}</td>
+      </tr>`).join("");
+    $("modalBody").innerHTML = `
+      <p style="margin-bottom:12px;color:var(--muted)">${esc(t("health_summary", { healthy: rep.healthy || 0, total: rep.total || 0 }))}</p>
+      <table><thead><tr><th>${esc(t("th_status"))}</th><th>${esc(t("th_domain"))}</th><th>${esc(t("th_ip"))}</th><th>${esc(t("th_latency"))}</th><th>${esc(t("th_result_err"))}</th></tr></thead><tbody>${rows || `<tr><td colspan="5">${esc(t("modal_no_changes"))}</td></tr>`}</tbody></table>
+    `;
+    $("modalFoot").innerHTML = `<button class="btn" id="btnCloseHealth">${esc(t("modal_close"))}</button>`;
+    $("modalBackdrop").classList.remove("hidden");
+    $("btnCloseHealth").onclick = closeModal;
+  }
+
   function openSubPreviewModal(prev) {
     $("modalTitle").textContent = t("subs_preview_title", { id: prev.subscriptionId || "" });
-    const listBlock = (label, arr, cls) => (arr && arr.length)
-      ? `<p style="margin:6px 0"><span class="badge ${cls}">${esc(label)} (${arr.length})</span> <code>${esc(arr.join(", "))}</code></p>`
+    const listBlock = (label, arr, cls) => (Array.isArray(arr) && arr.length)
+      ? `<p style="margin:6px 0"><span class="badge ${cls}">${esc(label)} (${esc(arr.length)})</span> <code>${esc(arr.join(", "))}</code></p>`
       : "";
     $("modalBody").innerHTML = `
-      <p style="margin-bottom:10px;color:var(--muted)">SHA-256: <code>${esc(prev.sha256 || "-")}</code> · Incoming: <strong>${prev.incomingRules || 0}</strong>${prev.customIpsCount ? ` · Custom IPs: <strong>${prev.customIpsCount}</strong>` : ""}</p>
+      <p style="margin-bottom:10px;color:var(--muted)">SHA-256: <code>${esc(prev.sha256 || "-")}</code> · Incoming: <strong>${esc(prev.incomingRules || 0)}</strong>${prev.customIpsCount ? ` · Custom IPs: <strong>${esc(prev.customIpsCount)}</strong>` : ""}</p>
       ${listBlock("Added", prev.addedIds, "ok")}
       ${listBlock("Updated", prev.updatedIds, "warn")}
       ${listBlock("Removed", prev.removedIds, "fail")}
@@ -334,7 +415,8 @@
             <h3>${esc(t("settings_title"))}</h3>
             <span class="badge ${webuiCfg.authActive ? "warn" : "ok"}">${esc(webuiCfg.authActive ? t("settings_status_auth_on") : t("settings_status_auth_off"))}</span>
           </div>
-          <p style="margin-bottom:14px;color:var(--muted);font-size:13px">${esc(t("settings_subtitle"))}</p>
+          <p style="margin-bottom:10px;color:var(--muted);font-size:13px">${esc(t("settings_subtitle"))}</p>
+          <p style="margin-bottom:14px;color:var(--muted);font-size:12px">${esc(t("settings_lan_auth_note"))}</p>
           ${webuiCfg.restartRequired ? `<div class="badge warn" style="display:block;margin-bottom:14px;border-radius:8px;padding:10px">${esc(t("settings_restart_banner"))}</div>` : ""}
           <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-bottom:14px">
             <label style="display:flex;flex-direction:column;gap:4px">
@@ -364,6 +446,11 @@
             ${webuiCfg.authActive ? `<button class="btn btn-danger" id="btnSignOut">${esc(t("auth_signout"))}</button>` : ""}
           </div>
         </div>`;
+      $("wAllowLan").onchange = () => {
+        if ($("wAllowLan").checked) {
+          $("wRequireAuth").checked = true;
+        }
+      };
       $("btnSaveWebUI").onclick = async () => {
         try {
           const payload = {
@@ -386,6 +473,7 @@
       if ($("btnSignOut")) {
         $("btnSignOut").onclick = () => {
           sessionStorage.removeItem("nh_webui_token");
+          clearSessionState();
           openAuthModal();
         };
       }
@@ -398,14 +486,16 @@
     }
 
     if (activeView === "overview") {
-      const enabledCount = snapshot.rules.filter((r) => r.enabled).length;
+      const rules = asArray(snapshot.rules);
+      const groups = asArray(snapshot.groups);
+      const enabledCount = rules.filter((r) => r.enabled).length;
       const modes = snapshot.modes || { hostsOptimize: true, sniGuard: false, effectiveMode: "hosts_optimize" };
-      const entryRows = (snapshot.hosts.entries || []).map((e) => `<tr><td>${esc(e.domain)}</td><td><code>${esc(e.ip)}</code></td><td>${esc(e.ruleId || "-")}</td></tr>`).join("");
-      const backupRows = backupsList.map((b) => `
+      const entryRows = asArray(snapshot.hosts?.entries).map((e) => `<tr><td>${esc(e.domain)}</td><td><code>${esc(e.ip)}</code></td><td>${esc(e.ruleId || "-")}</td></tr>`).join("");
+      const backupRows = asArray(backupsList).map((b) => `
         <tr>
           <td><code>${esc(b.id)}</code></td>
           <td>${esc((b.createdAt || "").slice(0, 19).replace("T", " "))}</td>
-          <td>${Number(b.sizeBytes || 0)} B</td>
+          <td>${esc(Number(b.sizeBytes || 0))} B</td>
           <td><button class="btn btn-sm" data-restore-backup="${esc(b.id)}">${esc(t("backups_restore_btn"))}</button></td>
         </tr>`).join("");
       root.innerHTML = `
@@ -423,18 +513,18 @@
           </div>
         </div>
         <div class="grid-kpi">
-          <div class="card"><div class="kpi-label">${esc(t("kpi_hosts"))}</div><div class="kpi-value">${snapshot.hosts.entryCount}</div><div class="kpi-sub">${esc(snapshot.hosts.path)}</div></div>
-          <div class="card"><div class="kpi-label">${esc(t("kpi_rules"))}</div><div class="kpi-value">${enabledCount} / ${snapshot.rules.length}</div><div class="kpi-sub">${esc(t("groups_count", { count: snapshot.groups.length }))}</div></div>
+          <div class="card"><div class="kpi-label">${esc(t("kpi_hosts"))}</div><div class="kpi-value">${esc(snapshot.hosts.entryCount)}</div><div class="kpi-sub">${esc(snapshot.hosts.path)}</div></div>
+          <div class="card"><div class="kpi-label">${esc(t("kpi_rules"))}</div><div class="kpi-value">${esc(enabledCount)} / ${esc(rules.length)}</div><div class="kpi-sub">${esc(t("groups_count", { count: groups.length }))}</div></div>
           <div class="card"><div class="kpi-label">${esc(t("kpi_proxy"))}</div><div class="kpi-value">${esc(snapshot.proxy.running ? t("status_running") : t("status_stopped"))}</div><div class="kpi-sub">${esc(snapshot.proxy.listen)} (${esc(snapshot.proxy.sniMode)})</div></div>
           <div class="card"><div class="kpi-label">${esc(t("kpi_scheduler"))}</div><div class="kpi-value">${esc(snapshot.scheduler.running ? t("status_running") : t("status_stopped"))}</div><div class="kpi-sub">${esc(t("sched_sub", { runs: snapshot.scheduler.runCount, health: snapshot.scheduler.healthCount }))}</div></div>
         </div>
         <div class="card">
           <h3 style="margin-bottom:12px">${esc(t("active_hosts_title"))}</h3>
-          <table><thead><tr><th>${esc(t("th_domain"))}</th><th>${esc(t("th_ip"))}</th><th>${esc(t("th_rule"))}</th></tr></thead><tbody>${entryRows || `<tr><td colspan=3 style='color:var(--muted)'>${esc(t("empty_hosts"))}</td></tr>`}</tbody></table>
+          <table><thead><tr><th>${esc(t("th_domain"))}</th><th>${esc(t("th_ip"))}</th><th>${esc(t("th_rule"))}</th></tr></thead><tbody>${entryRows || `<tr><td colspan="3" style="color:var(--muted)">${esc(t("empty_hosts"))}</td></tr>`}</tbody></table>
         </div>
         <div class="card">
           <h3 style="margin-bottom:12px">${esc(t("backups_title"))}</h3>
-          <table><thead><tr><th>${esc(t("th_backup_id"))}</th><th>${esc(t("th_time"))}</th><th>${esc(t("th_size"))}</th><th>${esc(t("th_actions"))}</th></tr></thead><tbody>${backupRows || `<tr><td colspan=4 style='color:var(--muted)'>${esc(t("backups_empty"))}</td></tr>`}</tbody></table>
+          <table><thead><tr><th>${esc(t("th_backup_id"))}</th><th>${esc(t("th_time"))}</th><th>${esc(t("th_size"))}</th><th>${esc(t("th_actions"))}</th></tr></thead><tbody>${backupRows || `<tr><td colspan="4" style="color:var(--muted)">${esc(t("backups_empty"))}</td></tr>`}</tbody></table>
         </div>`;
       const saveModes = async () => {
         try {
@@ -464,23 +554,28 @@
     }
 
     if (activeView === "rules") {
-      const grpBtns = snapshot.groups.map((g) => `
+      const rules = asArray(snapshot.rules);
+      const groups = asArray(snapshot.groups);
+      const grpBtns = groups.map((g) => `
         <div style="display:flex;align-items:center;gap:6px;background:var(--panel-alt);padding:6px 10px;border-radius:8px;border:1px solid var(--border)">
-          <span><strong>${esc(g.name)}</strong> (${g.enabled}/${g.total})</span>
+          <span><strong>${esc(g.name)}</strong> (${esc(g.enabled)}/${esc(g.total)})</span>
           <button class="btn btn-sm" data-grp-on="${esc(g.name)}">${esc(t("btn_on"))}</button>
           <button class="btn btn-sm" data-grp-off="${esc(g.name)}">${esc(t("btn_off"))}</button>
         </div>`).join("");
-      const rows = snapshot.rules.map((r) => `
+      const rows = rules.map((r) => {
+        const doms = asArray(r.domains);
+        return `
         <tr>
           <td><input type="checkbox" ${r.enabled ? "checked" : ""} data-toggle-rule="${esc(r.id)}" /></td>
           <td><strong>${esc(r.name)}</strong><div style="font-size:11px;color:var(--muted)">${esc(r.id)}</div></td>
           <td>${esc(r.group)}</td>
-          <td><code>${esc((r.domains || []).slice(0, 3).join(", "))}${r.domains.length > 3 ? ` +${r.domains.length - 3}` : ""}</code></td>
+          <td><code>${esc(doms.slice(0, 3).join(", "))}${doms.length > 3 ? ` +${esc(doms.length - 3)}` : ""}</code></td>
           <td>
             <button class="btn btn-sm" data-edit-rule="${esc(r.id)}">${esc(t("rules_edit_btn"))}</button>
             <button class="btn btn-sm btn-danger" data-del-rule="${esc(r.id)}">${esc(t("rules_del_btn"))}</button>
           </td>
-        </tr>`).join("");
+        </tr>`;
+      }).join("");
       root.innerHTML = `
         <div class="card">
           <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
@@ -514,14 +609,27 @@
       };
       $("btnRuleSave").onclick = async () => {
         try {
+          const id = $("ruleId").value.trim();
+          const name = $("ruleName").value.trim();
+          const group = $("ruleGroup").value.trim() || "Custom";
           const doms = $("ruleDomains").value.split(",").map((s) => s.trim()).filter(Boolean);
-          await api("POST", "/api/v1/rules", {
-            id: $("ruleId").value.trim(),
-            name: $("ruleName").value.trim(),
-            group: $("ruleGroup").value.trim() || "Custom",
-            enabled: true,
-            domains: doms,
-          });
+          const existing = rules.find((x) => x.id === id);
+          if (existing) {
+            // Use PATCH when updating an existing rule to preserve staticIPs, resolveDomains, port, probeUrl, and note.
+            await api("PATCH", `/api/v1/rules/${encodeURIComponent(id)}`, {
+              name,
+              group,
+              domains: doms,
+            });
+          } else {
+            await api("POST", "/api/v1/rules", {
+              id,
+              name,
+              group,
+              enabled: true,
+              domains: doms,
+            });
+          }
           toast(t("toast_rule_saved"));
           await loadSnapshot();
         } catch (e) { toast(e.message, true); }
@@ -536,13 +644,13 @@
       });
       root.querySelectorAll("[data-edit-rule]").forEach((b) => {
         b.onclick = () => {
-          const r = snapshot.rules.find((x) => x.id === b.dataset.editRule);
+          const r = rules.find((x) => x.id === b.dataset.editRule);
           if (!r) return;
           $("ruleId").value = r.id || "";
           $("ruleName").value = r.name || "";
           $("ruleGroup").value = r.group || "";
-          $("ruleDomains").value = (r.domains || []).join(", ");
-          $("ruleId").focus();
+          $("ruleDomains").value = asArray(r.domains).join(", ");
+          $("ruleName").focus();
         };
       });
       root.querySelectorAll("[data-del-rule]").forEach((b) => {
@@ -572,14 +680,14 @@
     }
 
     if (activeView === "subscriptions") {
-      const subs = snapshot.subscriptions || [];
+      const subs = asArray(snapshot.subscriptions);
       const rows = subs.map((s) => `
         <tr>
           <td><input type="checkbox" ${s.enabled ? "checked" : ""} data-sub-toggle="${esc(s.id)}" /></td>
           <td><strong>${esc(s.name || s.id)}</strong><div style="font-size:11px;color:var(--muted)">${esc(s.id)} ${s.groupPrefix ? `· ${esc(s.groupPrefix)}` : ""}</div></td>
           <td><code style="font-size:11px">${esc(s.url)}</code></td>
-          <td>${s.updateIntervalSec > 0 ? `${s.updateIntervalSec}s` : esc(t("subs_manual"))} · ${esc(s.autoApply ? t("subs_auto_label") : t("subs_pull_label"))}</td>
-          <td>${s.ruleCount || 0}</td>
+          <td>${s.updateIntervalSec > 0 ? `${esc(s.updateIntervalSec)}s` : esc(t("subs_manual"))} · ${esc(s.autoApply ? t("subs_auto_label") : t("subs_pull_label"))}</td>
+          <td>${esc(s.ruleCount || 0)}</td>
           <td>${s.lastError ? `<span class="badge fail">${esc(s.lastError)}</span>` : `<span class="badge ok">${esc(s.lastSuccessAt ? s.lastSuccessAt.slice(0, 19).replace("T", " ") : t("subs_ready"))}</span>`}</td>
           <td style="white-space:nowrap">
             <button class="btn btn-sm" data-sub-edit="${esc(s.id)}">${esc(t("subs_edit_btn"))}</button>
@@ -595,29 +703,38 @@
             <button class="btn btn-primary" id="btnSubSyncAll">${esc(t("subs_sync_all"))}</button>
           </div>
           <div class="toolbar" style="flex-wrap:wrap;gap:8px;margin-bottom:14px">
-            <input id="subId" placeholder="${esc(t("subs_ph_id"))}" style="width:140px" />
-            <input id="subName" placeholder="${esc(t("subs_ph_name"))}" style="width:140px" />
-            <input id="subUrl" placeholder="${esc(t("subs_ph_url"))}" style="min-width:240px;flex:1" />
-            <input id="subInt" type="number" value="3600" min="0" style="width:90px" />
-            <input id="subPrefix" placeholder="${esc(t("subs_ph_prefix"))}" style="width:110px" />
-            <input id="subSha" placeholder="${esc(t("subs_ph_sha256"))}" style="width:180px" />
+            <input id="subId" placeholder="${esc(t("subs_ph_id"))}" style="width:130px" />
+            <input id="subName" placeholder="${esc(t("subs_ph_name"))}" style="width:130px" />
+            <input id="subUrl" placeholder="${esc(t("subs_ph_url"))}" style="min-width:220px;flex:1" />
+            <input id="subInt" type="number" value="3600" min="0" style="width:85px" />
+            <input id="subPrefix" placeholder="${esc(t("subs_ph_prefix"))}" style="width:105px" />
+            <input id="subSha" placeholder="${esc(t("subs_ph_sha256"))}" style="width:170px" />
+            <input id="subPubKey" placeholder="${esc(t("subs_ph_ed25519_pub"))}" style="width:170px" />
+            <input id="subSig" placeholder="${esc(t("subs_ph_ed25519_sig"))}" style="width:170px" />
             <label style="display:flex;align-items:center;gap:5px"><input id="subAuto" type="checkbox" checked /> ${esc(t("subs_auto_apply"))}</label>
             <button class="btn btn-primary" id="btnSubAdd">${esc(t("subs_save"))}</button>
           </div>
-          <table><thead><tr><th>${esc(t("th_on"))}</th><th>${esc(t("th_sub_name"))}</th><th>${esc(t("th_cloud_url"))}</th><th>${esc(t("th_schedule"))}</th><th>${esc(t("th_rules"))}</th><th>${esc(t("th_status"))}</th><th>${esc(t("th_actions"))}</th></tr></thead><tbody>${rows || `<tr><td colspan=7 style='color:var(--muted)'>${esc(t("subs_empty"))}</td></tr>`}</tbody></table>
+          <table><thead><tr><th>${esc(t("th_on"))}</th><th>${esc(t("th_sub_name"))}</th><th>${esc(t("th_cloud_url"))}</th><th>${esc(t("th_schedule"))}</th><th>${esc(t("th_rules"))}</th><th>${esc(t("th_status"))}</th><th>${esc(t("th_actions"))}</th></tr></thead><tbody>${rows || `<tr><td colspan="7" style="color:var(--muted)">${esc(t("subs_empty"))}</td></tr>`}</tbody></table>
         </div>`;
       $("btnSubAdd").onclick = async () => {
         try {
-          await api("POST", "/api/v1/subscriptions", {
-            id: $("subId").value.trim(),
+          const id = $("subId").value.trim();
+          const body = {
             name: $("subName").value.trim(),
             url: $("subUrl").value.trim(),
-            enabled: true,
             updateIntervalSec: Number($("subInt").value) || 0,
             autoApply: $("subAuto").checked,
             groupPrefix: $("subPrefix").value.trim(),
             expectedSha256: $("subSha").value.trim(),
-          });
+            ed25519PublicKey: $("subPubKey").value.trim(),
+            signature: $("subSig").value.trim(),
+          };
+          const existing = subs.find((x) => x.id === id);
+          if (existing) {
+            await api("PATCH", `/api/v1/subscriptions/${encodeURIComponent(id)}`, body);
+          } else {
+            await api("POST", "/api/v1/subscriptions", { id, enabled: true, ...body });
+          }
           toast(t("toast_sub_saved"));
           await loadSnapshot();
         } catch (e) { toast(e.message, true); }
@@ -625,7 +742,7 @@
       $("btnSubSyncAll").onclick = async () => {
         try {
           const res = await api("POST", "/api/v1/subscriptions/sync-all", {});
-          toast(`Synced ${(res || []).length}`);
+          toast(`Synced ${asArray(res).length}`);
           await loadSnapshot();
         } catch (e) { toast(e.message, true); }
       };
@@ -645,6 +762,8 @@
           $("subInt").value = s.updateIntervalSec ?? 3600;
           $("subPrefix").value = s.groupPrefix || "";
           $("subSha").value = s.expectedSha256 || "";
+          $("subPubKey").value = s.ed25519PublicKey || "";
+          $("subSig").value = s.signature || "";
           $("subAuto").checked = !!s.autoApply;
           $("subName").focus();
         };
@@ -677,28 +796,28 @@
     }
 
     if (activeView === "results") {
-      const rows = (snapshot.lastResults || []).map((r) => `
+      const rows = asArray(snapshot.lastResults).map((r) => `
         <tr>
           <td><strong>${esc(r.ruleName)}</strong></td>
           <td><span class="badge ${r.sniBlocked ? "fail" : r.status === "ok" || r.status === "reused" ? "ok" : "warn"}">${esc(r.status)}</span></td>
           <td><code>${esc(r.selectedIp || "-")}</code></td>
-          <td>${r.bestLatencyMs ? r.bestLatencyMs.toFixed(1) + " ms" : "-"}</td>
-          <td>${r.jitterMs ? r.jitterMs.toFixed(1) + " ms" : "-"}</td>
+          <td>${esc(r.bestLatencyMs ? r.bestLatencyMs.toFixed(1) + " ms" : "-")}</td>
+          <td>${esc(r.jitterMs ? r.jitterMs.toFixed(1) + " ms" : "-")}</td>
           <td>${esc(r.reason || (r.cloudflareActive ? "CF Edge" : ""))}</td>
         </tr>`).join("");
-      root.innerHTML = `<div class="card"><h3 style="margin-bottom:12px">${esc(t("results_title"))}</h3><table><thead><tr><th>${esc(t("th_rule"))}</th><th>${esc(t("th_status"))}</th><th>${esc(t("th_best_ip"))}</th><th>${esc(t("th_latency"))}</th><th>${esc(t("th_jitter"))}</th><th>${esc(t("th_notes"))}</th></tr></thead><tbody>${rows || `<tr><td colspan=6 style='color:var(--muted)'>${esc(t("results_empty"))}</td></tr>`}</tbody></table></div>`;
+      root.innerHTML = `<div class="card"><h3 style="margin-bottom:12px">${esc(t("results_title"))}</h3><table><thead><tr><th>${esc(t("th_rule"))}</th><th>${esc(t("th_status"))}</th><th>${esc(t("th_best_ip"))}</th><th>${esc(t("th_latency"))}</th><th>${esc(t("th_jitter"))}</th><th>${esc(t("th_notes"))}</th></tr></thead><tbody>${rows || `<tr><td colspan="6" style="color:var(--muted)">${esc(t("results_empty"))}</td></tr>`}</tbody></table></div>`;
       return;
     }
 
     if (activeView === "resolvers") {
-      const rows = resolverBench.map((n) => `<tr><td>${esc(n.name)}</td><td>${esc(n.type.toUpperCase())}</td><td><code>${esc(n.address)}</code></td><td><span class="badge ${n.success ? "ok" : "fail"}">${n.success ? "OK" : "FAIL"}</span></td><td>${n.latencyMs.toFixed(1)} ms</td><td>${esc((n.ips || []).join(", ") || n.error || "-")}</td></tr>`).join("");
+      const rows = asArray(resolverBench).map((n) => `<tr><td>${esc(n.name)}</td><td>${esc(String(n.type || "").toUpperCase())}</td><td><code>${esc(n.address)}</code></td><td><span class="badge ${n.success ? "ok" : "fail"}">${n.success ? "OK" : "FAIL"}</span></td><td>${esc(Number(n.latencyMs || 0).toFixed(1))} ms</td><td>${esc(asArray(n.ips).join(", ") || n.error || "-")}</td></tr>`).join("");
       root.innerHTML = `
         <div class="card">
           <div class="toolbar">
             <input id="benchDomain" value="store.steampowered.com" />
             <button class="btn btn-primary" id="btnRunBench">${esc(t("resolvers_bench_btn"))}</button>
           </div>
-          <table><thead><tr><th>${esc(t("th_name"))}</th><th>${esc(t("th_type"))}</th><th>${esc(t("th_address"))}</th><th>${esc(t("th_status"))}</th><th>${esc(t("th_latency"))}</th><th>${esc(t("th_result_err"))}</th></tr></thead><tbody>${rows || `<tr><td colspan=6 style='color:var(--muted)'>${esc(t("resolvers_empty"))}</td></tr>`}</tbody></table>
+          <table><thead><tr><th>${esc(t("th_name"))}</th><th>${esc(t("th_type"))}</th><th>${esc(t("th_address"))}</th><th>${esc(t("th_status"))}</th><th>${esc(t("th_latency"))}</th><th>${esc(t("th_result_err"))}</th></tr></thead><tbody>${rows || `<tr><td colspan="6" style="color:var(--muted)">${esc(t("resolvers_empty"))}</td></tr>`}</tbody></table>
         </div>`;
       $("btnRunBench").onclick = async () => {
         try {
@@ -717,7 +836,7 @@
           <div class="card">
             <h3>${esc(t("proxy_title"))}</h3>
             <p style="margin:8px 0;color:var(--muted)">${esc(t("th_status"))}: <strong>${esc(p.running ? t("status_running") : t("status_stopped"))}</strong> · <code>${esc(p.listen)}</code> · SNI: <strong>${esc(p.sniMode)}</strong></p>
-            <p style="margin-bottom:12px;color:var(--muted)">HTTPS: ${p.httpsRequests} · Tunneled: ${p.tunneledConns} · Cert LRU: ${p.certCacheSize}</p>
+            <p style="margin-bottom:12px;color:var(--muted)">HTTPS: ${esc(p.httpsRequests)} · Tunneled: ${esc(p.tunneledConns)} · Cert LRU: ${esc(p.certCacheSize)}</p>
             <div class="toolbar">
               <button class="btn btn-primary" id="pStart">${esc(t("proxy_start"))}</button>
               <button class="btn btn-danger" id="pStop">${esc(t("proxy_stop"))}</button>
@@ -726,7 +845,7 @@
           </div>
           <div class="card">
             <h3>${esc(t("ca_title"))}</h3>
-            <p style="margin:8px 0;color:var(--muted)">Exists: <strong>${ca.exists}</strong> · Trusted: <strong>${ca.systemTrusted}</strong></p>
+            <p style="margin:8px 0;color:var(--muted)">Exists: <strong>${esc(ca.exists)}</strong> · Trusted: <strong>${esc(ca.systemTrusted)}</strong></p>
             <p style="margin-bottom:12px;color:var(--muted);font-size:12px">${esc(ca.systemTrustDetail || ca.error || ca.certPath)}</p>
             <div class="toolbar">
               <button class="btn" id="caInit">${esc(t("ca_init"))}</button>
@@ -747,41 +866,41 @@
     if (activeView === "scheduler") {
       const sc = snapshot.scheduler;
       const ipu = snapshot.ipAutoUpdate || { enabled: false, running: false, intervalSec: 3600, attemptsPerInterval: 3, attemptSpacingSec: 1200, retryBackoffSec: 30, refreshCloudflarePool: true, probeOnUpdate: true, applyOnUpdate: false, customFeedUrls: [], recentEvents: [] };
-      const evRows = (sc.recentEvents || []).slice().reverse().map((e) => `<tr><td>${esc(e.timestamp)}</td><td><span class="badge">${esc(e.kind)}</span></td><td>${esc(e.message)}</td></tr>`).join("");
-      const ipRows = (ipu.recentEvents || []).slice().reverse().map((e) => `<tr><td>${esc(e.timestamp)}</td><td><span class="badge ${e.kind === "error" ? "fail" : e.kind === "updated" ? "ok" : ""}">${esc(e.kind)}</span></td><td>${e.poolSize || "-"}</td><td>${esc(e.message)}</td></tr>`).join("");
+      const evRows = asArray(sc.recentEvents).slice().reverse().map((e) => `<tr><td>${esc(e.timestamp)}</td><td><span class="badge">${esc(e.kind)}</span></td><td>${esc(e.message)}</td></tr>`).join("");
+      const ipRows = asArray(ipu.recentEvents).slice().reverse().map((e) => `<tr><td>${esc(e.timestamp)}</td><td><span class="badge ${e.kind === "error" ? "fail" : e.kind === "updated" ? "ok" : ""}">${esc(e.kind)}</span></td><td>${esc(e.poolSize || "-")}</td><td>${esc(e.message)}</td></tr>`).join("");
       root.innerHTML = `
         <div class="card" style="margin-bottom:14px">
           <h3>${esc(t("ipup_title"))}</h3>
           <p style="margin:6px 0 12px;color:var(--muted);font-size:12px">
-            <strong>${esc(ipu.running ? t("status_running") : t("status_stopped"))}</strong> · ${ipu.attemptsPerInterval}/${ipu.intervalSec}s (${ipu.attemptSpacingSec}s) · ${ipu.attemptsInWindow || 0}/${ipu.totalAttempts || 0} · Pool: ${ipu.lastPoolSize || 0}
+            <strong>${esc(ipu.running ? t("status_running") : t("status_stopped"))}</strong> · ${esc(ipu.attemptsPerInterval)}/${esc(ipu.intervalSec)}s (${esc(ipu.attemptSpacingSec)}s) · ${esc(ipu.attemptsInWindow || 0)}/${esc(ipu.totalAttempts || 0)} · Pool: ${esc(ipu.lastPoolSize || 0)}
           </p>
           <div class="toolbar" style="flex-wrap:wrap;gap:10px">
             <label style="display:flex;align-items:center;gap:5px"><input id="ipEnabled" type="checkbox" ${ipu.enabled ? "checked" : ""} /> ${esc(t("ipup_enabled"))}</label>
-            <label>${esc(t("ipup_interval"))} <input id="ipInterval" type="number" min="1" value="${ipu.intervalSec}" style="width:90px" /></label>
-            <label>${esc(t("ipup_attempts"))} <input id="ipAttempts" type="number" min="1" max="120" value="${ipu.attemptsPerInterval}" style="width:75px" /></label>
-            <label>${esc(t("ipup_backoff"))} <input id="ipBackoff" type="number" min="1" value="${ipu.retryBackoffSec}" style="width:75px" /></label>
+            <label>${esc(t("ipup_interval"))} <input id="ipInterval" type="number" min="1" value="${esc(ipu.intervalSec)}" style="width:90px" /></label>
+            <label>${esc(t("ipup_attempts"))} <input id="ipAttempts" type="number" min="1" max="120" value="${esc(ipu.attemptsPerInterval)}" style="width:75px" /></label>
+            <label>${esc(t("ipup_backoff"))} <input id="ipBackoff" type="number" min="1" value="${esc(ipu.retryBackoffSec)}" style="width:75px" /></label>
             <label style="display:flex;align-items:center;gap:5px"><input id="ipRefreshCF" type="checkbox" ${ipu.refreshCloudflarePool ? "checked" : ""} /> ${esc(t("ipup_refresh_cf"))}</label>
             <label style="display:flex;align-items:center;gap:5px"><input id="ipProbe" type="checkbox" ${ipu.probeOnUpdate ? "checked" : ""} /> ${esc(t("ipup_probe"))}</label>
             <label style="display:flex;align-items:center;gap:5px"><input id="ipApply" type="checkbox" ${ipu.applyOnUpdate ? "checked" : ""} /> ${esc(t("ipup_apply"))}</label>
           </div>
           <div class="toolbar" style="margin-top:8px">
-            <input id="ipFeeds" value="${esc((ipu.customFeedUrls || []).join(", "))}" placeholder="${esc(t("ipup_feeds_ph"))}" style="flex:1;min-width:260px" />
+            <input id="ipFeeds" value="${esc(asArray(ipu.customFeedUrls).join(", "))}" placeholder="${esc(t("ipup_feeds_ph"))}" style="flex:1;min-width:260px" />
             <button class="btn btn-primary" id="ipSave">${esc(t("ipup_save"))}</button>
             <button class="btn" id="ipRunNow">${esc(t("ipup_run_now"))}</button>
             <button class="btn" id="ipStart">${esc(t("ipup_start"))}</button>
             <button class="btn btn-danger" id="ipStop">${esc(t("ipup_stop"))}</button>
           </div>
-          <table><thead><tr><th>${esc(t("th_time"))}</th><th>${esc(t("th_kind"))}</th><th>${esc(t("th_pool"))}</th><th>${esc(t("th_event"))}</th></tr></thead><tbody>${ipRows || `<tr><td colspan=4 style='color:var(--muted)'>${esc(t("ipup_empty"))}</td></tr>`}</tbody></table>
+          <table><thead><tr><th>${esc(t("th_time"))}</th><th>${esc(t("th_kind"))}</th><th>${esc(t("th_pool"))}</th><th>${esc(t("th_event"))}</th></tr></thead><tbody>${ipRows || `<tr><td colspan="4" style="color:var(--muted)">${esc(t("ipup_empty"))}</td></tr>`}</tbody></table>
         </div>
         <div class="card">
           <h3>${esc(t("sched_title"))}</h3>
           <div class="toolbar" style="margin-top:12px">
-            <label>${esc(t("sched_refresh"))} <input id="scRef" type="number" value="${sc.refreshIntervalSec}" style="width:100px" /></label>
-            <label>${esc(t("sched_health"))} <input id="scHealth" type="number" value="${sc.healthCheckSec}" style="width:100px" /></label>
+            <label>${esc(t("sched_refresh"))} <input id="scRef" type="number" value="${esc(sc.refreshIntervalSec)}" style="width:100px" /></label>
+            <label>${esc(t("sched_health"))} <input id="scHealth" type="number" value="${esc(sc.healthCheckSec)}" style="width:100px" /></label>
             <button class="btn btn-primary" id="scStart">${esc(t("ipup_start"))}</button>
             <button class="btn btn-danger" id="scStop">${esc(t("ipup_stop"))}</button>
           </div>
-          <table><thead><tr><th>${esc(t("th_time"))}</th><th>${esc(t("th_kind"))}</th><th>${esc(t("th_event"))}</th></tr></thead><tbody>${evRows || `<tr><td colspan=3 style='color:var(--muted)'>${esc(t("sched_empty"))}</td></tr>`}</tbody></table>
+          <table><thead><tr><th>${esc(t("th_time"))}</th><th>${esc(t("th_kind"))}</th><th>${esc(t("th_event"))}</th></tr></thead><tbody>${evRows || `<tr><td colspan="3" style="color:var(--muted)">${esc(t("sched_empty"))}</td></tr>`}</tbody></table>
         </div>`;
       $("ipSave").onclick = async () => {
         try {
@@ -823,7 +942,7 @@
     }
 
     if (activeView === "doctor") {
-      const items = (doctorReport?.items || []).map((it) => {
+      const items = asArray(doctorReport?.items).map((it) => {
         const cls = it.status === "ok" || it.status === "warn" || it.status === "fail" ? it.status : "";
         return `<tr><td><span class="badge ${cls}">${esc((it.status || "").toUpperCase())}</span></td><td><strong>${esc(it.name)}</strong></td><td>${esc(it.detail)}<div style="font-size:12px;color:var(--muted)">${esc(it.hint || "")}</div></td></tr>`;
       }).join("");
@@ -833,7 +952,7 @@
             <button class="btn btn-primary" id="btnDocRun">${esc(t("doctor_run"))}</button>
             <button class="btn" id="btnDocBundle">${esc(t("doctor_bundle_btn"))}</button>
           </div>
-          <table><thead><tr><th>${esc(t("th_status"))}</th><th>${esc(t("th_check"))}</th><th>${esc(t("th_detail_hint"))}</th></tr></thead><tbody>${items || `<tr><td colspan=3 style='color:var(--muted)'>${esc(t("doctor_empty"))}</td></tr>`}</tbody></table>
+          <table><thead><tr><th>${esc(t("th_status"))}</th><th>${esc(t("th_check"))}</th><th>${esc(t("th_detail_hint"))}</th></tr></thead><tbody>${items || `<tr><td colspan="3" style="color:var(--muted)">${esc(t("doctor_empty"))}</td></tr>`}</tbody></table>
         </div>`;
       $("btnDocRun").onclick = async () => {
         try { doctorReport = await api("GET", `/api/v1/doctor?lang=${encodeURIComponent(lang)}`); renderView(); }
@@ -852,6 +971,7 @@
             a.href = URL.createObjectURL(blob);
             a.download = "networkhelper-support-bundle.json";
             a.click();
+            setTimeout(() => URL.revokeObjectURL(a.href), 1000);
           }
         } catch (e) { toast(e.message, true); }
       };
@@ -860,8 +980,8 @@
 
     if (activeView === "logs") {
       const text = logsTab === "audit"
-        ? auditList.map((a) => `${a.timestamp} [${a.outcome || ""}] ${a.action} (${a.actor || "api"}) ${a.detail || ""}`).join("\n")
-        : logsList.map((l) => `${l.timestamp} [${(l.level || "").toUpperCase()}] ${l.component}: ${l.message}`).join("\n");
+        ? asArray(auditList).map((a) => `${a.timestamp} [${a.outcome || ""}] ${a.action} (${a.actor || "api"}) ${a.detail || ""}`).join("\n")
+        : asArray(logsList).map((l) => `${l.timestamp} [${(l.level || "").toUpperCase()}] ${l.component}: ${l.message}`).join("\n");
       const emptyMsg = logsTab === "audit" ? t("audit_empty") : t("logs_empty");
       root.innerHTML = `
         <div class="card">
@@ -876,12 +996,12 @@
         </div>`;
       $("tabLiveLogs").onclick = async () => {
         logsTab = "live";
-        try { logsList = await api("GET", "/api/v1/logs?limit=200"); } catch {}
+        try { logsList = asArray(await api("GET", "/api/v1/logs?limit=200")); } catch {}
         renderView();
       };
       $("tabAuditLogs").onclick = async () => {
         logsTab = "audit";
-        try { auditList = await api("GET", "/api/v1/audit?limit=100"); } catch {}
+        try { auditList = asArray(await api("GET", "/api/v1/audit?limit=100")); } catch {}
         renderView();
       };
     }
@@ -901,8 +1021,8 @@
       }
       if (activeView === "logs") {
         try {
-          if (logsTab === "audit") auditList = await api("GET", "/api/v1/audit?limit=100");
-          else if (logsList.length === 0) logsList = await api("GET", "/api/v1/logs?limit=200");
+          if (logsTab === "audit") auditList = asArray(await api("GET", "/api/v1/audit?limit=100"));
+          else if (logsList.length === 0) logsList = asArray(await api("GET", "/api/v1/logs?limit=200"));
         } catch {}
       }
       if (activeView === "settings") {
@@ -928,12 +1048,14 @@
   };
   $("btnTheme").onclick = () => { theme = theme === "dark" ? "light" : "dark"; localStorage.setItem("nh_theme", theme); document.documentElement.setAttribute("data-theme", theme); };
   $("modalClose").onclick = closeModal;
+  $("modalBackdrop").onclick = (e) => { if (e.target === $("modalBackdrop")) closeModal(); };
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeModal(); });
   $("btnHealth").onclick = async () => { try { await api("POST", "/api/v1/jobs/health", { source: "webui" }); toast(t("toast_health_started")); } catch (e) { toast(e.message, true); } };
   $("btnProbe").onclick = async () => { try { await api("POST", "/api/v1/jobs/probe", { source: "webui" }); toast(t("toast_probe_started")); } catch (e) { toast(e.message, true); } };
   $("btnPreview").onclick = async () => { try { await api("POST", "/api/v1/apply/previews", { source: "webui" }); toast(t("toast_preview_started")); } catch (e) { toast(e.message, true); } };
   $("btnRestore").onclick = async () => {
     if (!confirm(t("restore_confirm"))) return;
-    try { const out = await api("POST", "/api/v1/hosts/restore", { fromBackup: false }); toast(`Restored (DNS flush: ${out.flush.status})`); await loadSnapshot(); } catch (e) { toast(e.message, true); }
+    try { const out = await api("POST", "/api/v1/hosts/restore", { fromBackup: false }); toast(`Restored (DNS flush: ${out.flush?.status || "ok"})`); await loadSnapshot(); } catch (e) { toast(e.message, true); }
   };
   $("btnCancelJob").onclick = async () => {
     if (!snapshot?.activeJob) return;

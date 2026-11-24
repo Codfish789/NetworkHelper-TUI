@@ -26,7 +26,7 @@ func TestWebUIDefaultLoopbackNoAuthAndSecurityGuards(t *testing.T) {
 			_, _ = io.WriteString(w, `{"jobId":"j-1","status":"running"}`)
 			return
 		}
-		_, _ = io.WriteString(w, `{"version":"1.0.0","protocolVersion":"1.0"}`)
+		_, _ = io.WriteString(w, `{"version":"1.1.0","protocolVersion":"1.0"}`)
 	}))
 	defer coreMock.Close()
 
@@ -35,6 +35,32 @@ func TestWebUIDefaultLoopbackNoAuthAndSecurityGuards(t *testing.T) {
 	if _, err := badSrv.Start(); err == nil {
 		_ = badSrv.Stop()
 		t.Fatalf("expected non-loopback WebUI bind to be rejected by default")
+	}
+
+	// Verify AllowLAN=true without RequireAuth=true is rejected.
+	badLAN := NewServer(Options{Listen: "0.0.0.0:0", AllowLAN: true, RequireAuth: false, Client: client.New(client.Config{HTTPURL: coreMock.URL, Secret: coreSecret})})
+	if _, err := badLAN.Start(); err == nil {
+		_ = badLAN.Stop()
+		t.Fatalf("expected AllowLAN without RequireAuth to be rejected")
+	}
+
+	// Verify short static token (<16 chars) is rejected.
+	badTok := NewServer(Options{Listen: "127.0.0.1:0", RequireAuth: true, Token: "short", Client: client.New(client.Config{HTTPURL: coreMock.URL, Secret: coreSecret})})
+	if _, err := badTok.Start(); err == nil {
+		_ = badTok.Stop()
+		t.Fatalf("expected short static token to be rejected")
+	}
+
+	// Verify bad TLS paths fail fast synchronously in Start().
+	badTLS := NewServer(Options{
+		Listen:      "127.0.0.1:0",
+		TLSCertFile: filepath.Join(t.TempDir(), "missing-cert.pem"),
+		TLSKeyFile:  filepath.Join(t.TempDir(), "missing-key.pem"),
+		Client:      client.New(client.Config{HTTPURL: coreMock.URL, Secret: coreSecret}),
+	})
+	if _, err := badTLS.Start(); err == nil {
+		_ = badTLS.Stop()
+		t.Fatalf("expected missing TLS keypair to fail synchronously in Start()")
 	}
 
 	// Default configuration: 127.0.0.1 only, NO token auth required.
@@ -62,10 +88,13 @@ func TestWebUIDefaultLoopbackNoAuthAndSecurityGuards(t *testing.T) {
 		t.Fatalf("expected strict CSP header, got %q", csp)
 	}
 
-	// 2. /webui/config reports authActive=false, allowLan=false by default.
+	// 2. /webui/config reports authActive=false, allowLan=false by default and sets Cache-Control: no-store.
 	cfgResp, err := http.Get(baseURL + "/webui/config")
 	if err != nil || cfgResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /webui/config failed: resp=%v err=%v", cfgResp, err)
+	}
+	if cfgResp.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store on /webui/config, got %q", cfgResp.Header.Get("Cache-Control"))
 	}
 	var pub PublicConfig
 	_ = json.NewDecoder(cfgResp.Body).Decode(&pub)
@@ -78,6 +107,9 @@ func TestWebUIDefaultLoopbackNoAuthAndSecurityGuards(t *testing.T) {
 	resp2, err := http.Get(baseURL + "/api/v1/info")
 	if err != nil || resp2.StatusCode != http.StatusOK {
 		t.Fatalf("expected default no-auth /api/v1/info to succeed, got %v err=%v", resp2, err)
+	}
+	if resp2.Header.Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected Cache-Control: no-store on /api/v1/info")
 	}
 	body2, _ := io.ReadAll(resp2.Body)
 	_ = resp2.Body.Close()
@@ -108,7 +140,7 @@ func TestWebUIDefaultLoopbackNoAuthAndSecurityGuards(t *testing.T) {
 	}
 	_ = sameResp.Body.Close()
 
-	// 6. Mutating POST without X-NH-Control is rejected (403); with header succeeds (200).
+	// 6. Mutating POST without X-NH-Control is rejected (403); with cross-site Sec-Fetch-Site rejected (403); valid succeeds (200).
 	postNoHdr, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/jobs/probe", strings.NewReader(`{}`))
 	rNoHdr, _ := http.DefaultClient.Do(postNoHdr)
 	_ = rNoHdr.Body.Close()
@@ -116,8 +148,18 @@ func TestWebUIDefaultLoopbackNoAuthAndSecurityGuards(t *testing.T) {
 		t.Fatalf("expected 403 for POST without X-NH-Control, got %d", rNoHdr.StatusCode)
 	}
 
+	postCrossSite, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/jobs/probe", strings.NewReader(`{}`))
+	postCrossSite.Header.Set("X-NH-Control", "1")
+	postCrossSite.Header.Set("Sec-Fetch-Site", "cross-site")
+	rCross, _ := http.DefaultClient.Do(postCrossSite)
+	_ = rCross.Body.Close()
+	if rCross.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site Sec-Fetch-Site POST, got %d", rCross.StatusCode)
+	}
+
 	postOk, _ := http.NewRequest(http.MethodPost, baseURL+"/api/v1/jobs/probe", strings.NewReader(`{}`))
 	postOk.Header.Set("X-NH-Control", "1")
+	postOk.Header.Set("Sec-Fetch-Site", "same-origin")
 	rOk, _ := http.DefaultClient.Do(postOk)
 	_ = rOk.Body.Close()
 	if rOk.StatusCode != http.StatusOK {
@@ -134,9 +176,11 @@ func TestWebUIDefaultLoopbackNoAuthAndSecurityGuards(t *testing.T) {
 	}
 }
 
-func TestWebUIOptionalTokenAuthAndSSETicket(t *testing.T) {
+func TestWebUIOptionalTokenAuthRedactionAndLANHostRewrite(t *testing.T) {
 	const coreSecret = "core-secret-abc"
+	var seenCoreHost atomic.Value
 	coreMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenCoreHost.Store(r.Host)
 		if r.Header.Get("Authorization") != "Bearer "+coreSecret {
 			http.Error(w, "unauthorized core", http.StatusUnauthorized)
 			return
@@ -153,6 +197,7 @@ func TestWebUIOptionalTokenAuthAndSSETicket(t *testing.T) {
 	cli := client.New(client.Config{HTTPURL: coreMock.URL, Secret: coreSecret})
 	srv := NewServer(Options{
 		Listen:      "127.0.0.1:0",
+		AllowLAN:    true,
 		RequireAuth: true,
 		Client:      cli,
 	})
@@ -168,30 +213,50 @@ func TestWebUIOptionalTokenAuthAndSSETicket(t *testing.T) {
 	}
 	baseURL, tok := strings.TrimRight(parts[0], "/"), parts[1]
 
-	// 1. Unauthenticated /api/v1/info returns 401.
+	// 1. Unauthenticated GET /webui/config returns minimal redacted response (no listen/TLS paths).
+	rCfgUnauth, err := http.Get(baseURL + "/webui/config")
+	if err != nil || rCfgUnauth.StatusCode != http.StatusOK {
+		t.Fatalf("GET /webui/config unauth failed: %v %v", rCfgUnauth, err)
+	}
+	var pubUnauth PublicConfig
+	_ = json.NewDecoder(rCfgUnauth.Body).Decode(&pubUnauth)
+	_ = rCfgUnauth.Body.Close()
+	if !pubUnauth.AuthActive || !pubUnauth.RequireAuth || pubUnauth.Listen != "" || pubUnauth.AllowLAN {
+		t.Fatalf("expected minimal redacted PublicConfig when unauthenticated, got %+v", pubUnauth)
+	}
+
+	// 2. Unauthenticated /api/v1/info returns 401.
 	rUnauth, _ := http.Get(baseURL + "/api/v1/info")
 	_ = rUnauth.Body.Close()
 	if rUnauth.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 without Bearer token, got %d", rUnauth.StatusCode)
 	}
 
-	// 2. Authenticated /api/v1/info succeeds.
+	// 3. Authenticated /api/v1/info with LAN Host header rewrites upstream Host to Core's loopback host!
 	req, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/info", nil)
+	req.Host = "192.168.1.50:35567"
 	req.Header.Set("Authorization", "Bearer "+tok)
-	rAuth, _ := http.DefaultClient.Do(req)
+	rAuth, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("authenticated LAN request failed: %v", err)
+	}
 	_ = rAuth.Body.Close()
 	if rAuth.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 with Bearer token, got %d", rAuth.StatusCode)
+		t.Fatalf("expected 200 with Bearer token in LAN mode, got %d", rAuth.StatusCode)
+	}
+	gotCoreHost, _ := seenCoreHost.Load().(string)
+	if !strings.HasPrefix(gotCoreHost, "127.0.0.1:") {
+		t.Fatalf("expected proxyToCore to rewrite Host to Core's loopback target, got %q", gotCoreHost)
 	}
 
-	// 3. Legacy ?token= on /api/v1/events must be rejected (401).
+	// 4. Legacy ?token= on /api/v1/events must be rejected (401).
 	rLegacy, _ := http.Get(baseURL + "/api/v1/events?token=" + tok)
 	_ = rLegacy.Body.Close()
 	if rLegacy.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 for legacy ?token= on SSE, got %d", rLegacy.StatusCode)
 	}
 
-	// 4. Single-use SSE ticket works once and strips ticket before proxying to Core.
+	// 5. Single-use SSE ticket works once and strips ticket before proxying to Core.
 	tReq, _ := http.NewRequest(http.MethodPost, baseURL+"/webui/sse-ticket", strings.NewReader(`{}`))
 	tReq.Header.Set("Authorization", "Bearer "+tok)
 	tReq.Header.Set("X-NH-Control", "1")
@@ -220,13 +285,15 @@ func TestWebUIOptionalTokenAuthAndSSETicket(t *testing.T) {
 	}
 }
 
-func TestWebUICustomizableConfigPersistenceAndStaticToken(t *testing.T) {
+func TestWebUICustomizableConfigGuardrailsAndPersistence(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "webui.json")
 	coreMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{}`)
 	}))
 	defer coreMock.Close()
 
+	// Phase 1: Default unauthenticated server blocks enabling allowLan or TLS paths via HTTP PATCH,
+	// while permitting enabling requireAuth + strong static token (>=16 chars).
 	srv := NewServer(Options{
 		Listen:     "127.0.0.1:0",
 		ConfigPath: cfgPath,
@@ -238,49 +305,89 @@ func TestWebUICustomizableConfigPersistenceAndStaticToken(t *testing.T) {
 	}
 	baseURL := strings.TrimRight(launchURL, "/")
 
-	// Customize listen, allowLan, requireAuth, and static token via PATCH /webui/config.
-	patchBody := bytes.NewBufferString(`{"listen":"0.0.0.0:35599","allowLan":true,"requireAuth":true,"token":"my-custom-static-token"}`)
-	req, _ := http.NewRequest(http.MethodPatch, baseURL+"/webui/config", patchBody)
+	// Unauthenticated PATCH attempting allowLan=true must be rejected (403).
+	lanReq, _ := http.NewRequest(http.MethodPatch, baseURL+"/webui/config", bytes.NewBufferString(`{"allowLan":true,"requireAuth":true}`))
+	lanReq.Header.Set("X-NH-Control", "1")
+	lanResp, err := http.DefaultClient.Do(lanReq)
+	if err != nil {
+		t.Fatalf("unauth LAN patch request error: %v", err)
+	}
+	_ = lanResp.Body.Close()
+	if lanResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for unauthenticated allowLan=true PATCH, got %d", lanResp.StatusCode)
+	}
+
+	// Unauthenticated PATCH attempting TLS file paths must be rejected (403).
+	tlsReq, _ := http.NewRequest(http.MethodPatch, baseURL+"/webui/config", bytes.NewBufferString(`{"tlsCertFile":"/etc/cert.pem","tlsKeyFile":"/etc/key.pem"}`))
+	tlsReq.Header.Set("X-NH-Control", "1")
+	tlsResp, err := http.DefaultClient.Do(tlsReq)
+	if err != nil {
+		t.Fatalf("unauth TLS patch request error: %v", err)
+	}
+	_ = tlsResp.Body.Close()
+	if tlsResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for unauthenticated TLS path PATCH, got %d", tlsResp.StatusCode)
+	}
+
+	// Enabling requireAuth + static token (>=16 chars) over local loopback succeeds.
+	const staticTok = "my-custom-static-token-2026"
+	authPatch := bytes.NewBufferString(`{"requireAuth":true,"token":"` + staticTok + `"}`)
+	req, _ := http.NewRequest(http.MethodPatch, baseURL+"/webui/config", authPatch)
 	req.Header.Set("X-NH-Control", "1")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
-		t.Fatalf("PATCH /webui/config failed: resp=%v err=%v", resp, err)
+		t.Fatalf("PATCH /webui/config (enable auth) failed: resp=%v err=%v", resp, err)
 	}
 	rawResp, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if strings.Contains(string(rawResp), "my-custom-static-token") {
+	if strings.Contains(string(rawResp), staticTok) {
 		t.Fatalf("raw token must never be echoed in PublicConfig response: %s", string(rawResp))
-	}
-	var pub PublicConfig
-	_ = json.Unmarshal(rawResp, &pub)
-	if !pub.AllowLAN || !pub.RequireAuth || !pub.TokenConfigured || !pub.RestartRequired {
-		t.Fatalf("unexpected updated PublicConfig: %+v", pub)
 	}
 	_ = srv.Stop()
 
-	// Reload persisted config from disk and confirm all custom fields survived.
-	loaded, err := LoadConfig(cfgPath)
+	// Phase 2: Restart with auth enabled + static token -> authenticated PATCH can enable allowLan=true.
+	loaded1, err := LoadConfig(cfgPath)
 	if err != nil {
-		t.Fatalf("LoadConfig failed: %v", err)
+		t.Fatalf("LoadConfig phase 1 failed: %v", err)
 	}
-	if loaded.Listen != "0.0.0.0:35599" || !loaded.AllowLAN || !loaded.RequireAuth || loaded.Token != "my-custom-static-token" {
-		t.Fatalf("unexpected persisted config: %+v", loaded)
-	}
-
-	// Starting with a configured static token does not leak the token in the launch URL.
 	srv2 := NewServer(Options{
 		Listen:      "127.0.0.1:0",
-		RequireAuth: true,
-		Token:       loaded.Token,
+		RequireAuth: loaded1.RequireAuth,
+		Token:       loaded1.Token,
+		ConfigPath:  cfgPath,
 		Client:      client.New(client.Config{HTTPURL: coreMock.URL}),
 	})
 	u2, err := srv2.Start()
 	if err != nil {
 		t.Fatalf("Start with static token failed: %v", err)
 	}
-	defer srv2.Stop()
-	if strings.Contains(u2, "my-custom-static-token") {
+	if strings.Contains(u2, staticTok) {
 		t.Fatalf("static token must not be printed in launch URL: %s", u2)
+	}
+	baseURL2 := strings.TrimRight(u2, "/")
+
+	req2, _ := http.NewRequest(http.MethodPatch, baseURL2+"/webui/config", bytes.NewBufferString(`{"listen":"0.0.0.0:35599","allowLan":true,"requireAuth":true}`))
+	req2.Header.Set("Authorization", "Bearer "+staticTok)
+	req2.Header.Set("X-NH-Control", "1")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil || resp2.StatusCode != http.StatusOK {
+		t.Fatalf("authenticated LAN PATCH failed: resp=%v err=%v", resp2, err)
+	}
+	var pub2 PublicConfig
+	_ = json.NewDecoder(resp2.Body).Decode(&pub2)
+	_ = resp2.Body.Close()
+	if !pub2.AllowLAN || !pub2.RequireAuth || !pub2.TokenConfigured || !pub2.RestartRequired {
+		t.Fatalf("unexpected updated PublicConfig: %+v", pub2)
+	}
+	_ = srv2.Stop()
+
+	// Reload persisted config from disk and confirm all custom fields survived.
+	loaded2, err := LoadConfig(cfgPath)
+	if err != nil {
+		t.Fatalf("LoadConfig phase 2 failed: %v", err)
+	}
+	if loaded2.Listen != "0.0.0.0:35599" || !loaded2.AllowLAN || !loaded2.RequireAuth || loaded2.Token != staticTok {
+		t.Fatalf("unexpected persisted config: %+v", loaded2)
 	}
 }
 
@@ -312,14 +419,12 @@ func TestWebUIDynamicClientProviderPicksUpCoreRestart(t *testing.T) {
 	defer srv.Stop()
 	baseURL := strings.TrimRight(launchURL, "/")
 
-	// Request 1 uses secret-v1.
 	r1, err := http.Get(baseURL + "/api/v1/info")
 	if err != nil || r1.StatusCode != http.StatusOK {
 		t.Fatalf("v1 request failed: %v err=%v", r1, err)
 	}
 	_ = r1.Body.Close()
 
-	// Simulate Core restart rotating its Bearer secret to secret-v2 and TUI refreshing its client.
 	activeSecret.Store("secret-v2")
 	currentCli.Store(client.New(client.Config{HTTPURL: coreMock.URL, Secret: "secret-v2"}))
 

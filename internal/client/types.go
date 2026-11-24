@@ -512,6 +512,7 @@ type ModeStatus struct {
 type Snapshot struct {
 	Info          CoreInfo             `json:"info"`
 	Modes         ModeStatus           `json:"modes"`
+	ActiveLocale  string               `json:"activeLocale,omitempty"`
 	ConfigVersion int64                `json:"configVersion"`
 	RulesVersion  int64                `json:"rulesVersion"`
 	EventCursor   int64                `json:"eventCursor"`

@@ -5,12 +5,14 @@ package coremgr
 import (
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"strings"
 	"syscall"
 )
 
 const windowsTaskName = "NetworkHelper-Core"
+const defaultWindowsCoreIPC = `\\.\pipe\networkhelper-core`
 const createNoWindow = 0x08000000
 const detachedProcess = 0x00000008
 
@@ -45,7 +47,7 @@ func ValidateWindowsTaskArg(label, val string) error {
 	return nil
 }
 
-// BuildWindowsTaskAction validates all arguments and builds a safe Windows Task Scheduler /TR command string.
+// BuildWindowsTaskAction validates all arguments and builds a safe Windows Task Scheduler command string.
 func BuildWindowsTaskAction(opts LaunchOptions) (string, error) {
 	for _, pair := range [][2]string{
 		{"coreBinary", opts.CoreBinary},
@@ -68,6 +70,75 @@ func BuildWindowsTaskAction(opts LaunchOptions) (string, error) {
 		tr += fmt.Sprintf(` --control-ipc "%s"`, opts.ControlIPC)
 	}
 	return tr, nil
+}
+
+// BuildWindowsTaskXML generates a hardened Windows Task Scheduler 1.2 XML definition with
+// unlimited runtime (PT0S), battery operation enabled, and automatic failure restart.
+func BuildWindowsTaskXML(opts LaunchOptions) (string, error) {
+	ipc := strings.TrimSpace(opts.ControlIPC)
+	if ipc == "" {
+		ipc = defaultWindowsCoreIPC
+	}
+	opts.ControlIPC = ipc
+	for _, pair := range [][2]string{
+		{"coreBinary", opts.CoreBinary},
+		{"dataDir", opts.DataDir},
+		{"controlListen", opts.ControlListen},
+		{"controlIPC", opts.ControlIPC},
+	} {
+		if pair[1] == "" {
+			continue
+		}
+		if err := ValidateWindowsTaskArg(pair[0], pair[1]); err != nil {
+			return "", err
+		}
+	}
+	args := fmt.Sprintf(`serve --mode service --data-dir "%s"`, opts.DataDir)
+	if opts.ControlListen != "" {
+		args += fmt.Sprintf(` --control-listen "%s"`, opts.ControlListen)
+	}
+	args += fmt.Sprintf(` --control-ipc "%s"`, opts.ControlIPC)
+
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>NetworkHelper-Core Headless Network Acceleration Daemon</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger>
+      <Enabled>true</Enabled>
+    </BootTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>true</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>%s</Command>
+      <Arguments>%s</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+`, escapeXML(opts.CoreBinary), escapeXML(args)), nil
 }
 
 func platformServiceStatus(ctx context.Context) ServiceStatus {
@@ -115,16 +186,34 @@ func platformInstallService(ctx context.Context, opts LaunchOptions) error {
 	if err != nil {
 		return err
 	}
-	tr, err := BuildWindowsTaskAction(opts)
+	if err := os.MkdirAll(opts.DataDir, 0o700); err != nil {
+		return fmt.Errorf("create service dataDir %s: %w", opts.DataDir, err)
+	}
+	xmlDoc, err := BuildWindowsTaskXML(opts)
 	if err != nil {
 		return err
 	}
-	out, err := runHidden(ctx, schtasksBin, "/Create", "/F", "/TN", windowsTaskName,
-		"/SC", "ONSTART", "/RU", "SYSTEM", "/RL", "HIGHEST", "/TR", tr)
+	tmp, err := os.CreateTemp("", "nh-task-*.xml")
+	if err != nil {
+		return fmt.Errorf("create temp task XML: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if _, err := tmp.WriteString(xmlDoc); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+
+	out, err := runHidden(ctx, schtasksBin, "/Create", "/F", "/TN", windowsTaskName, "/XML", tmpPath)
 	if err != nil {
 		return fmt.Errorf("schtasks create failed (Administrator privileges required): %w (%s)", err, strings.TrimSpace(out))
 	}
-	_, _ = runHidden(ctx, schtasksBin, "/Run", "/TN", windowsTaskName)
+	if runOut, rerr := runHidden(ctx, schtasksBin, "/Run", "/TN", windowsTaskName); rerr != nil {
+		return fmt.Errorf("schtasks run failed: %w (%s)", rerr, strings.TrimSpace(runOut))
+	}
 	return nil
 }
 

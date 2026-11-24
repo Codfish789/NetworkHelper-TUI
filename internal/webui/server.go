@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
+	"crypto/tls"
 	"embed"
 	"encoding/hex"
 	"encoding/json"
@@ -49,7 +50,7 @@ type Options struct {
 
 // PublicConfig is the non-secret view of WebUI configuration returned over HTTP.
 type PublicConfig struct {
-	Listen          string `json:"listen"`
+	Listen          string `json:"listen,omitempty"`
 	AllowLAN        bool   `json:"allowLan"`
 	RequireAuth     bool   `json:"requireAuth"`
 	AuthActive      bool   `json:"authActive"`
@@ -74,6 +75,7 @@ type configPatchRequest struct {
 // Server serves the embedded WebUI SPA and proxies /api/v1/* calls to NetworkHelper-Core.
 type Server struct {
 	mu           sync.Mutex
+	cfgMu        sync.Mutex
 	running      bool
 	savedCfg     Config
 	activeCfg    Config
@@ -84,6 +86,7 @@ type Server struct {
 	cliProvider  func() *client.Client
 	httpSrv      *http.Server
 	ln           net.Listener
+	baseCancel   context.CancelFunc
 
 	ticketMu sync.Mutex
 	tickets  map[string]time.Time
@@ -122,6 +125,9 @@ func (s *Server) ApplyConfig(cfg Config) error {
 	if err := ValidateConfig(cfg); err != nil {
 		return err
 	}
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+
 	s.mu.Lock()
 	configPath := s.configPath
 	s.mu.Unlock()
@@ -166,6 +172,20 @@ func (s *Server) Start() (string, error) {
 		return "", err
 	}
 
+	// Load and validate TLS keypair synchronously before binding/starting the background server.
+	tlsEnabled := cfg.TLSCertFile != "" && cfg.TLSKeyFile != ""
+	var tlsCfg *tls.Config
+	if tlsEnabled {
+		cert, err := tls.LoadX509KeyPair(cfg.TLSCertFile, cfg.TLSKeyFile)
+		if err != nil {
+			return "", fmt.Errorf("load WebUI TLS keypair: %w", err)
+		}
+		tlsCfg = &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{cert},
+		}
+	}
+
 	token := ""
 	ephemeralToken := false
 	if cfg.RequireAuth {
@@ -192,23 +212,27 @@ func (s *Server) Start() (string, error) {
 		return "", err
 	}
 
+	baseCtx, baseCancel := context.WithCancel(context.Background())
 	hs := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		TLSConfig:         tlsCfg,
+		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
 
-	tlsEnabled := cfg.TLSCertFile != "" && cfg.TLSKeyFile != ""
 	scheme := "http"
 	if tlsEnabled {
 		scheme = "https"
 	}
-	launchURL := fmt.Sprintf("%s://%s/", scheme, ln.Addr().String())
+	displayAddr := formatDisplayAddr(ln.Addr().String())
+	launchURL := fmt.Sprintf("%s://%s/", scheme, displayAddr)
 	if ephemeralToken {
-		launchURL = fmt.Sprintf("%s://%s/#token=%s", scheme, ln.Addr().String(), token)
+		launchURL = fmt.Sprintf("%s://%s/#token=%s", scheme, displayAddr, token)
 	}
 
 	s.ln = ln
 	s.httpSrv = hs
+	s.baseCancel = baseCancel
 	s.activeCfg = cfg
 	s.sessionToken = token
 	s.url = launchURL
@@ -217,7 +241,7 @@ func (s *Server) Start() (string, error) {
 	go func() {
 		var serveErr error
 		if tlsEnabled {
-			serveErr = hs.ServeTLS(ln, cfg.TLSCertFile, cfg.TLSKeyFile)
+			serveErr = hs.ServeTLS(ln, "", "")
 		} else {
 			serveErr = hs.Serve(ln)
 		}
@@ -230,7 +254,7 @@ func (s *Server) Start() (string, error) {
 	return s.url, nil
 }
 
-// Stop gracefully shuts down the embedded WebUI server.
+// Stop gracefully shuts down the embedded WebUI server, canceling long-lived SSE streams immediately.
 func (s *Server) Stop() error {
 	s.mu.Lock()
 	if !s.running {
@@ -238,18 +262,28 @@ func (s *Server) Stop() error {
 		return nil
 	}
 	hs := s.httpSrv
+	cancelBase := s.baseCancel
 	s.running = false
 	s.url = ""
 	s.sessionToken = ""
+	s.baseCancel = nil
 	s.mu.Unlock()
 
 	s.ticketMu.Lock()
 	clear(s.tickets)
 	s.ticketMu.Unlock()
 
+	if cancelBase != nil {
+		cancelBase()
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	return hs.Shutdown(ctx)
+	if err := hs.Shutdown(ctx); err != nil {
+		_ = hs.Close()
+		return err
+	}
+	return nil
 }
 
 // Running reports whether the WebUI server is active and returns its launch URL.
@@ -292,7 +326,6 @@ func (s *Server) issueSSETicket() (string, error) {
 		}
 	}
 	if len(s.tickets) >= maxSSETickets {
-		// Evict oldest entry to keep map strictly bounded.
 		var oldestKey string
 		var oldestTime time.Time
 		for k, exp := range s.tickets {
@@ -335,13 +368,13 @@ func (s *Server) buildHandler(activeCfg Config, sessionToken string) (http.Handl
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		setSecurityHeaders(w)
 
-		// DNS rebinding guard: when LAN binding is disabled (default), only allow loopback Host headers.
+		// DNS rebinding guard: when LAN binding is disabled (default), reject empty or non-loopback Host headers.
 		if !activeCfg.AllowLAN {
-			host := r.Host
+			host := strings.TrimSpace(r.Host)
 			if h, _, herr := net.SplitHostPort(host); herr == nil {
 				host = h
 			}
-			if host != "" && !isLoopback(host) {
+			if host == "" || !isLoopback(host) {
 				http.Error(w, "forbidden host", http.StatusForbidden)
 				return
 			}
@@ -349,13 +382,20 @@ func (s *Server) buildHandler(activeCfg Config, sessionToken string) (http.Handl
 
 		// Built-in WebUI control endpoints (/webui/config, /webui/sse-ticket)
 		if strings.HasPrefix(r.URL.Path, "/webui/") {
+			setNoStoreHeaders(w)
 			if !sameHostOrigin(r) {
 				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_ORIGIN", "cross-origin request rejected")
 				return
 			}
-			if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get("X-NH-Control") != "1" {
-				writeJSONError(w, http.StatusForbidden, "MISSING_HEADER", "missing X-NH-Control header")
-				return
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				if !safeFetchSite(r) {
+					writeJSONError(w, http.StatusForbidden, "FORBIDDEN_FETCH_SITE", "cross-site fetch rejected")
+					return
+				}
+				if r.Header.Get("X-NH-Control") != "1" {
+					writeJSONError(w, http.StatusForbidden, "MISSING_HEADER", "missing X-NH-Control header")
+					return
+				}
 			}
 			switch r.URL.Path {
 			case "/webui/config":
@@ -372,13 +412,20 @@ func (s *Server) buildHandler(activeCfg Config, sessionToken string) (http.Handl
 
 		// Proxy Control API v1 requests to the currently active NetworkHelper-Core client.
 		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
+			setNoStoreHeaders(w)
 			if !sameHostOrigin(r) {
 				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_ORIGIN", "cross-origin request rejected")
 				return
 			}
-			if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get("X-NH-Control") != "1" {
-				writeJSONError(w, http.StatusForbidden, "MISSING_HEADER", "missing X-NH-Control header")
-				return
+			if r.Method != http.MethodGet && r.Method != http.MethodHead {
+				if !safeFetchSite(r) {
+					writeJSONError(w, http.StatusForbidden, "FORBIDDEN_FETCH_SITE", "cross-site fetch rejected")
+					return
+				}
+				if r.Header.Get("X-NH-Control") != "1" {
+					writeJSONError(w, http.StatusForbidden, "MISSING_HEADER", "missing X-NH-Control header")
+					return
+				}
 			}
 			if activeCfg.RequireAuth && !s.authorizeAPIRequest(r, sessionToken) {
 				writeJSONError(w, http.StatusUnauthorized, "UNAUTHORIZED", "WebUI authentication token required")
@@ -396,6 +443,15 @@ func (s *Server) buildHandler(activeCfg Config, sessionToken string) (http.Handl
 func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requireAuth bool, sessionToken string) {
 	switch r.Method {
 	case http.MethodGet:
+		if requireAuth && !validBearerToken(r, sessionToken) {
+			// Minimal unauthenticated discovery response so SPA knows to prompt for token
+			// without exposing local bind addresses or filesystem TLS paths.
+			writeJSON(w, http.StatusOK, PublicConfig{
+				RequireAuth: true,
+				AuthActive:  true,
+			})
+			return
+		}
 		s.mu.Lock()
 		pub := s.publicConfigLocked()
 		s.mu.Unlock()
@@ -413,6 +469,24 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 			writeJSONError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
 			return
 		}
+
+		// When running in default local unauthenticated mode, prevent unauthenticated HTTP callers
+		// from enabling LAN exposure or specifying arbitrary server TLS file paths.
+		if !requireAuth {
+			if patch.AllowLAN != nil && *patch.AllowLAN {
+				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "enabling LAN binding requires enabling token authentication first or configuring via CLI/TUI/webui.json")
+				return
+			}
+			if (patch.TLSCertFile != nil && strings.TrimSpace(*patch.TLSCertFile) != "") ||
+				(patch.TLSKeyFile != nil && strings.TrimSpace(*patch.TLSKeyFile) != "") {
+				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "setting TLS file paths requires token authentication or configuring via CLI/TUI/webui.json")
+				return
+			}
+		}
+
+		// Serialize read-modify-validate-save-assign to eliminate lost updates on concurrent PATCH requests.
+		s.cfgMu.Lock()
+		defer s.cfgMu.Unlock()
 
 		s.mu.Lock()
 		next := s.savedCfg
@@ -447,7 +521,7 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 		}
 		if configPath != "" {
 			if err := SaveConfig(configPath, next); err != nil {
-				writeJSONError(w, http.StatusInternalServerError, "SAVE_FAILED", err.Error())
+				writeJSONError(w, http.StatusInternalServerError, "SAVE_FAILED", "failed to persist WebUI configuration")
 				return
 			}
 		}
@@ -503,33 +577,38 @@ func (s *Server) proxyToCore(w http.ResponseWriter, r *http.Request) {
 	}
 	target, err := url.Parse(cli.BaseURL())
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "BAD_CORE_URL", err.Error())
+		writeJSONError(w, http.StatusBadGateway, "BAD_CORE_URL", "invalid NetworkHelper-Core endpoint URL")
 		return
 	}
-	rp := httputil.NewSingleHostReverseProxy(target)
-	rp.Transport = cli.Transport()
-	rp.FlushInterval = -1 // Immediate flush for SSE streams
-	origDirector := rp.Director
 	coreSecret := cli.Secret()
-	rp.Director = func(req *http.Request) {
-		origDirector(req)
-		q := req.URL.Query()
-		q.Del("token")
-		q.Del("ticket")
-		req.URL.RawQuery = q.Encode()
-		req.Header.Del("Origin")
-		req.Header.Del("Referer")
-		if coreSecret != "" {
-			req.Header.Set("Authorization", "Bearer "+coreSecret)
-		} else {
-			req.Header.Del("Authorization")
-		}
-		if req.Method != http.MethodGet && req.Method != http.MethodHead {
-			req.Header.Set("X-NH-Control", "1")
-		}
-	}
-	rp.ErrorHandler = func(rw http.ResponseWriter, _ *http.Request, perr error) {
-		writeJSONError(rw, http.StatusBadGateway, "CORE_UNREACHABLE", perr.Error())
+	rp := &httputil.ReverseProxy{
+		Transport:     cli.Transport(),
+		FlushInterval: -1, // Immediate flush for SSE streams
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			// SetURL rewrites pr.Out.URL AND pr.Out.Host to target.Host so Core's loopback Host check succeeds even in WebUI LAN mode.
+			pr.SetURL(target)
+			q := pr.Out.URL.Query()
+			q.Del("token")
+			q.Del("ticket")
+			pr.Out.URL.RawQuery = q.Encode()
+			pr.Out.Header.Del("Origin")
+			pr.Out.Header.Del("Referer")
+			pr.Out.Header.Del("Cookie")
+			pr.Out.Header.Del("X-Forwarded-For")
+			pr.Out.Header.Del("X-Forwarded-Host")
+			pr.Out.Header.Del("X-Forwarded-Proto")
+			if coreSecret != "" {
+				pr.Out.Header.Set("Authorization", "Bearer "+coreSecret)
+			} else {
+				pr.Out.Header.Del("Authorization")
+			}
+			if pr.Out.Method != http.MethodGet && pr.Out.Method != http.MethodHead {
+				pr.Out.Header.Set("X-NH-Control", "1")
+			}
+		},
+		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
+			writeJSONError(rw, http.StatusBadGateway, "CORE_UNREACHABLE", "NetworkHelper-Core is unreachable")
+		},
 	}
 	rp.ServeHTTP(w, r)
 }
@@ -540,6 +619,12 @@ func setSecurityHeaders(w http.ResponseWriter) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	h.Set("Referrer-Policy", "no-referrer")
+}
+
+func setNoStoreHeaders(w http.ResponseWriter) {
+	h := w.Header()
+	h.Set("Cache-Control", "no-store")
+	h.Set("Pragma", "no-cache")
 }
 
 // sameHostOrigin rejects any request carrying an Origin header whose host:port does not exactly match r.Host.
@@ -559,6 +644,15 @@ func sameHostOrigin(r *http.Request) bool {
 		return false
 	}
 	return strings.EqualFold(u.Host, r.Host)
+}
+
+// safeFetchSite rejects browser cross-site / same-site state-changing requests via Fetch Metadata headers.
+func safeFetchSite(r *http.Request) bool {
+	sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))
+	if sfs == "" {
+		return true
+	}
+	return strings.EqualFold(sfs, "same-origin") || strings.EqualFold(sfs, "none")
 }
 
 func validBearerToken(r *http.Request, expected string) bool {
@@ -586,6 +680,21 @@ func writeJSONError(w http.ResponseWriter, status int, code, msg string) {
 			"message": msg,
 		},
 	})
+}
+
+func formatDisplayAddr(addr string) string {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return addr
+	}
+	switch host {
+	case "0.0.0.0", "":
+		return net.JoinHostPort("127.0.0.1", port)
+	case "::":
+		return net.JoinHostPort("::1", port)
+	default:
+		return addr
+	}
 }
 
 func isLoopback(host string) bool {

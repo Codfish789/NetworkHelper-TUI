@@ -3,10 +3,12 @@
 ## [1.1.0] - 2026-11-24
 
 ### Security
-- Hardened OS service generation across Linux (`systemd` `%` escaping + newline rejection), macOS (`launchd` XML escaping + modern `launchctl bootstrap/bootout`), and Windows (strict Scheduled Task argument validation + locale-invariant PowerShell query + mutual service detection).
-- Replaced raw CLI `--secret` argv flag with `--secret-file` and `NETWORKHELPER_SECRET`; added `--webui-token-file` and `NETWORKHELPER_WEBUI_TOKEN`.
-- Hardened built-in WebUI with strict `Content-Security-Policy` (`script-src 'self'`), exact-host `Origin` validation, DNS-rebinding `Host` guard, and single-use SSE tickets (`POST /webui/sse-ticket`) when token auth is enabled.
-- Preferred OS-authenticated local IPC (Unix Domain Socket / Windows Named Pipe) when reachable locally; hardened Core binary discovery to reject symlinks.
+- Fixed Windows Named Pipe client overlapped I/O cancellation safety (`activeIO` WaitGroup + blocking `GetOverlappedResult` + `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` + `\\.\pipe\` validation).
+- Fixed CLI flag parsing so global flags (such as `--webui-auth`, `--data-dir`, `--json`) are honored both before and after subcommands, unknown flags and invalid booleans fail closed (exit 2), and `--help`/`--version` exit 0.
+- Hardened built-in WebUI while preserving the default `127.0.0.1:35567` no-auth posture: `allowLan=true` now requires `requireAuth=true`, custom static tokens require `>=16` characters, unauthenticated `PATCH /webui/config` cannot enable `allowLan` or arbitrary TLS paths, unauthenticated `GET /webui/config` returns minimal metadata when auth is active, `ReverseProxy.Rewrite` rewrites `Host` to Core's loopback target in LAN mode, TLS keypairs load synchronously on `Start()`, `Stop()` cancels SSE streams via `BaseContext`, Windows `webui.json` uses protected SDDL DACLs + atomic `MoveFileExW`, and Fetch Metadata (`Sec-Fetch-Site`) + `Cache-Control: no-store` are enforced.
+- Hardened `client.Discover` with OS-gated paths, non-symlink/size checks, loopback URL validation, live reachability preference, disabled ambient HTTP proxies and redirects, and a dynamic re-discovering `client.Provider`.
+- Hardened OS service generation across Linux (`systemd` `%` & `$` escaping + `RuntimeDirectory`), macOS (`launchd` XML escaping + `Umask`/`ExitTimeOut` + `bootout` settle wait), and Windows (Task Scheduler XML with `PT0S` unlimited runtime, battery operation, `RestartOnFailure`, and checked `/Run`).
+- Replaced raw CLI `--secret` argv flag with `--secret-file` (regular non-symlink non-empty file <= 16 KiB) and `NETWORKHELPER_SECRET`; added `--webui-token-file` and `NETWORKHELPER_WEBUI_TOKEN`.
 
 ### Added
 - Customizable WebUI configuration (`webui.json`, CLI flags, TUI menu, WebUI Settings view) defaulting to `127.0.0.1:35567` with no token login required by default, and optional LAN binding, Bearer token auth, and TLS.

@@ -6,25 +6,40 @@ import (
 )
 
 func TestBuildServiceDefinitions(t *testing.T) {
-	unit, err := BuildSystemdUnit("/usr/local/bin/networkhelper-core", "/var/lib/nh", "127.0.0.1:35566", "/run/nh/core.sock")
+	unit, err := BuildSystemdUnit("/usr/local/bin/networkhelper-core", "/var/lib/nh", "127.0.0.1:35566", "/run/networkhelper-core/core.sock")
 	if err != nil {
 		t.Fatalf("BuildSystemdUnit failed: %v", err)
 	}
-	if !strings.Contains(unit, "ExecStart=") || !strings.Contains(unit, "--mode service") || !strings.Contains(unit, "Restart=on-failure") {
-		t.Fatalf("unexpected systemd unit:\n%s", unit)
+	for _, want := range []string{
+		"ExecStart=",
+		"--mode service",
+		"Restart=on-failure",
+		"RuntimeDirectory=networkhelper-core",
+		"RuntimeDirectoryMode=0750",
+		"UMask=0077",
+	} {
+		if !strings.Contains(unit, want) {
+			t.Fatalf("expected %q in systemd unit:\n%s", want, unit)
+		}
 	}
 
-	plist, err := BuildLaunchdPlist("/usr/local/bin/networkhelper-core", "/Library/Application Support/nh", "127.0.0.1:35566", "")
+	plist, err := BuildLaunchdPlist("/usr/local/bin/networkhelper-core", "/Library/Application Support/nh", "127.0.0.1:35566", "/var/run/networkhelper-core/core.sock")
 	if err != nil {
 		t.Fatalf("BuildLaunchdPlist failed: %v", err)
 	}
-	if !strings.Contains(plist, "org.networkhelper.core") || !strings.Contains(plist, "<true/>") {
-		t.Fatalf("unexpected launchd plist:\n%s", plist)
+	for _, want := range []string{
+		"org.networkhelper.core",
+		"<true/>",
+		"<key>Umask</key>",
+		"<key>ExitTimeOut</key>",
+	} {
+		if !strings.Contains(plist, want) {
+			t.Fatalf("expected %q in launchd plist:\n%s", want, plist)
+		}
 	}
 }
 
 func TestBuildServiceDefinitionsRejectInjectionAndEscape(t *testing.T) {
-	// Reject newline / control-char injection in systemd unit and launchd plist.
 	if _, err := BuildSystemdUnit("/usr/bin/core\nExecStartPost=/bin/sh", "/var/lib/nh", "127.0.0.1:35566", ""); err == nil {
 		t.Fatalf("expected newline injection in systemd binary path to fail")
 	}
@@ -32,13 +47,16 @@ func TestBuildServiceDefinitionsRejectInjectionAndEscape(t *testing.T) {
 		t.Fatalf("expected newline injection in launchd dataDir to fail")
 	}
 
-	// Verify systemd '%' specifier escaping.
-	unit, err := BuildSystemdUnit("/opt/100%/core", "/var/lib/nh%i", "127.0.0.1:35566", "")
+	// Verify systemd '%' specifier AND '$' environment variable escaping.
+	unit, err := BuildSystemdUnit("/opt/100%/$HOME/core", "/var/lib/nh%i/$USER", "127.0.0.1:35566", "")
 	if err != nil {
-		t.Fatalf("unexpected error escaping %%: %v", err)
+		t.Fatalf("unexpected error escaping %% and $: %v", err)
 	}
 	if !strings.Contains(unit, "100%%") || !strings.Contains(unit, "nh%%i") {
 		t.Fatalf("expected %% to be escaped as %%%% in systemd unit:\n%s", unit)
+	}
+	if !strings.Contains(unit, "$$HOME") || !strings.Contains(unit, "$$USER") {
+		t.Fatalf("expected $ to be escaped as $$ in systemd unit:\n%s", unit)
 	}
 
 	// Verify XML escaping in launchd plist.

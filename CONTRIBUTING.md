@@ -12,7 +12,7 @@ Before opening a pull request or committing:
 1. Format all Go sources: `gofmt -w .`
 2. Run static analysis: `go vet ./...`
 3. Run the full test suite: `go test -race -cover -count=1 ./...`
-4. Verify cross-platform compilation (`make dist` or `.\build.ps1 -All`)
+4. Verify cross-platform compilation (`make dist` or `.\build.ps1 -Target dist`)
 5. Keep all 4 locales (`en-US`, `zh-CN`, `zh-TW`, `ja-JP`) in exact key parity across both `internal/i18n/locales/*.json` and `internal/webui/static/i18n.js`.
 
 ## Architecture & Security Principles

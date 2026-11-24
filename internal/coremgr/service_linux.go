@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 )
@@ -47,6 +48,9 @@ func platformInstallService(ctx context.Context, opts LaunchOptions) error {
 	if err != nil {
 		return fmt.Errorf("systemd is required for Linux service installation")
 	}
+	if err := os.MkdirAll(opts.DataDir, 0o700); err != nil {
+		return fmt.Errorf("create service dataDir %s: %w", opts.DataDir, err)
+	}
 	ipc := opts.ControlIPC
 	if ipc == "" {
 		ipc = "/run/networkhelper-core/core.sock"
@@ -55,8 +59,24 @@ func platformInstallService(ctx context.Context, opts LaunchOptions) error {
 	if err != nil {
 		return err
 	}
-	if err := os.WriteFile(systemdUnitPath, []byte(unit), 0o644); err != nil {
-		return fmt.Errorf("write %s (root/sudo required): %w", systemdUnitPath, err)
+	tmp, err := os.CreateTemp(filepath.Dir(systemdUnitPath), ".networkhelper-core-*.service.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp unit file (root/sudo required): %w", err)
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.WriteString(unit); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	_ = tmp.Chmod(0o644)
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, systemdUnitPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("install %s (root/sudo required): %w", systemdUnitPath, err)
 	}
 	if out, err := exec.CommandContext(ctx, sysCtl, "daemon-reload").CombinedOutput(); err != nil {
 		return fmt.Errorf("systemctl daemon-reload: %w (%s)", err, strings.TrimSpace(string(out)))

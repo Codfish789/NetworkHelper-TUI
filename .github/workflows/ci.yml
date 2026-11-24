@@ -36,6 +36,34 @@ jobs:
       - name: Go test (race + coverage)
         run: go test -race -cover -count=1 ./...
 
+  webui-static:
+    name: WebUI Static JS & i18n Parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Syntax-check WebUI JavaScript
+        run: |
+          node --check internal/webui/static/i18n.js
+          node --check internal/webui/static/app.js
+      - name: Verify 4-locale WebUI i18n key parity
+        run: |
+          node -e '
+            global.window = {};
+            require("./internal/webui/static/i18n.js");
+            const msgs = global.window.NH_I18N.MESSAGES;
+            const base = Object.keys(msgs["en-US"]).sort();
+            for (const loc of ["zh-CN", "zh-TW", "ja-JP"]) {
+              const keys = Object.keys(msgs[loc]).sort();
+              const missing = base.filter((k) => !keys.includes(k));
+              const extra = keys.filter((k) => !base.includes(k));
+              if (missing.length || extra.length) {
+                console.error(loc, { missing, extra });
+                process.exit(1);
+              }
+            }
+            console.log("WebUI i18n parity OK:", base.length, "keys across 4 locales");
+          '
+
   security:
     name: Security Scan & Static Analysis
     runs-on: ubuntu-latest
@@ -46,7 +74,7 @@ jobs:
           go-version-file: go.mod
       - name: Run govulncheck
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
+          go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
           govulncheck ./...
 
   cross-compile:

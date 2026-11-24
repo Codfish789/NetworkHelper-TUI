@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -19,6 +21,8 @@ import (
 	"github.com/Codfish789/NetworkHelper-TUI/internal/tui"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/webui"
 )
+
+const maxSecretFileBytes = 16 * 1024
 
 type globalOpts struct {
 	coreURL        string
@@ -36,44 +40,179 @@ type globalOpts struct {
 	webuiTLSKey    string
 }
 
+var globalBoolFlags = map[string]bool{
+	"json":       true,
+	"allow-lan":  true,
+	"webui-auth": true,
+}
+
+var globalValueFlags = map[string]bool{
+	"core-url":         true,
+	"core-ipc":         true,
+	"secret-file":      true,
+	"data-dir":         true,
+	"core-bin":         true,
+	"lang":             true,
+	"webui-listen":     true,
+	"webui-token-file": true,
+	"webui-tls-cert":   true,
+	"webui-tls-key":    true,
+}
+
+type parsedCLI struct {
+	g                globalOpts
+	seen             map[string]bool
+	cmd              string
+	subArgs          []string
+	helpRequested    bool
+	versionRequested bool
+}
+
 func main() {
 	os.Exit(run(os.Args[1:]))
 }
 
 func readSecretFromFileOrEnv(path, envName string) (string, error) {
 	if p := strings.TrimSpace(path); p != "" {
+		info, err := os.Lstat(p)
+		if err != nil {
+			return "", fmt.Errorf("stat secret file %s: %w", p, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return "", fmt.Errorf("secret file %s must be a regular non-symlink file", p)
+		}
+		if info.Size() > maxSecretFileBytes {
+			return "", fmt.Errorf("secret file %s exceeds maximum size (%d bytes)", p, maxSecretFileBytes)
+		}
 		raw, err := os.ReadFile(p)
 		if err != nil {
 			return "", fmt.Errorf("read secret file %s: %w", p, err)
 		}
-		return strings.TrimSpace(string(raw)), nil
+		trimmed := strings.TrimSpace(string(raw))
+		if trimmed == "" {
+			return "", fmt.Errorf("secret file %s is empty", p)
+		}
+		return trimmed, nil
 	}
 	return strings.TrimSpace(os.Getenv(envName)), nil
 }
 
-func run(args []string) int {
-	// Parse global flags that may precede the subcommand, or default to interactive TUI.
-	var g globalOpts
-	fs := flag.NewFlagSet("nhctl", flag.ContinueOnError)
-	fs.StringVar(&g.coreURL, "core-url", os.Getenv("NETWORKHELPER_CORE_URL"), "NetworkHelper-Core HTTP URL")
-	fs.StringVar(&g.coreIPC, "core-ipc", os.Getenv("NETWORKHELPER_CORE_IPC"), "NetworkHelper-Core Unix socket or Named Pipe path")
-	fs.StringVar(&g.secretFile, "secret-file", "", "Read Core Control API Bearer secret from file (or set NETWORKHELPER_SECRET)")
-	fs.StringVar(&g.dataDir, "data-dir", coremgr.DefaultDataDir(), "Core data directory for endpoint discovery & WebUI config")
-	fs.StringVar(&g.coreBin, "core-bin", "", "Path to networkhelper-core binary")
-	fs.StringVar(&g.lang, "lang", "auto", "UI language: auto | en-US | zh-CN | zh-TW | ja-JP")
-	fs.BoolVar(&g.asJSON, "json", false, "Emit machine-readable JSON output")
-	fs.StringVar(&g.webuiListen, "webui-listen", webui.DefaultListen, "Built-in WebUI listen address")
-	fs.BoolVar(&g.allowLAN, "allow-lan", false, "Allow binding WebUI to non-loopback addresses (default false)")
-	fs.BoolVar(&g.webuiAuth, "webui-auth", false, "Require Bearer token authentication for WebUI (default false)")
-	fs.StringVar(&g.webuiTokenFile, "webui-token-file", "", "Read custom static WebUI token from file (or set NETWORKHELPER_WEBUI_TOKEN)")
-	fs.StringVar(&g.webuiTLSCert, "webui-tls-cert", "", "Optional TLS certificate PEM file for WebUI HTTPS")
-	fs.StringVar(&g.webuiTLSKey, "webui-tls-key", "", "Optional TLS private key PEM file for WebUI HTTPS")
-	if err := fs.Parse(args); err != nil {
-		return 2
+func parseBoolStrict(label, raw string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "1", "yes", "on":
+		return true, nil
+	case "false", "0", "no", "off":
+		return false, nil
+	default:
+		return false, fmt.Errorf("invalid boolean value %q for %s (use true|false)", raw, label)
+	}
+}
+
+func parseCLIArgs(args []string) (parsedCLI, error) {
+	var out parsedCLI
+	out.seen = map[string]bool{}
+
+	var globalArgs []string
+	var positional []string
+
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			trimmed := strings.TrimLeft(arg, "-")
+			name := trimmed
+			hasEq := false
+			if eq := strings.IndexByte(trimmed, '='); eq >= 0 {
+				name = trimmed[:eq]
+				hasEq = true
+			}
+			if name == "h" || name == "help" {
+				out.helpRequested = true
+				continue
+			}
+			if (name == "v" || name == "version") && len(positional) == 0 {
+				out.versionRequested = true
+				continue
+			}
+			if globalBoolFlags[name] {
+				globalArgs = append(globalArgs, arg)
+				continue
+			}
+			if globalValueFlags[name] {
+				globalArgs = append(globalArgs, arg)
+				if !hasEq {
+					if i+1 >= len(args) {
+						return out, fmt.Errorf("flag needs an argument: %s", arg)
+					}
+					i++
+					globalArgs = append(globalArgs, args[i])
+				}
+				continue
+			}
+			if len(positional) == 0 {
+				// Unknown flag before any subcommand -> let FlagSet report error cleanly.
+				globalArgs = append(globalArgs, arg)
+				continue
+			}
+		}
+		positional = append(positional, arg)
 	}
 
-	seen := map[string]bool{}
-	fs.Visit(func(f *flag.Flag) { seen[f.Name] = true })
+	fs := flag.NewFlagSet("nhctl", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	fs.StringVar(&out.g.coreURL, "core-url", os.Getenv("NETWORKHELPER_CORE_URL"), "NetworkHelper-Core HTTP URL")
+	fs.StringVar(&out.g.coreIPC, "core-ipc", os.Getenv("NETWORKHELPER_CORE_IPC"), "NetworkHelper-Core Unix socket or Named Pipe path")
+	fs.StringVar(&out.g.secretFile, "secret-file", "", "Read Core Control API Bearer secret from file (or set NETWORKHELPER_SECRET)")
+	fs.StringVar(&out.g.dataDir, "data-dir", coremgr.DefaultDataDir(), "Core data directory for endpoint discovery & WebUI config")
+	fs.StringVar(&out.g.coreBin, "core-bin", "", "Path to networkhelper-core binary")
+	fs.StringVar(&out.g.lang, "lang", "auto", "UI language: auto | en-US | zh-CN | zh-TW | ja-JP")
+	fs.BoolVar(&out.g.asJSON, "json", false, "Emit machine-readable JSON output")
+	fs.StringVar(&out.g.webuiListen, "webui-listen", webui.DefaultListen, "Built-in WebUI listen address")
+	fs.BoolVar(&out.g.allowLAN, "allow-lan", false, "Allow binding WebUI to non-loopback addresses (default false; requires --webui-auth)")
+	fs.BoolVar(&out.g.webuiAuth, "webui-auth", false, "Require Bearer token authentication for WebUI (default false)")
+	fs.StringVar(&out.g.webuiTokenFile, "webui-token-file", "", "Read custom static WebUI token from file (or set NETWORKHELPER_WEBUI_TOKEN)")
+	fs.StringVar(&out.g.webuiTLSCert, "webui-tls-cert", "", "Optional TLS certificate PEM file for WebUI HTTPS")
+	fs.StringVar(&out.g.webuiTLSKey, "webui-tls-key", "", "Optional TLS private key PEM file for WebUI HTTPS")
+
+	if err := fs.Parse(globalArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			out.helpRequested = true
+		} else {
+			return out, err
+		}
+	}
+	fs.Visit(func(f *flag.Flag) { out.seen[f.Name] = true })
+
+	out.cmd = "tui"
+	if len(positional) > 0 {
+		out.cmd = strings.ToLower(positional[0])
+		out.subArgs = positional[1:]
+	}
+	return out, nil
+}
+
+func run(args []string) int {
+	parsed, err := parseCLIArgs(args)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "flag error: %v\n", err)
+		return 2
+	}
+	g := parsed.g
+	seen := parsed.seen
+	lang := i18n.Detect(g.lang)
+
+	if parsed.helpRequested || parsed.cmd == "help" {
+		printUsage(lang)
+		return 0
+	}
+	if parsed.versionRequested || parsed.cmd == "version" {
+		fmt.Printf("nhctl %s (protocol v%s, commit %s, built %s, %s/%s)\n",
+			buildinfo.Version, buildinfo.ExpectedProtocolVersion, buildinfo.Commit, buildinfo.BuildDate, runtime.GOOS, runtime.GOARCH)
+		return 0
+	}
 
 	coreSecret, err := readSecretFromFileOrEnv(g.secretFile, "NETWORKHELPER_SECRET")
 	if err != nil {
@@ -116,52 +255,57 @@ func run(args []string) int {
 		}
 	}
 
-	lang := i18n.Detect(g.lang)
-	rest := fs.Args()
-	cmd := "tui"
-	var subArgs []string
-	if len(rest) > 0 {
-		cmd = strings.ToLower(rest[0])
-		subArgs = rest[1:]
-	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	cli := client.New(client.Config{
+	prov := client.NewProvider(client.Config{
 		HTTPURL:  g.coreURL,
 		IPCPath:  g.coreIPC,
 		Secret:   coreSecret,
 		DataDir:  g.dataDir,
 		Language: string(lang),
 	})
+	defer prov.Close()
+	cli := prov.Current()
+
+	cmd := parsed.cmd
+	subArgs := parsed.subArgs
 
 	switch cmd {
 	case "tui", "i":
+		if len(subArgs) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected tui arguments: %v\n", subArgs)
+			return 2
+		}
 		app := tui.New(tui.Options{
-			Client:          cli,
+			ClientProvider:  prov,
 			Lang:            lang,
 			CoreBinary:      g.coreBin,
 			DataDir:         g.dataDir,
+			DataDirExplicit: seen["data-dir"],
 			WebUIConfig:     &webCfg,
 			WebUIConfigPath: webCfgPath,
 		})
-		if err := app.Run(ctx); err != nil {
+		if err := app.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
 			fmt.Fprintf(os.Stderr, "TUI error: %v\n", err)
 			return 1
 		}
 		return 0
 
 	case "webui", "ui":
+		if len(subArgs) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected webui arguments: %v\n", subArgs)
+			return 2
+		}
 		srv := webui.NewServer(webui.Options{
-			Listen:      webCfg.Listen,
-			AllowLAN:    webCfg.AllowLAN,
-			RequireAuth: webCfg.RequireAuth,
-			Token:       webCfg.Token,
-			TLSCertFile: webCfg.TLSCertFile,
-			TLSKeyFile:  webCfg.TLSKeyFile,
-			ConfigPath:  webCfgPath,
-			Client:      cli,
+			Listen:         webCfg.Listen,
+			AllowLAN:       webCfg.AllowLAN,
+			RequireAuth:    webCfg.RequireAuth,
+			Token:          webCfg.Token,
+			TLSCertFile:    webCfg.TLSCertFile,
+			TLSKeyFile:     webCfg.TLSKeyFile,
+			ConfigPath:     webCfgPath,
+			ClientProvider: prov.Current,
 		})
 		launchURL, err := srv.Start()
 		if err != nil {
@@ -187,13 +331,17 @@ func run(args []string) int {
 		if webCfgPath != "" {
 			fmt.Printf("  Config File: %s\n", webCfgPath)
 		}
-		fmt.Printf("  Core Target: %s\n", cli.EndpointSummary())
+		fmt.Printf("  Core Target: %s\n", prov.Current().EndpointSummary())
 		fmt.Printf("  Press Ctrl+C to stop.\n")
 		<-ctx.Done()
 		_ = srv.Stop()
 		return 0
 
 	case "status":
+		if len(subArgs) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected status arguments: %v\n", subArgs)
+			return 2
+		}
 		snap, err := cli.Snapshot(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "status error: %v\n", err)
@@ -234,12 +382,26 @@ func run(args []string) int {
 		if err := mfs.Parse(subArgs); err != nil {
 			return 2
 		}
+		if mfs.NArg() > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected mode arguments: %v\n", mfs.Args())
+			return 2
+		}
 		patch := map[string]any{"expectedVersion": snap.ConfigVersion}
 		if *hoStr != "" {
-			patch["hostsOptimize"] = strings.EqualFold(*hoStr, "true") || *hoStr == "1"
+			v, berr := parseBoolStrict("--hosts-optimize", *hoStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "%v\n", berr)
+				return 2
+			}
+			patch["hostsOptimize"] = v
 		}
 		if *sgStr != "" {
-			patch["sniGuard"] = strings.EqualFold(*sgStr, "true") || *sgStr == "1"
+			v, berr := parseBoolStrict("--sni-guard", *sgStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "%v\n", berr)
+				return 2
+			}
+			patch["sniGuard"] = v
 		}
 		if len(patch) == 1 {
 			fmt.Fprintln(os.Stderr, "specify --hosts-optimize=true|false and/or --sni-guard=true|false")
@@ -259,6 +421,10 @@ func run(args []string) int {
 		return 0
 
 	case "doctor":
+		if len(subArgs) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected doctor arguments: %v\n", subArgs)
+			return 2
+		}
 		rep, err := cli.Doctor(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "doctor error: %v\n", err)
@@ -280,6 +446,12 @@ func run(args []string) int {
 		return 0
 
 	case "test", "probe":
+		for _, a := range subArgs {
+			if strings.HasPrefix(a, "-") {
+				fmt.Fprintf(os.Stderr, "unknown probe flag: %s\n", a)
+				return 2
+			}
+		}
 		job, err := cli.StartProbe(ctx, subArgs, true, false)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "probe error: %v\n", err)
@@ -291,13 +463,19 @@ func run(args []string) int {
 			}
 		})
 		if err != nil || final.Status != "completed" {
-			fmt.Fprintf(os.Stderr, "probe failed: status=%s err=%v\n", final.Status, err)
+			fmt.Fprintf(os.Stderr, "probe failed: %s\n", formatJobFailure(final, err))
 			return 1
 		}
 		printJSON(final.Report)
 		return 0
 
 	case "apply":
+		for _, a := range subArgs {
+			if strings.HasPrefix(a, "-") {
+				fmt.Fprintf(os.Stderr, "unknown apply flag: %s\n", a)
+				return 2
+			}
+		}
 		job, err := cli.StartApply(ctx, subArgs, false, false)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "apply error: %v\n", err)
@@ -309,14 +487,25 @@ func run(args []string) int {
 			}
 		})
 		if err != nil || final.Status != "completed" {
-			fmt.Fprintf(os.Stderr, "apply failed: status=%s err=%v\n", final.Status, err)
+			fmt.Fprintf(os.Stderr, "apply failed: %s\n", formatJobFailure(final, err))
 			return 1
 		}
 		printJSON(final.Report)
 		return 0
 
 	case "restore":
-		fromBackup := len(subArgs) > 0 && (subArgs[0] == "--from-backup" || subArgs[0] == "backup")
+		rfs := flag.NewFlagSet("restore", flag.ContinueOnError)
+		fromBackupFlag := rfs.Bool("from-backup", false, "Restore hosts file from original backup")
+		if err := rfs.Parse(subArgs); err != nil {
+			return 2
+		}
+		fromBackup := *fromBackupFlag
+		if rfs.NArg() == 1 && strings.EqualFold(rfs.Arg(0), "backup") {
+			fromBackup = true
+		} else if rfs.NArg() > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected restore arguments: %v\n", rfs.Args())
+			return 2
+		}
 		out, err := cli.RestoreHosts(ctx, fromBackup)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "restore error: %v\n", err)
@@ -332,6 +521,10 @@ func run(args []string) int {
 		afs := flag.NewFlagSet("audit", flag.ContinueOnError)
 		limit := afs.Int("limit", 50, "Maximum number of audit records to return")
 		if err := afs.Parse(subArgs); err != nil {
+			return 2
+		}
+		if afs.NArg() > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected audit arguments: %v\n", afs.Args())
 			return 2
 		}
 		entries, err := cli.AuditLogs(ctx, *limit)
@@ -360,15 +553,25 @@ func run(args []string) int {
 
 	case "service":
 		action := "status"
+		var rest []string
 		if len(subArgs) > 0 {
 			action = strings.ToLower(subArgs[0])
+			rest = subArgs[1:]
+		}
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected service arguments: %v\n", rest)
+			return 2
 		}
 		switch action {
 		case "status":
 			st := coremgr.StatusService(ctx)
 			printJSON(st)
 		case "install":
-			st, err := coremgr.InstallService(ctx, coremgr.LaunchOptions{CoreBinary: g.coreBin, DataDir: g.dataDir})
+			svcDataDir := ""
+			if seen["data-dir"] {
+				svcDataDir = g.dataDir
+			}
+			st, err := coremgr.InstallService(ctx, coremgr.LaunchOptions{CoreBinary: g.coreBin, DataDir: svcDataDir})
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "service install error: %v\n", err)
 				return 1
@@ -389,8 +592,14 @@ func run(args []string) int {
 
 	case "core":
 		action := "start"
+		var rest []string
 		if len(subArgs) > 0 {
 			action = strings.ToLower(subArgs[0])
+			rest = subArgs[1:]
+		}
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected core arguments: %v\n", rest)
+			return 2
 		}
 		switch action {
 		case "start":
@@ -412,20 +621,30 @@ func run(args []string) int {
 		}
 		return 0
 
-	case "version", "-v", "--version":
-		fmt.Printf("nhctl %s (protocol v%s, commit %s, built %s, %s/%s)\n",
-			buildinfo.Version, buildinfo.ExpectedProtocolVersion, buildinfo.Commit, buildinfo.BuildDate, runtime.GOOS, runtime.GOARCH)
-		return 0
-
-	case "help", "-h", "--help":
-		printUsage(lang)
-		return 0
-
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n", cmd)
 		printUsage(lang)
 		return 2
 	}
+}
+
+func formatJobFailure(final client.JobSnapshot, err error) string {
+	var parts []string
+	if final.Status != "" {
+		parts = append(parts, "status="+final.Status)
+	}
+	if final.Error != nil {
+		parts = append(parts, final.Error.Error())
+	} else if final.Message != "" {
+		parts = append(parts, final.Message)
+	}
+	if err != nil {
+		parts = append(parts, err.Error())
+	}
+	if len(parts) == 0 {
+		return "unknown failure"
+	}
+	return strings.Join(parts, "; ")
 }
 
 func printJSON(v any) {
@@ -443,6 +662,10 @@ func runBackupsCommand(ctx context.Context, cli *client.Client, args []string, a
 	}
 	switch action {
 	case "list", "ls":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected backups list arguments: %v\n", rest)
+			return 2
+		}
 		list, err := cli.HostsBackups(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "backups list error: %v\n", err)
@@ -461,7 +684,7 @@ func runBackupsCommand(ctx context.Context, cli *client.Client, args []string, a
 		}
 		return 0
 	case "restore":
-		if len(rest) == 0 {
+		if len(rest) != 1 {
 			fmt.Fprintln(os.Stderr, "usage: nhctl backups restore <backupId>")
 			return 2
 		}
@@ -487,6 +710,10 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 	}
 	switch action {
 	case "list", "ls":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected sub list arguments: %v\n", rest)
+			return 2
+		}
 		resp, err := cli.ListSubscriptions(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "sub list error: %v\n", err)
@@ -521,6 +748,10 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
+		if fs.NArg() > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected sub add arguments: %v\n", fs.Args())
+			return 2
+		}
 		if strings.TrimSpace(*id) == "" || strings.TrimSpace(*rawURL) == "" {
 			fmt.Fprintln(os.Stderr, "usage: nhctl sub add --id <id> --url <http(s)://...> [--name ...] [--interval 3600] [--auto-apply=true] [--group-prefix ...] [--sha256 ...]")
 			return 2
@@ -549,7 +780,7 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 		return 0
 
 	case "preview":
-		if len(rest) == 0 {
+		if len(rest) != 1 {
 			fmt.Fprintln(os.Stderr, "usage: nhctl sub preview <id>")
 			return 2
 		}
@@ -567,7 +798,7 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
-		if fs.NArg() == 0 {
+		if fs.NArg() != 1 {
 			fmt.Fprintln(os.Stderr, "usage: nhctl sub rm [--keep-rules] <id>")
 			return 2
 		}
@@ -591,7 +822,7 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
-		if fs.NArg() == 0 {
+		if fs.NArg() != 1 {
 			fmt.Fprintln(os.Stderr, "usage: nhctl sub sync [--force] [--apply] <id>")
 			return 2
 		}
@@ -608,6 +839,10 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 		force := fs.Bool("force", false, "Force re-pull ignoring ETag/hash")
 		apply := fs.Bool("apply", false, "Apply pulled rules locally")
 		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if fs.NArg() > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected sub sync-all arguments: %v\n", fs.Args())
 			return 2
 		}
 		res, err := cli.SyncAllSubscriptions(ctx, client.SubscriptionSyncRequest{Force: *force, Apply: *apply})
@@ -633,6 +868,10 @@ func runIPUpdateCommand(ctx context.Context, cli *client.Client, args []string, 
 	}
 	switch action {
 	case "status":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ip-update status arguments: %v\n", rest)
+			return 2
+		}
 		st, err := cli.IPAutoUpdateStatus(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ip-update status error: %v\n", err)
@@ -655,6 +894,10 @@ func runIPUpdateCommand(ctx context.Context, cli *client.Client, args []string, 
 		return 0
 
 	case "start":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ip-update start arguments: %v\n", rest)
+			return 2
+		}
 		st, err := cli.IPAutoUpdateStart(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ip-update start error: %v\n", err)
@@ -664,6 +907,10 @@ func runIPUpdateCommand(ctx context.Context, cli *client.Client, args []string, 
 		return 0
 
 	case "stop":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ip-update stop arguments: %v\n", rest)
+			return 2
+		}
 		st, err := cli.IPAutoUpdateStop(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ip-update stop error: %v\n", err)
@@ -673,6 +920,10 @@ func runIPUpdateCommand(ctx context.Context, cli *client.Client, args []string, 
 		return 0
 
 	case "run":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ip-update run arguments: %v\n", rest)
+			return 2
+		}
 		st, err := cli.IPAutoUpdateRunNow(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ip-update run error: %v\n", err)
@@ -700,6 +951,10 @@ func runIPUpdateCommand(ctx context.Context, cli *client.Client, args []string, 
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
+		if fs.NArg() > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ip-update config arguments: %v\n", fs.Args())
+			return 2
+		}
 		next := client.IPAutoUpdateConfig{
 			Enabled:               cur.Enabled,
 			IntervalSec:           *interval,
@@ -711,16 +966,36 @@ func runIPUpdateCommand(ctx context.Context, cli *client.Client, args []string, 
 			CustomFeedURLs:        cur.CustomFeedURLs,
 		}
 		if *enStr != "" {
-			next.Enabled = strings.EqualFold(*enStr, "true") || *enStr == "1"
+			v, berr := parseBoolStrict("--enabled", *enStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "%v\n", berr)
+				return 2
+			}
+			next.Enabled = v
 		}
 		if *refreshCF != "" {
-			next.RefreshCloudflarePool = strings.EqualFold(*refreshCF, "true") || *refreshCF == "1"
+			v, berr := parseBoolStrict("--refresh-cf", *refreshCF)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "%v\n", berr)
+				return 2
+			}
+			next.RefreshCloudflarePool = v
 		}
 		if *probeStr != "" {
-			next.ProbeOnUpdate = strings.EqualFold(*probeStr, "true") || *probeStr == "1"
+			v, berr := parseBoolStrict("--probe", *probeStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "%v\n", berr)
+				return 2
+			}
+			next.ProbeOnUpdate = v
 		}
 		if *applyStr != "" {
-			next.ApplyOnUpdate = strings.EqualFold(*applyStr, "true") || *applyStr == "1"
+			v, berr := parseBoolStrict("--apply", *applyStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "%v\n", berr)
+				return 2
+			}
+			next.ApplyOnUpdate = v
 		}
 		if *feedsStr != "__keep__" {
 			var urls []string

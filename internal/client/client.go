@@ -12,11 +12,14 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+const maxDescriptorBytes = 32 * 1024
 
 // Config configures how NetworkHelper-TUI connects to NetworkHelper-Core.
 type Config struct {
@@ -30,45 +33,158 @@ type Config struct {
 
 // Client is a completely decoupled Control API v1 HTTP/SSE/IPC client.
 type Client struct {
-	cfg        Config
-	baseURL    string
-	usingIPC   bool
-	transport  *http.Transport
-	httpClient *http.Client
-	sseClient  *http.Client
-	langMu     sync.RWMutex
-	lang       string
+	cfg          Config
+	baseURL      string
+	usingIPC     bool
+	transport    *http.Transport
+	sseTransport *http.Transport
+	httpClient   *http.Client
+	sseClient    *http.Client
+	langMu       sync.RWMutex
+	lang         string
 }
 
-// Discover reads core-endpoint.json from dataDir or standard OS config directories.
-func Discover(dataDir string) (EndpointDescriptor, bool) {
-	candidates := []string{}
+// ValidateDiscoveredEndpoint checks that an auto-discovered descriptor points only to safe local endpoints.
+func ValidateDiscoveredEndpoint(desc EndpointDescriptor) bool {
+	if desc.HTTPURL == "" && desc.IPCPath == "" {
+		return false
+	}
+	if desc.HTTPURL != "" && !IsLoopbackURL(desc.HTTPURL) {
+		return false
+	}
+	if desc.IPCPath != "" {
+		if strings.ContainsAny(desc.IPCPath, "\r\n\x00") || strings.Contains(desc.IPCPath, "..") {
+			return false
+		}
+		if runtime.GOOS == "windows" {
+			if !strings.HasPrefix(strings.ToLower(desc.IPCPath), `\\.\pipe\`) {
+				return false
+			}
+		} else if !strings.HasPrefix(desc.IPCPath, "/") {
+			return false
+		}
+	}
+	return true
+}
+
+// IsLoopbackURL reports whether raw is a valid http/https URL targeting loopback only.
+func IsLoopbackURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	host := strings.Trim(strings.TrimSpace(u.Hostname()), "[]")
+	if host == "" {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func discoveryCandidates(dataDir string) []string {
+	var candidates []string
+	seen := map[string]bool{}
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if !seen[clean] {
+			seen[clean] = true
+			candidates = append(candidates, clean)
+		}
+	}
 	if strings.TrimSpace(dataDir) != "" {
-		candidates = append(candidates, filepath.Join(dataDir, "core-endpoint.json"))
+		add(filepath.Join(dataDir, "core-endpoint.json"))
 	}
 	if envDir := strings.TrimSpace(os.Getenv("NETWORKHELPER_DATA_DIR")); envDir != "" {
-		candidates = append(candidates, filepath.Join(envDir, "core-endpoint.json"))
+		add(filepath.Join(envDir, "core-endpoint.json"))
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" && runtime.GOOS != "windows" {
+		add(filepath.Join(xdg, "networkhelper-core", "core-endpoint.json"))
 	}
 	if base, err := os.UserConfigDir(); err == nil {
-		candidates = append(candidates, filepath.Join(base, "networkhelper-core", "core-endpoint.json"))
+		add(filepath.Join(base, "networkhelper-core", "core-endpoint.json"))
 	}
-	// Unified system service locations across Core, Desktop, and TUI
-	candidates = append(candidates,
-		`/var/lib/networkhelper-core/core-endpoint.json`,
-		`/Library/Application Support/NetworkHelper/core/core-endpoint.json`,
-		`/Library/Application Support/networkhelper-core/core-endpoint.json`,
-		`C:\ProgramData\NetworkHelper\core\core-endpoint.json`,
-	)
+	// OS-gated system service locations matching Core and Desktop.
+	switch runtime.GOOS {
+	case "windows":
+		add(`C:\ProgramData\NetworkHelper\core\core-endpoint.json`)
+	case "darwin":
+		add(`/Library/Application Support/NetworkHelper/core/core-endpoint.json`)
+		add(`/Library/Application Support/networkhelper-core/core-endpoint.json`)
+	default:
+		add(`/var/lib/networkhelper-core/core-endpoint.json`)
+	}
+	return candidates
+}
 
-	for _, p := range candidates {
-		raw, err := os.ReadFile(p)
-		if err != nil {
+func readSafeDescriptor(path string) (EndpointDescriptor, bool) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return EndpointDescriptor{}, false
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxDescriptorBytes {
+		return EndpointDescriptor{}, false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return EndpointDescriptor{}, false
+	}
+	var desc EndpointDescriptor
+	if json.Unmarshal(raw, &desc) != nil || !ValidateDiscoveredEndpoint(desc) {
+		return EndpointDescriptor{}, false
+	}
+	return desc, true
+}
+
+func endpointReachable(desc EndpointDescriptor) bool {
+	if desc.IPCPath != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+		conn, err := dialIPC(ctx, desc.IPCPath)
+		cancel()
+		if err == nil {
+			_ = conn.Close()
+			return true
+		}
+	}
+	if desc.HTTPURL != "" {
+		if u, err := url.Parse(desc.HTTPURL); err == nil && u.Host != "" {
+			conn, err := net.DialTimeout("tcp", u.Host, 150*time.Millisecond)
+			if err == nil {
+				_ = conn.Close()
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Discover reads core-endpoint.json from dataDir or standard OS config directories,
+// preferring the first live endpoint and rejecting symlinks or non-loopback URLs.
+func Discover(dataDir string) (EndpointDescriptor, bool) {
+	var firstValid *EndpointDescriptor
+	for _, p := range discoveryCandidates(dataDir) {
+		desc, ok := readSafeDescriptor(p)
+		if !ok {
 			continue
 		}
-		var desc EndpointDescriptor
-		if json.Unmarshal(raw, &desc) == nil && (desc.HTTPURL != "" || desc.IPCPath != "") {
+		if endpointReachable(desc) {
 			return desc, true
 		}
+		if firstValid == nil {
+			cp := desc
+			firstValid = &cp
+		}
+	}
+	if firstValid != nil {
+		return *firstValid, true
 	}
 	return EndpointDescriptor{}, false
 }
@@ -92,6 +208,7 @@ func New(cfg Config) *Client {
 	}
 
 	tr := &http.Transport{
+		Proxy:           nil, // Never leak Control API Bearer tokens to ambient HTTP_PROXY/ALL_PROXY.
 		MaxIdleConns:    16,
 		IdleConnTimeout: 60 * time.Second,
 	}
@@ -117,20 +234,40 @@ func New(cfg Config) *Client {
 			return dialIPC(ctx, ipcTarget)
 		}
 	}
+	sseTr := tr.Clone()
+	noRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
 
 	return &Client{
-		cfg:       cfg,
-		baseURL:   baseURL,
-		usingIPC:  useIPC,
-		transport: tr,
+		cfg:          cfg,
+		baseURL:      baseURL,
+		usingIPC:     useIPC,
+		transport:    tr,
+		sseTransport: sseTr,
 		httpClient: &http.Client{
-			Transport: tr,
-			Timeout:   cfg.Timeout,
+			Transport:     tr,
+			Timeout:       cfg.Timeout,
+			CheckRedirect: noRedirect,
 		},
 		sseClient: &http.Client{
-			Transport: tr.Clone(),
+			Transport:     sseTr,
+			CheckRedirect: noRedirect,
 		},
 		lang: strings.TrimSpace(cfg.Language),
+	}
+}
+
+// Close releases idle HTTP/IPC connections held by this client.
+func (c *Client) Close() {
+	if c == nil {
+		return
+	}
+	if c.transport != nil {
+		c.transport.CloseIdleConnections()
+	}
+	if c.sseTransport != nil {
+		c.sseTransport.CloseIdleConnections()
 	}
 }
 
@@ -339,7 +476,13 @@ func (c *Client) ExportRulesYAML(ctx context.Context) ([]byte, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 400 {
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		var env ErrorEnvelope
+		if json.Unmarshal(errBody, &env) == nil && env.Error.Code != "" {
+			env.Error.Status = resp.StatusCode
+			return nil, &env.Error
+		}
+		return nil, &APIError{Code: "HTTP_ERROR", Message: strings.TrimSpace(string(errBody)), Status: resp.StatusCode}
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 }
@@ -595,7 +738,9 @@ func (c *Client) StreamEvents(ctx context.Context, cursor int64, fn func(EventEn
 			if data.Len() > 0 {
 				data.WriteByte('\n')
 			}
-			data.WriteString(strings.TrimSpace(strings.TrimPrefix(line, "data:")))
+			val := strings.TrimPrefix(line, "data:")
+			val = strings.TrimPrefix(val, " ")
+			data.WriteString(val)
 		}
 	}
 	return sc.Err()
