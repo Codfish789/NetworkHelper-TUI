@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>NetworkHelper WebUI</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">NH</div>
+        <div>
+          <div class="brand-title">NetworkHelper</div>
+          <div class="brand-sub" id="coreVersion">Connecting…</div>
+        </div>
+      </div>
+
+      <nav class="nav" id="navMenu">
+        <button class="nav-item active" data-view="overview" data-i18n="nav_overview">Overview</button>
+        <button class="nav-item" data-view="rules" data-i18n="nav_rules">Rules &amp; Groups</button>
+        <button class="nav-item" data-view="results" data-i18n="nav_results">Probe Results</button>
+        <button class="nav-item" data-view="resolvers" data-i18n="nav_resolvers">DNS Resolvers</button>
+        <button class="nav-item" data-view="proxy" data-i18n="nav_proxy">Local Proxy &amp; CA</button>
+        <button class="nav-item" data-view="scheduler" data-i18n="nav_scheduler">Scheduler</button>
+        <button class="nav-item" data-view="doctor" data-i18n="nav_doctor">Doctor</button>
+        <button class="nav-item" data-view="logs" data-i18n="nav_logs">Live Logs</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="pill" id="sseBadge">SSE: connecting</div>
+        <div class="footer-controls">
+          <button class="btn-ghost" id="btnLang">EN / 中</button>
+          <button class="btn-ghost" id="btnTheme">Theme</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="workspace">
+      <header class="topbar">
+        <div class="topbar-status">
+          <span class="badge" id="modeBadge">MODE: --</span>
+          <span class="badge" id="hostsBadge">HOSTS: --</span>
+        </div>
+        <div class="topbar-actions">
+          <button class="btn" id="btnHealth" data-i18n="act_health">Health Check</button>
+          <button class="btn" id="btnProbe" data-i18n="act_probe">Probe Only</button>
+          <button class="btn btn-primary" id="btnPreview" data-i18n="act_preview">Preview &amp; Apply</button>
+          <button class="btn btn-danger" id="btnRestore" data-i18n="act_restore">Restore Hosts</button>
+        </div>
+      </header>
+
+      <section class="job-banner hidden" id="jobBanner">
+        <div class="job-info">
+          <strong id="jobTitle">Running job…</strong>
+          <span id="jobMessage"></span>
+        </div>
+        <div class="job-bar-wrap"><div class="job-bar" id="jobBar"></div></div>
+        <button class="btn btn-danger" id="btnCancelJob" data-i18n="act_cancel">Cancel</button>
+      </section>
+
+      <section class="content" id="viewContainer"></section>
+    </main>
+  </div>
+
+  <div class="modal-backdrop hidden" id="modalBackdrop">
+    <div class="modal" role="dialog" aria-modal="true">
+      <div class="modal-head">
+        <h3 id="modalTitle">Preview Hosts Changes</h3>
+        <button class="btn-ghost" id="modalClose">&times;</button>
+      </div>
+      <div class="modal-body" id="modalBody"></div>
+      <div class="modal-foot" id="modalFoot"></div>
+    </div>
+  </div>
+
+  <div class="toast-stack" id="toastStack"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
