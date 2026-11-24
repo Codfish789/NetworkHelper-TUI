@@ -22,6 +22,8 @@ func TestWebUIDefaultLoopbackNoAuthAndSecurityGuards(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
 		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/jobs/probe" {
 			_, _ = io.WriteString(w, `{"jobId":"j-1","status":"running"}`)
 			return
@@ -108,8 +110,11 @@ func TestWebUIDefaultLoopbackNoAuthAndSecurityGuards(t *testing.T) {
 	if err != nil || resp2.StatusCode != http.StatusOK {
 		t.Fatalf("expected default no-auth /api/v1/info to succeed, got %v err=%v", resp2, err)
 	}
-	if resp2.Header.Get("Cache-Control") != "no-store" {
-		t.Fatalf("expected Cache-Control: no-store on /api/v1/info")
+	if resp2.Header.Get("Cache-Control") != "no-store" || len(resp2.Header.Values("Cache-Control")) != 1 {
+		t.Fatalf("expected single Cache-Control: no-store on /api/v1/info, got %v", resp2.Header.Values("Cache-Control"))
+	}
+	if resp2.Header.Get("X-Content-Type-Options") != "nosniff" || len(resp2.Header.Values("X-Content-Type-Options")) != 1 {
+		t.Fatalf("expected single X-Content-Type-Options: nosniff on /api/v1/info, got %v", resp2.Header.Values("X-Content-Type-Options"))
 	}
 	body2, _ := io.ReadAll(resp2.Body)
 	_ = resp2.Body.Close()
@@ -190,6 +195,8 @@ func TestWebUIOptionalTokenAuthRedactionAndLANHostRewrite(t *testing.T) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
 		_, _ = io.WriteString(w, `{"ok":true}`)
 	}))
 	defer coreMock.Close()

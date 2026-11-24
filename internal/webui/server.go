@@ -606,6 +606,20 @@ func (s *Server) proxyToCore(w http.ResponseWriter, r *http.Request) {
 				pr.Out.Header.Set("X-NH-Control", "1")
 			}
 		},
+		ModifyResponse: func(resp *http.Response) error {
+			// Prevent duplicating security and cache headers already enforced by the WebUI wrapper.
+			for _, hdr := range []string{
+				"Content-Security-Policy",
+				"X-Content-Type-Options",
+				"X-Frame-Options",
+				"Referrer-Policy",
+				"Cache-Control",
+				"Pragma",
+			} {
+				resp.Header.Del(hdr)
+			}
+			return nil
+		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
 			writeJSONError(rw, http.StatusBadGateway, "CORE_UNREACHABLE", "NetworkHelper-Core is unreachable")
 		},
