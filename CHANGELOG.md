@@ -7,5 +7,5 @@
 - Operating Modes control (`Hosts Optimize`, `SNI Guard`, and Combined mode) across interactive TUI, CLI (`nhctl mode`), and built-in WebUI.
 - Core process launcher and cross-platform OS service manager (Linux `systemd`, macOS `launchd`, Windows Task Scheduler).
 - Bilingual (EN / ZH-CN) interactive TUI covering full Core capabilities with real-time job progress.
-- Embedded dark/light single-page WebUI with Bearer session authentication, Preview-then-Commit diff workflow, Rules/Groups, Results/SNI diagnostics, Proxy/CA/Redirect, Scheduler, Doctor, and live SSE logs.
-- Scriptable one-shot CLI commands with `--json` output.
+- Embedded dark/light single-page WebUI with Bearer session authentication, Preview-then-Commit diff workflow, Rules/Groups, Subscriptions, Results/SNI diagnostics, Proxy/CA/Redirect, Scheduler & Scheduled IP-List Auto-Update, Doctor, and live SSE logs.
+- Scriptable one-shot CLI commands (`status`, `mode`, `sub`, `ip-update`, `doctor`, `test`, `apply`, `restore`, `core`, `service`) with `--json` output.

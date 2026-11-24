@@ -10,7 +10,8 @@
 - **Core Daemon & OS Service Management**: Discover running `networkhelper-core` instances via `core-endpoint.json`, start/stop background core processes, and install/uninstall OS services (`systemd` on Linux, `launchd` on macOS, Windows Task Scheduler as `SYSTEM` on Windows).
 - **Universal Interactive TUI (`nhctl` / `nhctl tui`)**: Menu-driven terminal interface requiring no raw TTY mode (compatible with SSH, tmux, minimal shells, Windows Terminal, and piped automation). Covers rules/groups, live probe progress, Preview-then-Commit hosts diffs, SNI diagnostics, proxy/CA/redirect management, scheduler, doctor, logs, and EN / ZH-CN switching.
 - **Built-In Embedded WebUI (`nhctl webui` or `w` inside TUI)**: Self-contained dark/light responsive Web dashboard bound strictly to loopback (`127.0.0.1:35567`), protected with per-session Bearer tokens (`#token=...` -> `sessionStorage`) and Origin/CSRF guards, proxying directly to `NetworkHelper-Core` over HTTP, Unix socket, or Named Pipe.
-- **Scriptable CLI (`--json`)**: `status`, `mode`, `doctor`, `test`, `apply`, `restore`, `core`, `service`, `webui`, `tui`, `version`.
+- **Scriptable CLI (`--json`)**: `status`, `mode`, `sub` (`list`/`add`/`rm`/`sync`/`sync-all`), `ip-update` (`status`/`start`/`stop`/`run`/`config`), `doctor`, `test`, `apply`, `restore`, `core`, `service`, `webui`, `tui`, `version`.
+- **Cloud Subscriptions & Scheduled IP-List Auto-Update**: Manage remote HTTP(S) cloud subscription rule sources (with periodic pulling & automatic local apply) and configure scheduled IP-list update attempts within a time window across interactive TUI (`s` / `u`), CLI, and embedded WebUI.
 
 ## Quick Start
 

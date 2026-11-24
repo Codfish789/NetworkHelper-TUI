@@ -80,6 +80,7 @@ type Rule struct {
 	ProbeURL        string   `json:"probeUrl,omitempty"`
 	ForceCloudflare bool     `json:"forceCloudflare,omitempty"`
 	Note            string   `json:"note,omitempty"`
+	SubscriptionID  string   `json:"subscriptionId,omitempty"`
 	Builtin         bool     `json:"builtin,omitempty"`
 }
 
@@ -380,6 +381,94 @@ type EventEnvelope struct {
 	Payload    any       `json:"payload,omitempty"`
 }
 
+type IPAutoUpdateConfig struct {
+	Enabled               bool     `json:"enabled"`
+	IntervalSec           int      `json:"intervalSec"`
+	AttemptsPerInterval   int      `json:"attemptsPerInterval"`
+	RetryBackoffSec       int      `json:"retryBackoffSec"`
+	RefreshCloudflarePool bool     `json:"refreshCloudflarePool"`
+	ProbeOnUpdate         bool     `json:"probeOnUpdate"`
+	ApplyOnUpdate         bool     `json:"applyOnUpdate"`
+	CustomFeedURLs        []string `json:"customFeedUrls,omitempty"`
+}
+
+type IPAutoUpdateEvent struct {
+	Timestamp  time.Time `json:"timestamp"`
+	Kind       string    `json:"kind"`
+	AttemptNum int       `json:"attemptNum,omitempty"`
+	PoolSize   int       `json:"poolSize,omitempty"`
+	Message    string    `json:"message"`
+}
+
+type IPAutoUpdateStatus struct {
+	Running               bool                `json:"running"`
+	Enabled               bool                `json:"enabled"`
+	IntervalSec           int                 `json:"intervalSec"`
+	AttemptsPerInterval   int                 `json:"attemptsPerInterval"`
+	AttemptSpacingSec     int                 `json:"attemptSpacingSec"`
+	RetryBackoffSec       int                 `json:"retryBackoffSec"`
+	RefreshCloudflarePool bool                `json:"refreshCloudflarePool"`
+	ProbeOnUpdate         bool                `json:"probeOnUpdate"`
+	ApplyOnUpdate         bool                `json:"applyOnUpdate"`
+	CustomFeedURLs        []string            `json:"customFeedUrls,omitempty"`
+	AttemptsInWindow      int                 `json:"attemptsInWindow"`
+	TotalAttempts         int64               `json:"totalAttempts"`
+	LastAttemptAt         time.Time           `json:"lastAttemptAt,omitempty"`
+	NextAttemptAt         time.Time           `json:"nextAttemptAt,omitempty"`
+	LastSuccessAt         time.Time           `json:"lastSuccessAt,omitempty"`
+	LastPoolSize          int                 `json:"lastPoolSize,omitempty"`
+	LastError             string              `json:"lastError,omitempty"`
+	RecentEvents          []IPAutoUpdateEvent `json:"recentEvents,omitempty"`
+}
+
+type Subscription struct {
+	ID                string    `json:"id"`
+	Name              string    `json:"name"`
+	URL               string    `json:"url"`
+	Enabled           bool      `json:"enabled"`
+	UpdateIntervalSec int       `json:"updateIntervalSec"`
+	AutoApply         bool      `json:"autoApply"`
+	GroupPrefix       string    `json:"groupPrefix,omitempty"`
+	LastSyncAt        time.Time `json:"lastSyncAt,omitempty"`
+	LastSuccessAt     time.Time `json:"lastSuccessAt,omitempty"`
+	NextSyncAt        time.Time `json:"nextSyncAt,omitempty"`
+	LastAppliedAt     time.Time `json:"lastAppliedAt,omitempty"`
+	LastETag          string    `json:"lastEtag,omitempty"`
+	LastHash          string    `json:"lastHash,omitempty"`
+	RuleCount         int       `json:"ruleCount,omitempty"`
+	LastError         string    `json:"lastError,omitempty"`
+}
+
+type SubscriptionPatch struct {
+	Name              *string `json:"name,omitempty"`
+	URL               *string `json:"url,omitempty"`
+	Enabled           *bool   `json:"enabled,omitempty"`
+	UpdateIntervalSec *int    `json:"updateIntervalSec,omitempty"`
+	AutoApply         *bool   `json:"autoApply,omitempty"`
+	GroupPrefix       *string `json:"groupPrefix,omitempty"`
+}
+
+type SubscriptionsResponse struct {
+	Version       int64          `json:"version"`
+	Subscriptions []Subscription `json:"subscriptions"`
+}
+
+type SubscriptionSyncRequest struct {
+	Force bool `json:"force,omitempty"`
+	Apply bool `json:"apply,omitempty"`
+}
+
+type SubscriptionSyncResult struct {
+	SubscriptionID string        `json:"subscriptionId"`
+	Changed        bool          `json:"changed"`
+	NotModified    bool          `json:"notModified,omitempty"`
+	RuleCount      int           `json:"ruleCount"`
+	Applied        bool          `json:"applied"`
+	ApplyOutcome   *ApplyOutcome `json:"applyOutcome,omitempty"`
+	SyncedAt       time.Time     `json:"syncedAt"`
+	Error          string        `json:"error,omitempty"`
+}
+
 type ModeStatus struct {
 	HostsOptimize bool   `json:"hostsOptimize"`
 	SNIGuard      bool   `json:"sniGuard"`
@@ -400,6 +489,8 @@ type Snapshot struct {
 	CA            CAStatus             `json:"ca"`
 	Redirect      RedirectStatus       `json:"redirect"`
 	Scheduler     SchedulerStatus      `json:"scheduler"`
+	IPAutoUpdate  IPAutoUpdateStatus   `json:"ipAutoUpdate"`
+	Subscriptions []Subscription       `json:"subscriptions,omitempty"`
 	Cloudflare    CloudflarePoolStatus `json:"cloudflare"`
 	ActiveJob     *JobSnapshot         `json:"activeJob,omitempty"`
 	LastJob       *JobSnapshot         `json:"lastJob,omitempty"`

@@ -119,6 +119,9 @@ func run(args []string) int {
 		fmt.Printf("Hosts    : %s (mode=%s, entries=%d, writable=%v)\n", snap.Hosts.Path, snap.Hosts.Mode, snap.Hosts.EntryCount, snap.Hosts.Writable)
 		fmt.Printf("Proxy    : running=%v listen=%s sni=%s\n", snap.Proxy.Running, snap.Proxy.Listen, snap.Proxy.SNIMode)
 		fmt.Printf("Scheduler: running=%v runs=%d healthChecks=%d\n", snap.Scheduler.Running, snap.Scheduler.RunCount, snap.Scheduler.HealthCount)
+		fmt.Printf("IP Update: running=%v (%d attempts/%ds, spacing=%ds, total=%d)\n",
+			snap.IPAutoUpdate.Running, snap.IPAutoUpdate.AttemptsPerInterval, snap.IPAutoUpdate.IntervalSec, snap.IPAutoUpdate.AttemptSpacingSec, snap.IPAutoUpdate.TotalAttempts)
+		fmt.Printf("Subs     : %d configured\n", len(snap.Subscriptions))
 		return 0
 
 	case "mode", "modes":
@@ -233,6 +236,12 @@ func run(args []string) int {
 		printJSON(out)
 		return 0
 
+	case "sub", "subs", "subscription", "subscriptions":
+		return runSubCommand(ctx, cli, subArgs, g.asJSON)
+
+	case "ip-update", "ipupdate":
+		return runIPUpdateCommand(ctx, cli, subArgs, g.asJSON)
+
 	case "service":
 		action := "status"
 		if len(subArgs) > 0 {
@@ -309,6 +318,257 @@ func printJSON(v any) {
 	_ = enc.Encode(v)
 }
 
+func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
+	action := "list"
+	var rest []string
+	if len(args) > 0 {
+		action = strings.ToLower(args[0])
+		rest = args[1:]
+	}
+	switch action {
+	case "list", "ls":
+		resp, err := cli.ListSubscriptions(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sub list error: %v\n", err)
+			return 1
+		}
+		if asJSON {
+			printJSON(resp)
+			return 0
+		}
+		if len(resp.Subscriptions) == 0 {
+			fmt.Println("No cloud subscriptions configured.")
+			return 0
+		}
+		for _, s := range resp.Subscriptions {
+			fmt.Printf("%-18s enabled=%-5v int=%-5ds autoApply=%-5v rules=%-3d %s\n",
+				s.ID, s.Enabled, s.UpdateIntervalSec, s.AutoApply, s.RuleCount, s.URL)
+		}
+		return 0
+
+	case "add", "upsert":
+		fs := flag.NewFlagSet("sub add", flag.ContinueOnError)
+		id := fs.String("id", "", "Subscription ID (required)")
+		name := fs.String("name", "", "Display name")
+		rawURL := fs.String("url", "", "Remote cloud pack URL (required)")
+		interval := fs.Int("interval", 3600, "Update interval in seconds (0 = manual)")
+		autoApply := fs.Bool("auto-apply", true, "Automatically apply pulled rules locally")
+		enabled := fs.Bool("enabled", true, "Enable subscription")
+		prefix := fs.String("group-prefix", "", "Optional group prefix for imported rules")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if strings.TrimSpace(*id) == "" || strings.TrimSpace(*rawURL) == "" {
+			fmt.Fprintln(os.Stderr, "usage: nhctl sub add --id <id> --url <http(s)://...> [--name ...] [--interval 3600] [--auto-apply=true] [--group-prefix ...]")
+			return 2
+		}
+		resp, err := cli.UpsertSubscription(ctx, client.Subscription{
+			ID:                *id,
+			Name:              *name,
+			URL:               *rawURL,
+			Enabled:           *enabled,
+			UpdateIntervalSec: *interval,
+			AutoApply:         *autoApply,
+			GroupPrefix:       *prefix,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sub add error: %v\n", err)
+			return 1
+		}
+		if asJSON {
+			printJSON(resp)
+		} else {
+			fmt.Printf("Saved subscription %s (%d total).\n", *id, len(resp.Subscriptions))
+		}
+		return 0
+
+	case "rm", "del", "delete":
+		fs := flag.NewFlagSet("sub rm", flag.ContinueOnError)
+		keepRules := fs.Bool("keep-rules", false, "Keep previously imported rules after deleting subscription")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if fs.NArg() == 0 {
+			fmt.Fprintln(os.Stderr, "usage: nhctl sub rm [--keep-rules] <id>")
+			return 2
+		}
+		id := fs.Arg(0)
+		resp, err := cli.DeleteSubscription(ctx, id, !*keepRules)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sub rm error: %v\n", err)
+			return 1
+		}
+		if asJSON {
+			printJSON(resp)
+		} else {
+			fmt.Printf("Deleted subscription %s.\n", id)
+		}
+		return 0
+
+	case "sync":
+		fs := flag.NewFlagSet("sub sync", flag.ContinueOnError)
+		force := fs.Bool("force", false, "Force re-pull ignoring ETag/hash")
+		apply := fs.Bool("apply", false, "Apply pulled rules locally")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if fs.NArg() == 0 {
+			fmt.Fprintln(os.Stderr, "usage: nhctl sub sync [--force] [--apply] <id>")
+			return 2
+		}
+		res, err := cli.SyncSubscription(ctx, fs.Arg(0), client.SubscriptionSyncRequest{Force: *force, Apply: *apply})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sub sync error: %v\n", err)
+			return 1
+		}
+		printJSON(res)
+		return 0
+
+	case "sync-all":
+		fs := flag.NewFlagSet("sub sync-all", flag.ContinueOnError)
+		force := fs.Bool("force", false, "Force re-pull ignoring ETag/hash")
+		apply := fs.Bool("apply", false, "Apply pulled rules locally")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		res, err := cli.SyncAllSubscriptions(ctx, client.SubscriptionSyncRequest{Force: *force, Apply: *apply})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sub sync-all error: %v\n", err)
+			return 1
+		}
+		printJSON(res)
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown sub action: %s (use list|add|rm|sync|sync-all)\n", action)
+		return 2
+	}
+}
+
+func runIPUpdateCommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
+	action := "status"
+	var rest []string
+	if len(args) > 0 {
+		action = strings.ToLower(args[0])
+		rest = args[1:]
+	}
+	switch action {
+	case "status":
+		st, err := cli.IPAutoUpdateStatus(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ip-update status error: %v\n", err)
+			return 1
+		}
+		if asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("Running        : %v (enabled=%v)\n", st.Running, st.Enabled)
+			fmt.Printf("Schedule       : %d attempts per %ds (spacing=%ds, retryBackoff=%ds)\n",
+				st.AttemptsPerInterval, st.IntervalSec, st.AttemptSpacingSec, st.RetryBackoffSec)
+			fmt.Printf("Actions        : refreshCF=%v probe=%v apply=%v\n",
+				st.RefreshCloudflarePool, st.ProbeOnUpdate, st.ApplyOnUpdate)
+			fmt.Printf("Telemetry      : windowAttempts=%d totalAttempts=%d poolSize=%d\n",
+				st.AttemptsInWindow, st.TotalAttempts, st.LastPoolSize)
+			if st.LastError != "" {
+				fmt.Printf("Last Error     : %s\n", st.LastError)
+			}
+		}
+		return 0
+
+	case "start":
+		st, err := cli.IPAutoUpdateStart(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ip-update start error: %v\n", err)
+			return 1
+		}
+		printJSON(st)
+		return 0
+
+	case "stop":
+		st, err := cli.IPAutoUpdateStop(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ip-update stop error: %v\n", err)
+			return 1
+		}
+		printJSON(st)
+		return 0
+
+	case "run":
+		st, err := cli.IPAutoUpdateRunNow(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ip-update run error: %v\n", err)
+			return 1
+		}
+		printJSON(st)
+		return 0
+
+	case "config":
+		snap, err := cli.Snapshot(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ip-update config error: %v\n", err)
+			return 1
+		}
+		cur := snap.IPAutoUpdate
+		fs := flag.NewFlagSet("ip-update config", flag.ContinueOnError)
+		enStr := fs.String("enabled", "", "Enable scheduled IP auto-update (true|false)")
+		interval := fs.Int("interval", cur.IntervalSec, "Interval window in seconds")
+		attempts := fs.Int("attempts", cur.AttemptsPerInterval, "Scheduled attempts per interval")
+		backoff := fs.Int("retry-backoff", cur.RetryBackoffSec, "Retry backoff in seconds")
+		refreshCF := fs.String("refresh-cf", "", "Refresh Cloudflare IP pool (true|false)")
+		probeStr := fs.String("probe", "", "Probe enabled rules on update (true|false)")
+		applyStr := fs.String("apply", "", "Apply optimal IPs on update (true|false)")
+		feedsStr := fs.String("feeds", "__keep__", "Comma-separated custom IP/CIDR feed URLs (empty to clear)")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		next := client.IPAutoUpdateConfig{
+			Enabled:               cur.Enabled,
+			IntervalSec:           *interval,
+			AttemptsPerInterval:   *attempts,
+			RetryBackoffSec:       *backoff,
+			RefreshCloudflarePool: cur.RefreshCloudflarePool,
+			ProbeOnUpdate:         cur.ProbeOnUpdate,
+			ApplyOnUpdate:         cur.ApplyOnUpdate,
+			CustomFeedURLs:        cur.CustomFeedURLs,
+		}
+		if *enStr != "" {
+			next.Enabled = strings.EqualFold(*enStr, "true") || *enStr == "1"
+		}
+		if *refreshCF != "" {
+			next.RefreshCloudflarePool = strings.EqualFold(*refreshCF, "true") || *refreshCF == "1"
+		}
+		if *probeStr != "" {
+			next.ProbeOnUpdate = strings.EqualFold(*probeStr, "true") || *probeStr == "1"
+		}
+		if *applyStr != "" {
+			next.ApplyOnUpdate = strings.EqualFold(*applyStr, "true") || *applyStr == "1"
+		}
+		if *feedsStr != "__keep__" {
+			var urls []string
+			for _, u := range strings.Split(*feedsStr, ",") {
+				if t := strings.TrimSpace(u); t != "" {
+					urls = append(urls, t)
+				}
+			}
+			next.CustomFeedURLs = urls
+		}
+		if _, err := cli.PatchConfig(ctx, map[string]any{
+			"expectedVersion": snap.ConfigVersion,
+			"ipAutoUpdate":    next,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "ip-update config save error: %v\n", err)
+			return 1
+		}
+		updated, _ := cli.IPAutoUpdateStatus(ctx)
+		printJSON(updated)
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown ip-update action: %s (use status|start|stop|run|config)\n", action)
+		return 2
+	}
+}
+
 func printUsage() {
 	fmt.Println(`NetworkHelper-TUI (nhctl) — Cross-platform CLI, Interactive TUI & Built-in WebUI for NetworkHelper-Core
 
@@ -324,6 +584,8 @@ Commands:
   test [ruleIds...]       Probe latency without modifying hosts
   apply [ruleIds...]      Probe and apply optimized hosts entries
   restore [--from-backup] Restore hosts (remove managed block or full backup)
+  sub list|add|rm|sync|sync-all     Manage remote cloud subscription acceleration sources
+  ip-update status|start|stop|run|config  Configure & run scheduled IP-list auto-update
   core start|stop         Launch or gracefully stop background NetworkHelper-Core daemon
   service status|install|uninstall  Manage OS startup service (systemd / launchd / Windows Task)
   version                 Print nhctl version and supported protocol version

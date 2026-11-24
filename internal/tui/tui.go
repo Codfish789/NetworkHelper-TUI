@@ -105,6 +105,10 @@ func (a *App) Run(ctx context.Context) error {
 			a.menuCoreAndService(ctx)
 		case "m":
 			a.menuModes(ctx)
+		case "s":
+			a.menuSubscriptions(ctx)
+		case "u":
+			a.menuIPAutoUpdate(ctx)
 		case "d":
 			a.showDoctor(ctx)
 		case "l":
@@ -154,12 +158,17 @@ func (a *App) renderDashboard(snap client.Snapshot, err error) {
 		if snap.Scheduler.Running {
 			schedState = fmt.Sprintf("%s (runs=%d)", i18n.T(a.lang, "running"), snap.Scheduler.RunCount)
 		}
+		ipUpState := i18n.T(a.lang, "stopped")
+		if snap.IPAutoUpdate.Running {
+			ipUpState = fmt.Sprintf("%s (%d/%ds, every %ds, total=%d)", i18n.T(a.lang, "running"), snap.IPAutoUpdate.AttemptsPerInterval, snap.IPAutoUpdate.IntervalSec, snap.IPAutoUpdate.AttemptSpacingSec, snap.IPAutoUpdate.TotalAttempts)
+		}
 		fmt.Fprintf(a.out, "  %-16s: %s v%s (%s/%s, mode=%s)\n", i18n.T(a.lang, "core_status"), i18n.T(a.lang, "connected"), snap.Info.Version, snap.Info.OS, snap.Info.Arch, snap.Info.Mode)
 		fmt.Fprintf(a.out, "  %-16s: Hosts Optimize [%s] · SNI Guard [%s] (%s)\n", i18n.T(a.lang, "modes_status"), onOff(snap.Modes.HostsOptimize), onOff(snap.Modes.SNIGuard), snap.Modes.EffectiveMode)
 		fmt.Fprintf(a.out, "  %-16s: %s [%d entries · %s · mode=%s]\n", i18n.T(a.lang, "hosts_status"), snap.Hosts.Path, snap.Hosts.EntryCount, hostsPerm, snap.Hosts.Mode)
-		fmt.Fprintf(a.out, "  %-16s: %d / %d (%d groups)\n", i18n.T(a.lang, "rules_status"), enabled, len(snap.Rules), len(snap.Groups))
+		fmt.Fprintf(a.out, "  %-16s: %d / %d (%d groups · %d subscriptions)\n", i18n.T(a.lang, "rules_status"), enabled, len(snap.Rules), len(snap.Groups), len(snap.Subscriptions))
 		fmt.Fprintf(a.out, "  %-16s: %s\n", i18n.T(a.lang, "proxy_status"), proxyState)
 		fmt.Fprintf(a.out, "  %-16s: %s\n", i18n.T(a.lang, "scheduler_status"), schedState)
+		fmt.Fprintf(a.out, "  %-16s: %s\n", i18n.T(a.lang, "ipupdate_status"), ipUpState)
 	}
 
 	if webOn, webURL := a.web.Running(); webOn {
@@ -619,6 +628,219 @@ func onOff(v bool) string {
 		return "ON"
 	}
 	return "OFF"
+}
+
+func (a *App) menuSubscriptions(ctx context.Context) {
+	for {
+		resp, err := a.cli.ListSubscriptions(ctx)
+		if err != nil {
+			fmt.Fprintf(a.out, "Error listing subscriptions: %v\n", err)
+			return
+		}
+		fmt.Fprintf(a.out, "\n--- Cloud Subscriptions (%d total, v%d) ---\n", len(resp.Subscriptions), resp.Version)
+		for i, s := range resp.Subscriptions {
+			mark := "[ ]"
+			if s.Enabled {
+				mark = "[x]"
+			}
+			errInfo := ""
+			if s.LastError != "" {
+				errInfo = " ERR=" + truncate(s.LastError, 32)
+			}
+			fmt.Fprintf(a.out, "  %2d) %s %-18s rules=%-3d int=%ds autoApply=%v %s%s\n",
+				i+1, mark, truncate(s.ID, 18), s.RuleCount, s.UpdateIntervalSec, s.AutoApply, truncate(s.URL, 34), errInfo)
+		}
+		fmt.Fprintln(a.out, "\nCommands: <num> toggle | a) add/update | s) sync one | x) sync all | d) delete | b) back")
+		cmd, ok := a.prompt("subs> ")
+		if !ok || strings.EqualFold(cmd, "b") || cmd == "" {
+			return
+		}
+		if idx, err := strconv.Atoi(cmd); err == nil && idx >= 1 && idx <= len(resp.Subscriptions) {
+			s := resp.Subscriptions[idx-1]
+			next := !s.Enabled
+			if _, err := a.cli.PatchSubscription(ctx, s.ID, client.SubscriptionPatch{Enabled: &next}); err != nil {
+				fmt.Fprintf(a.out, "Toggle failed: %v\n", err)
+			} else {
+				fmt.Fprintf(a.out, "Subscription %s -> enabled=%v\n", s.ID, next)
+			}
+			continue
+		}
+		switch strings.ToLower(cmd) {
+		case "a":
+			id, _ := a.prompt("Subscription ID (kebab-case): ")
+			name, _ := a.prompt("Display name: ")
+			rawURL, _ := a.prompt("Cloud configuration URL (http/https): ")
+			intStr, _ := a.prompt("Update interval seconds (default 3600, 0=manual): ")
+			autoStr, _ := a.prompt("Auto-apply pulled cloud rules locally? (Y/n): ")
+			prefix, _ := a.prompt("Optional group prefix (leave blank for none): ")
+			if id == "" || rawURL == "" {
+				continue
+			}
+			interval := 3600
+			if intStr != "" {
+				if v, err := strconv.Atoi(intStr); err == nil && v >= 0 {
+					interval = v
+				}
+			}
+			autoApply := !strings.EqualFold(autoStr, "n")
+			if _, err := a.cli.UpsertSubscription(ctx, client.Subscription{
+				ID: id, Name: name, URL: rawURL, Enabled: true,
+				UpdateIntervalSec: interval, AutoApply: autoApply, GroupPrefix: prefix,
+			}); err != nil {
+				fmt.Fprintf(a.out, "Save subscription failed: %v\n", err)
+			} else {
+				fmt.Fprintf(a.out, "Subscription %s saved.\n", id)
+			}
+		case "s":
+			id, _ := a.prompt("Subscription ID to sync: ")
+			if id == "" {
+				continue
+			}
+			forceStr, _ := a.prompt("Force pull (ignore ETag)? (y/N): ")
+			applyStr, _ := a.prompt("Apply locally now? (y/N): ")
+			res, err := a.cli.SyncSubscription(ctx, id, client.SubscriptionSyncRequest{
+				Force: strings.EqualFold(forceStr, "y"),
+				Apply: strings.EqualFold(applyStr, "y"),
+			})
+			if err != nil {
+				fmt.Fprintf(a.out, "Sync failed: %v\n", err)
+			} else {
+				fmt.Fprintf(a.out, "Synced %s: changed=%v notModified=%v rules=%d applied=%v %s\n",
+					res.SubscriptionID, res.Changed, res.NotModified, res.RuleCount, res.Applied, res.Error)
+			}
+		case "x":
+			results, err := a.cli.SyncAllSubscriptions(ctx, client.SubscriptionSyncRequest{})
+			if err != nil {
+				fmt.Fprintf(a.out, "Sync all failed: %v\n", err)
+			} else {
+				for _, r := range results {
+					fmt.Fprintf(a.out, "  %-18s changed=%-5v rules=%-3d applied=%-5v %s\n",
+						truncate(r.SubscriptionID, 18), r.Changed, r.RuleCount, r.Applied, r.Error)
+				}
+			}
+		case "d":
+			id, _ := a.prompt("Subscription ID to delete: ")
+			if id == "" {
+				continue
+			}
+			keepStr, _ := a.prompt("Keep imported rules? (y/N): ")
+			if _, err := a.cli.DeleteSubscription(ctx, id, !strings.EqualFold(keepStr, "y")); err != nil {
+				fmt.Fprintf(a.out, "Delete failed: %v\n", err)
+			} else {
+				fmt.Fprintf(a.out, "Subscription %s deleted.\n", id)
+			}
+		}
+	}
+}
+
+func (a *App) menuIPAutoUpdate(ctx context.Context) {
+	for {
+		snap, err := a.cli.Snapshot(ctx)
+		if err != nil {
+			fmt.Fprintf(a.out, "Error: %v\n", err)
+			return
+		}
+		st := snap.IPAutoUpdate
+		fmt.Fprintf(a.out, "\n--- Scheduled IP-List Auto-Update (running=%v, enabled=%v) ---\n", st.Running, st.Enabled)
+		fmt.Fprintf(a.out, "  Window         : %d attempts per %ds (spacing=%ds, retryBackoff=%ds)\n",
+			st.AttemptsPerInterval, st.IntervalSec, st.AttemptSpacingSec, st.RetryBackoffSec)
+		fmt.Fprintf(a.out, "  Actions        : refreshCloudflare=%v  probeOnUpdate=%v  applyOnUpdate=%v\n",
+			st.RefreshCloudflarePool, st.ProbeOnUpdate, st.ApplyOnUpdate)
+		fmt.Fprintf(a.out, "  Telemetry      : windowAttempts=%d  totalAttempts=%d  poolSize=%d\n",
+			st.AttemptsInWindow, st.TotalAttempts, st.LastPoolSize)
+		if len(st.CustomFeedURLs) > 0 {
+			fmt.Fprintf(a.out, "  Custom Feeds   : %s\n", strings.Join(st.CustomFeedURLs, ", "))
+		}
+		if st.LastError != "" {
+			fmt.Fprintf(a.out, "  Last Error     : %s\n", st.LastError)
+		}
+		for _, ev := range st.RecentEvents {
+			fmt.Fprintf(a.out, "    %s [%-7s] %s\n", ev.Timestamp.Format("15:04:05"), ev.Kind, ev.Message)
+		}
+		fmt.Fprintln(a.out, "\n  1) Configure interval & attempts   2) Run Update Attempt Now")
+		fmt.Fprintln(a.out, "  3) Start                           4) Stop   b) Back")
+		c, ok := a.prompt("ip-update> ")
+		if !ok || strings.EqualFold(c, "b") || c == "" {
+			return
+		}
+		switch c {
+		case "1":
+			enStr, _ := a.prompt(fmt.Sprintf("Enabled [%v] (true/false, Enter=keep): ", st.Enabled))
+			intStr, _ := a.prompt(fmt.Sprintf("Interval seconds [%d]: ", st.IntervalSec))
+			attStr, _ := a.prompt(fmt.Sprintf("Attempts per interval [%d]: ", st.AttemptsPerInterval))
+			retStr, _ := a.prompt(fmt.Sprintf("Retry backoff seconds [%d]: ", st.RetryBackoffSec))
+			probeStr, _ := a.prompt(fmt.Sprintf("Probe rules on update [%v] (true/false): ", st.ProbeOnUpdate))
+			applyStr, _ := a.prompt(fmt.Sprintf("Apply optimal IPs on update [%v] (true/false): ", st.ApplyOnUpdate))
+			feedsStr, _ := a.prompt("Custom IP/CIDR feed URLs (comma-separated, '-' to clear, Enter=keep): ")
+
+			next := client.IPAutoUpdateConfig{
+				Enabled:               st.Enabled,
+				IntervalSec:           st.IntervalSec,
+				AttemptsPerInterval:   st.AttemptsPerInterval,
+				RetryBackoffSec:       st.RetryBackoffSec,
+				RefreshCloudflarePool: st.RefreshCloudflarePool,
+				ProbeOnUpdate:         st.ProbeOnUpdate,
+				ApplyOnUpdate:         st.ApplyOnUpdate,
+				CustomFeedURLs:        st.CustomFeedURLs,
+			}
+			if enStr != "" {
+				next.Enabled = strings.EqualFold(enStr, "true") || enStr == "1" || strings.EqualFold(enStr, "y")
+			}
+			if v, err := strconv.Atoi(intStr); err == nil && v > 0 {
+				next.IntervalSec = v
+			}
+			if v, err := strconv.Atoi(attStr); err == nil && v > 0 {
+				next.AttemptsPerInterval = v
+			}
+			if v, err := strconv.Atoi(retStr); err == nil && v > 0 {
+				next.RetryBackoffSec = v
+			}
+			if probeStr != "" {
+				next.ProbeOnUpdate = strings.EqualFold(probeStr, "true") || probeStr == "1" || strings.EqualFold(probeStr, "y")
+			}
+			if applyStr != "" {
+				next.ApplyOnUpdate = strings.EqualFold(applyStr, "true") || applyStr == "1" || strings.EqualFold(applyStr, "y")
+			}
+			if feedsStr == "-" {
+				next.CustomFeedURLs = nil
+			} else if feedsStr != "" {
+				var urls []string
+				for _, p := range strings.Split(feedsStr, ",") {
+					if u := strings.TrimSpace(p); u != "" {
+						urls = append(urls, u)
+					}
+				}
+				next.CustomFeedURLs = urls
+			}
+			if _, err := a.cli.PatchConfig(ctx, map[string]any{
+				"expectedVersion": snap.ConfigVersion,
+				"ipAutoUpdate":    next,
+			}); err != nil {
+				fmt.Fprintf(a.out, "Update failed: %v\n", err)
+			} else {
+				fmt.Fprintln(a.out, "IP Auto-Update configuration saved.")
+			}
+		case "2":
+			res, err := a.cli.IPAutoUpdateRunNow(ctx)
+			if err != nil {
+				fmt.Fprintf(a.out, "Run failed: %v\n", err)
+			} else {
+				fmt.Fprintf(a.out, "Completed attempt #%d (pool=%d, err=%q)\n", res.TotalAttempts, res.LastPoolSize, res.LastError)
+			}
+		case "3":
+			if _, err := a.cli.IPAutoUpdateStart(ctx); err != nil {
+				fmt.Fprintf(a.out, "Start failed: %v\n", err)
+			} else {
+				fmt.Fprintln(a.out, "IP Auto-Update started.")
+			}
+		case "4":
+			if _, err := a.cli.IPAutoUpdateStop(ctx); err != nil {
+				fmt.Fprintf(a.out, "Stop failed: %v\n", err)
+			} else {
+				fmt.Fprintln(a.out, "IP Auto-Update stopped.")
+			}
+		}
+	}
 }
 
 func (a *App) menuWebUI() {

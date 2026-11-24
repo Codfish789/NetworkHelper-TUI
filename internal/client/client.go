@@ -370,6 +370,60 @@ func (c *Client) CloudflareRefresh(ctx context.Context) (CloudflarePoolStatus, e
 	return out, c.do(ctx, http.MethodPost, "/api/v1/cloudflare/refresh", map[string]any{}, &out)
 }
 
+func (c *Client) ListSubscriptions(ctx context.Context) (SubscriptionsResponse, error) {
+	var out SubscriptionsResponse
+	return out, c.do(ctx, http.MethodGet, "/api/v1/subscriptions", nil, &out)
+}
+
+func (c *Client) UpsertSubscription(ctx context.Context, sub Subscription) (SubscriptionsResponse, error) {
+	var out SubscriptionsResponse
+	return out, c.do(ctx, http.MethodPost, "/api/v1/subscriptions", sub, &out)
+}
+
+func (c *Client) PatchSubscription(ctx context.Context, id string, patch SubscriptionPatch) (SubscriptionsResponse, error) {
+	var out SubscriptionsResponse
+	return out, c.do(ctx, http.MethodPatch, "/api/v1/subscriptions/"+url.PathEscape(id), patch, &out)
+}
+
+func (c *Client) DeleteSubscription(ctx context.Context, id string, removeRules bool) (SubscriptionsResponse, error) {
+	p := "/api/v1/subscriptions/" + url.PathEscape(id)
+	if !removeRules {
+		p += "?removeRules=false"
+	}
+	var out SubscriptionsResponse
+	return out, c.do(ctx, http.MethodDelete, p, nil, &out)
+}
+
+func (c *Client) SyncSubscription(ctx context.Context, id string, req SubscriptionSyncRequest) (SubscriptionSyncResult, error) {
+	var out SubscriptionSyncResult
+	return out, c.do(ctx, http.MethodPost, "/api/v1/subscriptions/"+url.PathEscape(id)+"/sync", req, &out)
+}
+
+func (c *Client) SyncAllSubscriptions(ctx context.Context, req SubscriptionSyncRequest) ([]SubscriptionSyncResult, error) {
+	var out []SubscriptionSyncResult
+	return out, c.do(ctx, http.MethodPost, "/api/v1/subscriptions/sync-all", req, &out)
+}
+
+func (c *Client) IPAutoUpdateStatus(ctx context.Context) (IPAutoUpdateStatus, error) {
+	var out IPAutoUpdateStatus
+	return out, c.do(ctx, http.MethodGet, "/api/v1/ip-update/status", nil, &out)
+}
+
+func (c *Client) IPAutoUpdateStart(ctx context.Context) (IPAutoUpdateStatus, error) {
+	var out IPAutoUpdateStatus
+	return out, c.do(ctx, http.MethodPost, "/api/v1/ip-update/start", map[string]any{}, &out)
+}
+
+func (c *Client) IPAutoUpdateStop(ctx context.Context) (IPAutoUpdateStatus, error) {
+	var out IPAutoUpdateStatus
+	return out, c.do(ctx, http.MethodPost, "/api/v1/ip-update/stop", map[string]any{}, &out)
+}
+
+func (c *Client) IPAutoUpdateRunNow(ctx context.Context) (IPAutoUpdateStatus, error) {
+	var out IPAutoUpdateStatus
+	return out, c.do(ctx, http.MethodPost, "/api/v1/ip-update/run", map[string]any{}, &out)
+}
+
 func (c *Client) Doctor(ctx context.Context) (DoctorReport, error) {
 	var out DoctorReport
 	return out, c.do(ctx, http.MethodGet, "/api/v1/doctor", nil, &out)
