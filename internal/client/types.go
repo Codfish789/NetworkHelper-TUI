@@ -203,6 +203,7 @@ type ApplyPlan struct {
 	CreatedAt     time.Time         `json:"createdAt"`
 	ExpiresAt     time.Time         `json:"expiresAt"`
 	Mode          string            `json:"mode"`
+	Modes         ModeStatus        `json:"modes"`
 	ConfigVersion int64             `json:"configVersion"`
 	RulesVersion  int64             `json:"rulesVersion"`
 	HostsDigest   string            `json:"hostsDigest"`
@@ -222,17 +223,18 @@ type FlushResult struct {
 }
 
 type ApplyOutcome struct {
-	Action         string      `json:"action"`
-	Success        bool        `json:"success"`
-	PartialSuccess bool        `json:"partialSuccess"`
-	HostsCommitted bool        `json:"hostsCommitted"`
-	EntryCount     int         `json:"entryCount"`
-	Flush          FlushResult `json:"flush"`
-	StateUpdated   bool        `json:"stateUpdated"`
-	StateError     string      `json:"stateError,omitempty"`
-	PlanID         string      `json:"planId,omitempty"`
-	Warnings       []string    `json:"warnings,omitempty"`
-	AppliedAt      time.Time   `json:"appliedAt"`
+	Action         string            `json:"action"`
+	Success        bool              `json:"success"`
+	PartialSuccess bool              `json:"partialSuccess"`
+	HostsCommitted bool              `json:"hostsCommitted"`
+	EntryCount     int               `json:"entryCount"`
+	Flush          FlushResult       `json:"flush"`
+	StateUpdated   bool              `json:"stateUpdated"`
+	StateError     string            `json:"stateError,omitempty"`
+	PlanID         string            `json:"planId,omitempty"`
+	Results        []RuleProbeResult `json:"results,omitempty"`
+	Warnings       []string          `json:"warnings,omitempty"`
+	AppliedAt      time.Time         `json:"appliedAt"`
 }
 
 type HealthCheckItem struct {
@@ -256,36 +258,40 @@ type HealthReport struct {
 }
 
 type ProxyStatus struct {
-	Running         bool   `json:"running"`
-	Listen          string `json:"listen"`
-	HTTPListen      string `json:"httpListen"`
-	SNIMode         string `json:"sniMode"`
-	AllowAll        bool   `json:"allowAll"`
-	AllowedCount    int    `json:"allowedCount"`
-	RestartRequired bool   `json:"restartRequired"`
-	ActiveConns     int64  `json:"activeConns"`
-	HTTPSRequests   int64  `json:"httpsRequests"`
-	HTTPRequests    int64  `json:"httpRequests"`
-	TunneledConns   int64  `json:"tunneledConns"`
-	CertCacheSize   int    `json:"certCacheSize"`
-	LastUpstreamIP  string `json:"lastUpstreamIp,omitempty"`
-	LastError       string `json:"lastError,omitempty"`
+	Running         bool      `json:"running"`
+	Listen          string    `json:"listen"`
+	HTTPListen      string    `json:"httpListen"`
+	SNIMode         string    `json:"sniMode"`
+	AllowAll        bool      `json:"allowAll"`
+	AllowedCount    int       `json:"allowedCount"`
+	RestartRequired bool      `json:"restartRequired"`
+	ActiveConns     int64     `json:"activeConns"`
+	HTTPSRequests   int64     `json:"httpsRequests"`
+	HTTPRequests    int64     `json:"httpRequests"`
+	TunneledConns   int64     `json:"tunneledConns"`
+	CertCacheSize   int       `json:"certCacheSize"`
+	StartedAt       time.Time `json:"startedAt,omitempty"`
+	LastUpstreamIP  string    `json:"lastUpstreamIp,omitempty"`
+	LastError       string    `json:"lastError,omitempty"`
 }
 
 type CAStatus struct {
-	CADir             string `json:"caDir"`
-	CertPath          string `json:"certPath"`
-	KeyPath           string `json:"keyPath"`
-	Exists            bool   `json:"exists"`
-	Valid             bool   `json:"valid"`
-	PermissionsSafe   bool   `json:"permissionsSafe"`
-	FingerprintSHA256 string `json:"fingerprintSha256,omitempty"`
-	SystemTrusted     bool   `json:"systemTrusted"`
-	SystemUntrusted   bool   `json:"systemUntrusted,omitempty"`
-	SystemTrustDetail string `json:"systemTrustDetail,omitempty"`
-	NSSTrusted        bool   `json:"nssTrusted"`
-	NSSDetail         string `json:"nssDetail,omitempty"`
-	Error             string `json:"error,omitempty"`
+	CADir             string    `json:"caDir"`
+	CertPath          string    `json:"certPath"`
+	KeyPath           string    `json:"keyPath"`
+	Exists            bool      `json:"exists"`
+	Valid             bool      `json:"valid"`
+	PermissionsSafe   bool      `json:"permissionsSafe"`
+	Subject           string    `json:"subject,omitempty"`
+	NotBefore         time.Time `json:"notBefore,omitempty"`
+	NotAfter          time.Time `json:"notAfter,omitempty"`
+	FingerprintSHA256 string    `json:"fingerprintSha256,omitempty"`
+	SystemTrusted     bool      `json:"systemTrusted"`
+	SystemUntrusted   bool      `json:"systemUntrusted,omitempty"`
+	SystemTrustDetail string    `json:"systemTrustDetail,omitempty"`
+	NSSTrusted        bool      `json:"nssTrusted"`
+	NSSDetail         string    `json:"nssDetail,omitempty"`
+	Error             string    `json:"error,omitempty"`
 }
 
 type RedirectStatus struct {

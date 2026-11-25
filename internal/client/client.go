@@ -19,7 +19,11 @@ import (
 	"time"
 )
 
-const maxDescriptorBytes = 32 * 1024
+const (
+	maxDescriptorBytes = 32 * 1024
+	maxResponseBytes   = 16 << 20
+	maxExportYAMLBytes = 8 << 20
+)
 
 // Config configures how NetworkHelper-TUI connects to NetworkHelper-Core.
 type Config struct {
@@ -49,31 +53,52 @@ func ValidateDiscoveredEndpoint(desc EndpointDescriptor) bool {
 	if desc.HTTPURL == "" && desc.IPCPath == "" {
 		return false
 	}
+	if strings.ContainsAny(desc.Secret, "\r\n\x00") {
+		return false
+	}
 	if desc.HTTPURL != "" && !IsLoopbackURL(desc.HTTPURL) {
 		return false
 	}
 	if desc.IPCPath != "" {
-		if strings.ContainsAny(desc.IPCPath, "\r\n\x00") || strings.Contains(desc.IPCPath, "..") {
+		ipc := strings.TrimSpace(desc.IPCPath)
+		if strings.ContainsAny(ipc, "\r\n\x00") {
 			return false
 		}
 		if runtime.GOOS == "windows" {
-			if !strings.HasPrefix(strings.ToLower(desc.IPCPath), `\\.\pipe\`) {
+			if !strings.HasPrefix(strings.ToLower(ipc), `\\.\pipe\`) {
 				return false
 			}
-		} else if !strings.HasPrefix(desc.IPCPath, "/") {
-			return false
+			pipeName := ipc[len(`\\.\pipe\`):]
+			if pipeName == "" || strings.Contains(pipeName, "..") || strings.ContainsAny(pipeName, `/\`) {
+				return false
+			}
+		} else {
+			if !strings.HasPrefix(ipc, "/") {
+				return false
+			}
+			for _, seg := range strings.Split(ipc, "/") {
+				if seg == ".." {
+					return false
+				}
+			}
 		}
 	}
 	return true
 }
 
-// IsLoopbackURL reports whether raw is a valid http/https URL targeting loopback only.
+// IsLoopbackURL reports whether raw is a valid origin-only http/https URL targeting loopback only.
 func IsLoopbackURL(raw string) bool {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil {
 		return false
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
+	if u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Opaque != "" {
+		return false
+	}
+	if u.Path != "" && u.Path != "/" {
 		return false
 	}
 	host := strings.Trim(strings.TrimSpace(u.Hostname()), "[]")
@@ -133,8 +158,17 @@ func readSafeDescriptor(path string) (EndpointDescriptor, bool) {
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxDescriptorBytes {
 		return EndpointDescriptor{}, false
 	}
-	raw, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
+		return EndpointDescriptor{}, false
+	}
+	defer f.Close()
+	finfo, err := f.Stat()
+	if err != nil || !finfo.Mode().IsRegular() || finfo.Size() > maxDescriptorBytes {
+		return EndpointDescriptor{}, false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxDescriptorBytes+1))
+	if err != nil || len(raw) == 0 || len(raw) > maxDescriptorBytes {
 		return EndpointDescriptor{}, false
 	}
 	var desc EndpointDescriptor
@@ -155,8 +189,16 @@ func endpointReachable(desc EndpointDescriptor) bool {
 		}
 	}
 	if desc.HTTPURL != "" {
-		if u, err := url.Parse(desc.HTTPURL); err == nil && u.Host != "" {
-			conn, err := net.DialTimeout("tcp", u.Host, 150*time.Millisecond)
+		if u, err := url.Parse(desc.HTTPURL); err == nil && u.Hostname() != "" {
+			port := u.Port()
+			if port == "" {
+				if strings.EqualFold(u.Scheme, "https") {
+					port = "443"
+				} else {
+					port = "80"
+				}
+			}
+			conn, err := net.DialTimeout("tcp", net.JoinHostPort(u.Hostname(), port), 150*time.Millisecond)
 			if err == nil {
 				_ = conn.Close()
 				return true
@@ -334,19 +376,32 @@ func (c *Client) do(ctx context.Context, method, path string, reqBody any, dst a
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode >= 400 {
+	if len(body) > maxResponseBytes {
+		return fmt.Errorf("Core API response exceeded %d byte limit", maxResponseBytes)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var env ErrorEnvelope
 		if json.Unmarshal(body, &env) == nil && env.Error.Code != "" {
 			env.Error.Status = resp.StatusCode
 			return &env.Error
 		}
-		return &APIError{Code: "HTTP_ERROR", Message: strings.TrimSpace(string(body)), Status: resp.StatusCode}
+		msg := strings.TrimSpace(string(body))
+		if msg == "" {
+			msg = http.StatusText(resp.StatusCode)
+		}
+		return &APIError{Code: "HTTP_ERROR", Message: msg, Status: resp.StatusCode}
 	}
-	if dst != nil && len(body) > 0 {
+	if dst != nil {
+		if len(bytes.TrimSpace(body)) == 0 {
+			if resp.StatusCode == http.StatusNoContent {
+				return nil
+			}
+			return fmt.Errorf("unexpected empty JSON response from %s %s", method, path)
+		}
 		return json.Unmarshal(body, dst)
 	}
 	return nil
@@ -475,16 +530,27 @@ func (c *Client) ExportRulesYAML(ctx context.Context) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
 		var env ErrorEnvelope
 		if json.Unmarshal(errBody, &env) == nil && env.Error.Code != "" {
 			env.Error.Status = resp.StatusCode
 			return nil, &env.Error
 		}
-		return nil, &APIError{Code: "HTTP_ERROR", Message: strings.TrimSpace(string(errBody)), Status: resp.StatusCode}
+		msg := strings.TrimSpace(string(errBody))
+		if msg == "" {
+			msg = http.StatusText(resp.StatusCode)
+		}
+		return nil, &APIError{Code: "HTTP_ERROR", Message: msg, Status: resp.StatusCode}
 	}
-	return io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxExportYAMLBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxExportYAMLBytes {
+		return nil, fmt.Errorf("exported rules YAML exceeded %d byte limit", maxExportYAMLBytes)
+	}
+	return raw, nil
 }
 
 func (c *Client) PatchConfig(ctx context.Context, patch map[string]any) (map[string]any, error) {
@@ -520,6 +586,11 @@ func (c *Client) CAInstall(ctx context.Context) (CAStatus, error) {
 func (c *Client) CARemove(ctx context.Context) (CAStatus, error) {
 	var out CAStatus
 	return out, c.do(ctx, http.MethodPost, "/api/v1/ca/remove", map[string]any{}, &out)
+}
+
+func (c *Client) CARotate(ctx context.Context, reinstallTrust bool) (CAStatus, error) {
+	var out CAStatus
+	return out, c.do(ctx, http.MethodPost, "/api/v1/ca/rotate", map[string]any{"reinstallTrust": reinstallTrust}, &out)
 }
 
 func (c *Client) RedirectInstall(ctx context.Context) (RedirectStatus, error) {
@@ -662,7 +733,7 @@ func (c *Client) SupportBundle(ctx context.Context) (map[string]any, error) {
 	return out, c.do(ctx, http.MethodGet, "/api/v1/support-bundle", nil, &out)
 }
 
-// WaitJob polls and streams SSE updates for jobID until it reaches a terminal state.
+// WaitJob polls GET /api/v1/jobs/{id} until jobID reaches a terminal state.
 func (c *Client) WaitJob(ctx context.Context, jobID string, onProgress func(JobSnapshot)) (JobSnapshot, error) {
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
@@ -716,21 +787,31 @@ func (c *Client) StreamEvents(ctx context.Context, cursor int64, fn func(EventEn
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("SSE HTTP %d", resp.StatusCode)
 	}
+	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	if ct != "" && !strings.HasPrefix(ct, "text/event-stream") {
+		return fmt.Errorf("unexpected SSE Content-Type %q", resp.Header.Get("Content-Type"))
+	}
 
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 	var data strings.Builder
+	flush := func() error {
+		if data.Len() == 0 {
+			return nil
+		}
+		payload := data.String()
+		data.Reset()
+		var ev EventEnvelope
+		if json.Unmarshal([]byte(payload), &ev) == nil {
+			return fn(ev)
+		}
+		return nil
+	}
 	for sc.Scan() {
 		line := sc.Text()
 		if line == "" {
-			if data.Len() > 0 {
-				var ev EventEnvelope
-				if json.Unmarshal([]byte(data.String()), &ev) == nil {
-					if err := fn(ev); err != nil {
-						return err
-					}
-				}
-				data.Reset()
+			if err := flush(); err != nil {
+				return err
 			}
 			continue
 		}
@@ -743,5 +824,14 @@ func (c *Client) StreamEvents(ctx context.Context, cursor int64, fn func(EventEn
 			data.WriteString(val)
 		}
 	}
-	return sc.Err()
+	if err := sc.Err(); err != nil {
+		return err
+	}
+	if err := flush(); err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return io.ErrUnexpectedEOF
 }

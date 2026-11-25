@@ -2,15 +2,15 @@
 
 ## Development Requirements
 
-- Go 1.24+
+- Go 1.27+
 - Optional: `node` for syntax-checking embedded WebUI static scripts (`internal/webui/static/*.js`)
 
 ## Local Verification Checklist
 
 Before opening a pull request or committing:
 
-1. Format all Go sources: `gofmt -w .`
-2. Run static analysis: `go vet ./...`
+1. Format all Go sources: `gofmt -s -w .`
+2. Run static analysis across OS targets: `go vet ./...`
 3. Run the full test suite: `go test -race -cover -count=1 ./...`
 4. Verify cross-platform compilation (`make dist` or `.\build.ps1 -Target dist`)
 5. Keep all 4 locales (`en-US`, `zh-CN`, `zh-TW`, `ja-JP`) in exact key parity across both `internal/i18n/locales/*.json` and `internal/webui/static/i18n.js`.

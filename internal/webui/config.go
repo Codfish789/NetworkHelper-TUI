@@ -1,9 +1,11 @@
 package webui
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strconv"
@@ -36,6 +38,18 @@ func DefaultConfig() Config {
 	}
 }
 
+func isValidStaticToken(tok string) bool {
+	if len(tok) < minStaticTokenLen {
+		return false
+	}
+	for i := 0; i < len(tok); i++ {
+		if tok[i] < 0x21 || tok[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
 // ValidateConfig checks listen address, port safety, LAN binding policy, token strength, and TLS pairing.
 func ValidateConfig(cfg Config) error {
 	listen := strings.TrimSpace(cfg.Listen)
@@ -59,11 +73,10 @@ func ValidateConfig(cfg Config) error {
 	if cfg.AllowLAN && !cfg.RequireAuth {
 		return errors.New("WebUI allowLan=true requires requireAuth=true to prevent unauthenticated LAN exposure")
 	}
-	if strings.ContainsAny(cfg.Token, "\r\n\x00") {
-		return errors.New("WebUI token must not contain control characters")
-	}
-	if cfg.Token != "" && len(cfg.Token) < minStaticTokenLen {
-		return fmt.Errorf("WebUI custom static token must be at least %d characters", minStaticTokenLen)
+	if cfg.Token != "" {
+		if !isValidStaticToken(cfg.Token) {
+			return fmt.Errorf("WebUI custom static token must be at least %d printable non-whitespace ASCII characters", minStaticTokenLen)
+		}
 	}
 	cert := strings.TrimSpace(cfg.TLSCertFile)
 	key := strings.TrimSpace(cfg.TLSKeyFile)
@@ -88,31 +101,54 @@ func NormalizeConfig(cfg Config) Config {
 	return cfg
 }
 
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := openRegularFileNoFollow(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s must be a regular file", path)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("%s exceeds maximum size (%d bytes)", path, maxBytes)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("%s exceeds maximum size (%d bytes)", path, maxBytes)
+	}
+	return raw, nil
+}
+
 // LoadConfig loads WebUI configuration from path, returning DefaultConfig when absent.
+// Unknown JSON fields, trailing JSON data, symlinks, or invalid configs return an error so callers fail closed.
 func LoadConfig(path string) (Config, error) {
 	cfg := DefaultConfig()
 	if strings.TrimSpace(path) == "" {
 		return cfg, nil
 	}
-	info, err := os.Lstat(path)
+	raw, err := readBoundedRegularFile(path, maxConfigBytes)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return cfg, nil
 		}
-		return cfg, fmt.Errorf("stat WebUI config %s: %w", path, err)
+		return DefaultConfig(), fmt.Errorf("read WebUI config %s: %w", path, err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return DefaultConfig(), fmt.Errorf("WebUI config %s must be a regular non-symlink file", path)
-	}
-	if info.Size() > maxConfigBytes {
-		return DefaultConfig(), fmt.Errorf("WebUI config %s exceeds maximum size (%d bytes)", path, maxConfigBytes)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return cfg, fmt.Errorf("read WebUI config %s: %w", path, err)
-	}
-	if err := json.Unmarshal(raw, &cfg); err != nil {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
 		return DefaultConfig(), fmt.Errorf("parse WebUI config %s: %w", path, err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return DefaultConfig(), fmt.Errorf("parse WebUI config %s: unexpected trailing data", path)
 	}
 	cfg = NormalizeConfig(cfg)
 	if err := ValidateConfig(cfg); err != nil {

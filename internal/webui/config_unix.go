@@ -6,7 +6,25 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 )
+
+func openRegularFileNoFollow(path string) (*os.File, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("%s must be a regular non-symlink file", path)
+	}
+	return f, nil
+}
 
 func writePrivateConfigAtomic(path string, data []byte) error {
 	if info, err := os.Lstat(path); err == nil {
@@ -48,6 +66,9 @@ func writePrivateConfigAtomic(path string, data []byte) error {
 		cleanup()
 		return fmt.Errorf("replace WebUI config: %w", err)
 	}
-	_ = os.Chmod(path, 0o600)
+	if dirFile, derr := os.Open(dir); derr == nil {
+		_ = dirFile.Sync()
+		_ = dirFile.Close()
+	}
 	return nil
 }

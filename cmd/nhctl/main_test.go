@@ -100,3 +100,68 @@ func TestParseBoolStrict(t *testing.T) {
 		t.Fatalf("expected typo 'tru' to fail strict bool parsing")
 	}
 }
+
+func TestV12CLIFailClosedAndFlagHardening(t *testing.T) {
+	// 1. Corrupt webui.json MUST fail closed (exit 2) on `nhctl webui`.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "webui.json"), []byte(`{"require_auth": true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := run([]string{"webui", "--data-dir", dir}); code != 2 {
+		t.Fatalf("expected exit 2 on corrupt webui.json, got %d", code)
+	}
+
+	// 2. --webui-token-file without --webui-auth or with --webui-auth=false must fail closed (exit 2).
+	tokDir := t.TempDir()
+	tokPath := filepath.Join(tokDir, "webui.token")
+	if err := os.WriteFile(tokPath, []byte("strong-webui-token-123456\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := run([]string{"webui", "--data-dir", tokDir, "--webui-token-file", tokPath}); code != 2 {
+		t.Fatalf("expected exit 2 when --webui-token-file is passed without --webui-auth, got %d", code)
+	}
+	if code := run([]string{"webui", "--data-dir", tokDir, "--webui-token-file", tokPath, "--webui-auth=false"}); code != 2 {
+		t.Fatalf("expected exit 2 when --webui-token-file conflicts with --webui-auth=false, got %d", code)
+	}
+
+	// 3. Reject triple-dash flags, --help=false, and missing flag value swallowed by next global flag.
+	for _, badArgs := range [][]string{
+		{"---help"},
+		{"--help=false"},
+		{"--version=false"},
+		{"webui", "--data-dir", "--webui-auth"},
+	} {
+		if _, err := parseCLIArgs(badArgs); err == nil {
+			t.Errorf("expected parseCLIArgs(%v) to fail", badArgs)
+		}
+	}
+
+	// 4. Preserve `--` separator for subcommands and reorder interspersed bool flags.
+	p, err := parseCLIArgs([]string{"test", "--", "-rule-id"})
+	if err != nil {
+		t.Fatalf("parseCLIArgs test -- failed: %v", err)
+	}
+	ids, err := parsePositionalRuleIDs("probe", p.subArgs)
+	if err != nil || len(ids) != 1 || ids[0] != "-rule-id" {
+		t.Fatalf("expected -rule-id after --, got ids=%v err=%v", ids, err)
+	}
+
+	reordered := reorderBoolFlagsFirst([]string{"pack1", "--force"}, map[string]bool{"force": true})
+	if len(reordered) != 2 || reordered[0] != "--force" || reordered[1] != "pack1" {
+		t.Fatalf("unexpected reordered flags: %v", reordered)
+	}
+
+	// 5. Negative audit limit exits 2.
+	if code := run([]string{"audit", "--limit", "-5"}); code != 2 {
+		t.Fatalf("expected exit 2 for audit --limit -5, got %d", code)
+	}
+
+	// 6. Multiline secret file rejected.
+	multiPath := filepath.Join(tokDir, "multi.secret")
+	if err := os.WriteFile(multiPath, []byte("line1\nline2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSecretFromFileOrEnv(multiPath, "UNUSED_ENV"); err == nil {
+		t.Fatalf("expected multiline secret file to be rejected")
+	}
+}

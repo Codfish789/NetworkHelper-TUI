@@ -69,7 +69,16 @@ func platformInstallService(ctx context.Context, opts LaunchOptions) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	_ = tmp.Chmod(0o644)
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("chmod temp unit file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("sync temp unit file: %w", err)
+	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return err

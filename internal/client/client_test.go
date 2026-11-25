@@ -1,9 +1,15 @@
 package client
 
 import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
 	"testing"
 )
 
@@ -65,5 +71,121 @@ func TestDiscoverRejectsNonLoopbackAndAcceptsValidLoopback(t *testing.T) {
 	}
 	if desc.HTTPURL != "http://127.0.0.1:35566" || desc.Secret != "abc" {
 		t.Fatalf("unexpected descriptor: %+v", desc)
+	}
+}
+
+func TestValidateDiscoveredEndpointHardening(t *testing.T) {
+	bad := []EndpointDescriptor{
+		{HTTPURL: "http://user:pass@127.0.0.1:35566"},
+		{HTTPURL: "http://127.0.0.1:35566/api"},
+		{HTTPURL: "http://127.0.0.1:35566?foo=1"},
+		{HTTPURL: "http://127.0.0.1:35566", Secret: "bad\r\nX-Injected: 1"},
+		{HTTPURL: "http://127.0.0.1:35566", Secret: "null\x00byte"},
+	}
+	if runtime.GOOS == "windows" {
+		bad = append(bad,
+			EndpointDescriptor{IPCPath: `\\.\pipe\`},
+			EndpointDescriptor{IPCPath: `\\.\pipe\..\evil`},
+		)
+	} else {
+		bad = append(bad,
+			EndpointDescriptor{IPCPath: "relative/core.sock"},
+			EndpointDescriptor{IPCPath: "/tmp/../evil.sock"},
+		)
+	}
+	for _, d := range bad {
+		if ValidateDiscoveredEndpoint(d) {
+			t.Errorf("expected descriptor %+v to be rejected", d)
+		}
+	}
+}
+
+func TestClientRejects3xxEmptyBodyAndSupportsCARotate(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/info":
+			w.Header().Set("Location", "http://evil.example/")
+			w.WriteHeader(http.StatusFound)
+		case "/api/v1/snapshot":
+			w.WriteHeader(http.StatusOK)
+		case "/api/v1/ca/rotate":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"exists":true,"valid":true,"fingerprintSha256":"deadbeef"}`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli := New(Config{HTTPURL: srv.URL})
+	defer cli.Close()
+
+	if _, err := cli.Info(context.Background()); err == nil {
+		t.Fatalf("expected 302 redirect response to fail")
+	}
+	if _, err := cli.Snapshot(context.Background()); err == nil {
+		t.Fatalf("expected empty 200 JSON response body to fail")
+	}
+	ca, err := cli.CARotate(context.Background(), true)
+	if err != nil || !ca.Valid || ca.FingerprintSHA256 != "deadbeef" {
+		t.Fatalf("CARotate failed: ca=%+v err=%v", ca, err)
+	}
+}
+
+func TestClientStreamEventsFlushAndUnexpectedEOF(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("cursor") == "99" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		// Omit trailing blank line to verify flush-on-EOF + io.ErrUnexpectedEOF.
+		_, _ = io.WriteString(w, "data: {\"seq\":7,\"type\":\"config.updated\"}\n")
+	}))
+	defer srv.Close()
+
+	cli := New(Config{HTTPURL: srv.URL})
+	defer cli.Close()
+
+	if err := cli.StreamEvents(context.Background(), 99, func(EventEnvelope) error { return nil }); err == nil {
+		t.Fatalf("expected non-event-stream Content-Type to fail")
+	}
+
+	var got []EventEnvelope
+	err := cli.StreamEvents(context.Background(), 1, func(ev EventEnvelope) error {
+		got = append(got, ev)
+		return nil
+	})
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Fatalf("expected io.ErrUnexpectedEOF on server close, got %v", err)
+	}
+	if len(got) != 1 || got[0].Seq != 7 {
+		t.Fatalf("expected final event to be flushed at EOF, got %+v", got)
+	}
+}
+
+func TestProviderConcurrentCurrentAndClose(t *testing.T) {
+	dir := t.TempDir()
+	prov := NewProvider(Config{DataDir: dir})
+	prov.minCheckStep = 0
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				if c := prov.Current(); c == nil {
+					t.Errorf("expected non-nil client before Close()")
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	prov.Close()
+	if c := prov.Current(); c != nil {
+		t.Fatalf("expected nil client after Close(), got %v", c)
 	}
 }

@@ -3,21 +3,16 @@
 package coremgr
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestBuildWindowsTaskActionAndXMLValidation(t *testing.T) {
+func TestBuildWindowsTaskXMLValidation(t *testing.T) {
 	opts := LaunchOptions{
 		CoreBinary: `C:\Program Files\NetworkHelper\networkhelper-core.exe`,
 		DataDir:    `C:\ProgramData\NetworkHelper\core`,
-	}
-	cmd, err := BuildWindowsTaskAction(opts)
-	if err != nil {
-		t.Fatalf("expected valid Windows task action, got err: %v", err)
-	}
-	if !strings.Contains(cmd, `--mode service`) || !strings.Contains(cmd, `C:\ProgramData\NetworkHelper\core`) {
-		t.Fatalf("unexpected Windows task action: %s", cmd)
 	}
 
 	xmlDoc, err := BuildWindowsTaskXML(opts)
@@ -45,17 +40,32 @@ func TestBuildWindowsTaskActionAndXMLValidation(t *testing.T) {
 		"C:\\bad\\new\nline\\core.exe",
 	}
 	for _, bad := range badCases {
-		if _, err := BuildWindowsTaskAction(LaunchOptions{
-			CoreBinary: bad,
-			DataDir:    `C:\ProgramData\NetworkHelper\core`,
-		}); err == nil {
-			t.Errorf("expected BuildWindowsTaskAction(%q) to fail", bad)
-		}
 		if _, err := BuildWindowsTaskXML(LaunchOptions{
 			CoreBinary: bad,
 			DataDir:    `C:\ProgramData\NetworkHelper\core`,
 		}); err == nil {
 			t.Errorf("expected BuildWindowsTaskXML(%q) to fail", bad)
 		}
+	}
+}
+
+func TestVerifyServiceBinarySafeRejectsUserTempBinary(t *testing.T) {
+	tmpDir := t.TempDir()
+	fakeBin := filepath.Join(tmpDir, "networkhelper-core.exe")
+	if err := os.WriteFile(fakeBin, []byte("fake"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyServiceBinarySafe(fakeBin); err == nil {
+		t.Fatalf("expected user-writable temp binary %s to be rejected by verifyServiceBinarySafe", fakeBin)
+	}
+}
+
+func TestResolveSystemBinaryUsesSystemDirectory(t *testing.T) {
+	got, err := ResolveSystemBinary("schtasks")
+	if err != nil {
+		t.Fatalf("expected schtasks in System32, got err: %v", err)
+	}
+	if !strings.HasSuffix(strings.ToLower(got), `\schtasks.exe`) {
+		t.Fatalf("unexpected schtasks path: %q", got)
 	}
 }

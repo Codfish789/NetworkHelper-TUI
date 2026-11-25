@@ -81,20 +81,42 @@ func readSecretFromFileOrEnv(path, envName string) (string, error) {
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			return "", fmt.Errorf("secret file %s must be a regular non-symlink file", p)
 		}
-		if info.Size() > maxSecretFileBytes {
+		f, err := os.Open(p)
+		if err != nil {
+			return "", fmt.Errorf("open secret file %s: %w", p, err)
+		}
+		defer f.Close()
+		finfo, err := f.Stat()
+		if err != nil {
+			return "", fmt.Errorf("stat open secret file %s: %w", p, err)
+		}
+		if !finfo.Mode().IsRegular() {
+			return "", fmt.Errorf("secret file %s must be a regular file", p)
+		}
+		if finfo.Size() > maxSecretFileBytes {
 			return "", fmt.Errorf("secret file %s exceeds maximum size (%d bytes)", p, maxSecretFileBytes)
 		}
-		raw, err := os.ReadFile(p)
+		raw, err := io.ReadAll(io.LimitReader(f, maxSecretFileBytes+1))
 		if err != nil {
 			return "", fmt.Errorf("read secret file %s: %w", p, err)
+		}
+		if len(raw) > maxSecretFileBytes {
+			return "", fmt.Errorf("secret file %s exceeds maximum size (%d bytes)", p, maxSecretFileBytes)
 		}
 		trimmed := strings.TrimSpace(string(raw))
 		if trimmed == "" {
 			return "", fmt.Errorf("secret file %s is empty", p)
 		}
+		if strings.ContainsAny(trimmed, "\r\n\x00") {
+			return "", fmt.Errorf("secret file %s must be a single-line value without control characters", p)
+		}
 		return trimmed, nil
 	}
-	return strings.TrimSpace(os.Getenv(envName)), nil
+	val := strings.TrimSpace(os.Getenv(envName))
+	if strings.ContainsAny(val, "\r\n\x00") {
+		return "", fmt.Errorf("environment variable %s must not contain newlines or NUL bytes", envName)
+	}
+	return val, nil
 }
 
 func parseBoolStrict(label, raw string) (bool, error) {
@@ -108,32 +130,99 @@ func parseBoolStrict(label, raw string) (bool, error) {
 	}
 }
 
+var subcommandValueFlags = map[string]bool{
+	"hosts-optimize": true,
+	"sni-guard":      true,
+	"limit":          true,
+	"id":             true,
+	"name":           true,
+	"url":            true,
+	"interval":       true,
+	"group-prefix":   true,
+	"sha256":         true,
+	"ed25519-pubkey": true,
+	"signature":      true,
+	"enabled":        true,
+	"attempts":       true,
+	"retry-backoff":  true,
+	"refresh-cf":     true,
+	"probe":          true,
+	"apply":          true,
+	"feeds":          true,
+}
+
+func parseDashFlag(arg string) (name string, hasEq bool, ok bool) {
+	if len(arg) < 2 || arg[0] != '-' || arg == "--" {
+		return "", false, false
+	}
+	var trimmed string
+	if strings.HasPrefix(arg, "---") {
+		return "", false, false
+	}
+	if strings.HasPrefix(arg, "--") {
+		trimmed = arg[2:]
+	} else {
+		trimmed = arg[1:]
+	}
+	if trimmed == "" || trimmed[0] == '-' || trimmed[0] == '=' {
+		return "", false, false
+	}
+	if eq := strings.IndexByte(trimmed, '='); eq >= 0 {
+		return trimmed[:eq], true, true
+	}
+	return trimmed, false, true
+}
+
+func isKnownGlobalFlagToken(arg string) bool {
+	name, _, ok := parseDashFlag(arg)
+	if !ok {
+		return false
+	}
+	return name == "h" || name == "help" || name == "v" || name == "version" || globalBoolFlags[name] || globalValueFlags[name]
+}
+
 func parseCLIArgs(args []string) (parsedCLI, error) {
 	var out parsedCLI
 	out.seen = map[string]bool{}
 
 	var globalArgs []string
 	var positional []string
+	expectSubFlagValue := false
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if expectSubFlagValue {
+			positional = append(positional, arg)
+			expectSubFlagValue = false
+			continue
+		}
 		if arg == "--" {
-			positional = append(positional, args[i+1:]...)
+			if len(positional) > 0 {
+				positional = append(positional, args[i:]...)
+			} else {
+				positional = append(positional, args[i+1:]...)
+			}
 			break
 		}
-		if strings.HasPrefix(arg, "-") && arg != "-" {
-			trimmed := strings.TrimLeft(arg, "-")
-			name := trimmed
-			hasEq := false
-			if eq := strings.IndexByte(trimmed, '='); eq >= 0 {
-				name = trimmed[:eq]
-				hasEq = true
+		if strings.HasPrefix(arg, "---") {
+			if len(positional) == 0 {
+				return out, fmt.Errorf("bad flag syntax: %s", arg)
 			}
+			positional = append(positional, arg)
+			continue
+		}
+		if name, hasEq, ok := parseDashFlag(arg); ok {
 			if name == "h" || name == "help" {
+				if hasEq {
+					return out, fmt.Errorf("flag %s does not accept a value", arg)
+				}
 				out.helpRequested = true
 				continue
 			}
 			if (name == "v" || name == "version") && len(positional) == 0 {
+				if hasEq {
+					return out, fmt.Errorf("flag %s does not accept a value", arg)
+				}
 				out.versionRequested = true
 				continue
 			}
@@ -147,6 +236,9 @@ func parseCLIArgs(args []string) (parsedCLI, error) {
 					if i+1 >= len(args) {
 						return out, fmt.Errorf("flag needs an argument: %s", arg)
 					}
+					if isKnownGlobalFlagToken(args[i+1]) {
+						return out, fmt.Errorf("flag %s needs an argument (got flag %q)", arg, args[i+1])
+					}
 					i++
 					globalArgs = append(globalArgs, args[i])
 				}
@@ -156,6 +248,9 @@ func parseCLIArgs(args []string) (parsedCLI, error) {
 				// Unknown flag before any subcommand -> let FlagSet report error cleanly.
 				globalArgs = append(globalArgs, arg)
 				continue
+			}
+			if !hasEq && subcommandValueFlags[name] {
+				expectSubFlagValue = true
 			}
 		}
 		positional = append(positional, arg)
@@ -220,13 +315,20 @@ func run(args []string) int {
 		return 2
 	}
 
+	cmd := parsed.cmd
+	subArgs := parsed.subArgs
+
 	webCfgPath := ""
 	if strings.TrimSpace(g.dataDir) != "" {
 		webCfgPath = filepath.Join(g.dataDir, "webui.json")
 	}
-	webCfg, err := webui.LoadConfig(webCfgPath)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "warning: ignoring invalid WebUI config (%v); using defaults\n", err)
+	webCfg, webCfgErr := webui.LoadConfig(webCfgPath)
+	if webCfgErr != nil {
+		// Fail closed on corrupt/invalid webui.json when starting WebUI or TUI so auth is never silently downgraded.
+		if cmd == "webui" || cmd == "ui" || cmd == "tui" || cmd == "i" {
+			fmt.Fprintf(os.Stderr, "WebUI config error (%s): %v\n", webCfgPath, webCfgErr)
+			return 2
+		}
 		webCfg = webui.DefaultConfig()
 	}
 	if seen["webui-listen"] {
@@ -244,7 +346,16 @@ func run(args []string) int {
 	if seen["webui-tls-key"] {
 		webCfg.TLSKeyFile = g.webuiTLSKey
 	}
-	if seen["webui-token-file"] || strings.TrimSpace(os.Getenv("NETWORKHELPER_WEBUI_TOKEN")) != "" {
+	tokenProvided := seen["webui-token-file"] || strings.TrimSpace(os.Getenv("NETWORKHELPER_WEBUI_TOKEN")) != ""
+	if tokenProvided {
+		if seen["webui-auth"] && !g.webuiAuth {
+			fmt.Fprintln(os.Stderr, "flag error: --webui-token-file / NETWORKHELPER_WEBUI_TOKEN cannot be combined with --webui-auth=false")
+			return 2
+		}
+		if !webCfg.RequireAuth {
+			fmt.Fprintln(os.Stderr, "flag error: --webui-token-file / NETWORKHELPER_WEBUI_TOKEN requires --webui-auth (or requireAuth: true in webui.json)")
+			return 2
+		}
 		tok, terr := readSecretFromFileOrEnv(g.webuiTokenFile, "NETWORKHELPER_WEBUI_TOKEN")
 		if terr != nil {
 			fmt.Fprintf(os.Stderr, "%v\n", terr)
@@ -267,9 +378,6 @@ func run(args []string) int {
 	})
 	defer prov.Close()
 	cli := prov.Current()
-
-	cmd := parsed.cmd
-	subArgs := parsed.subArgs
 
 	switch cmd {
 	case "tui", "i":
@@ -333,9 +441,17 @@ func run(args []string) int {
 		}
 		fmt.Printf("  Core Target: %s\n", prov.Current().EndpointSummary())
 		fmt.Printf("  Press Ctrl+C to stop.\n")
-		<-ctx.Done()
-		_ = srv.Stop()
-		return 0
+		select {
+		case <-ctx.Done():
+			_ = srv.Stop()
+			return 0
+		case <-srv.Done():
+			if serr := srv.Err(); serr != nil {
+				fmt.Fprintf(os.Stderr, "WebUI listener exited unexpectedly: %v\n", serr)
+				return 1
+			}
+			return 0
+		}
 
 	case "status":
 		if len(subArgs) > 0 {
@@ -411,7 +527,11 @@ func run(args []string) int {
 			fmt.Fprintf(os.Stderr, "mode update error: %v\n", err)
 			return 1
 		}
-		updated, _ := cli.Snapshot(ctx)
+		updated, err := cli.Snapshot(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "mode saved, but failed to fetch updated snapshot: %v\n", err)
+			return 1
+		}
 		if g.asJSON {
 			printJSON(updated.Modes)
 		} else {
@@ -446,13 +566,12 @@ func run(args []string) int {
 		return 0
 
 	case "test", "probe":
-		for _, a := range subArgs {
-			if strings.HasPrefix(a, "-") {
-				fmt.Fprintf(os.Stderr, "unknown probe flag: %s\n", a)
-				return 2
-			}
+		ruleIDs, rerr := parsePositionalRuleIDs("probe", subArgs)
+		if rerr != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", rerr)
+			return 2
 		}
-		job, err := cli.StartProbe(ctx, subArgs, true, false)
+		job, err := cli.StartProbe(ctx, ruleIDs, true, false)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "probe error: %v\n", err)
 			return 1
@@ -470,13 +589,12 @@ func run(args []string) int {
 		return 0
 
 	case "apply":
-		for _, a := range subArgs {
-			if strings.HasPrefix(a, "-") {
-				fmt.Fprintf(os.Stderr, "unknown apply flag: %s\n", a)
-				return 2
-			}
+		ruleIDs, rerr := parsePositionalRuleIDs("apply", subArgs)
+		if rerr != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", rerr)
+			return 2
 		}
-		job, err := cli.StartApply(ctx, subArgs, false, false)
+		job, err := cli.StartApply(ctx, ruleIDs, false, false)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "apply error: %v\n", err)
 			return 1
@@ -525,6 +643,10 @@ func run(args []string) int {
 		}
 		if afs.NArg() > 0 {
 			fmt.Fprintf(os.Stderr, "unexpected audit arguments: %v\n", afs.Args())
+			return 2
+		}
+		if *limit < 0 {
+			fmt.Fprintln(os.Stderr, "audit error: --limit must be >= 0")
 			return 2
 		}
 		entries, err := cli.AuditLogs(ctx, *limit)
@@ -589,6 +711,9 @@ func run(args []string) int {
 			return 2
 		}
 		return 0
+
+	case "ca":
+		return runCACommand(ctx, cli, subArgs, g.asJSON)
 
 	case "core":
 		action := "start"
@@ -795,7 +920,7 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 	case "rm", "del", "delete":
 		fs := flag.NewFlagSet("sub rm", flag.ContinueOnError)
 		keepRules := fs.Bool("keep-rules", false, "Keep previously imported rules after deleting subscription")
-		if err := fs.Parse(rest); err != nil {
+		if err := fs.Parse(reorderBoolFlagsFirst(rest, map[string]bool{"keep-rules": true})); err != nil {
 			return 2
 		}
 		if fs.NArg() != 1 {
@@ -819,7 +944,7 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 		fs := flag.NewFlagSet("sub sync", flag.ContinueOnError)
 		force := fs.Bool("force", false, "Force re-pull ignoring ETag/hash")
 		apply := fs.Bool("apply", false, "Apply pulled rules locally")
-		if err := fs.Parse(rest); err != nil {
+		if err := fs.Parse(reorderBoolFlagsFirst(rest, map[string]bool{"force": true, "apply": true})); err != nil {
 			return 2
 		}
 		if fs.NArg() != 1 {
@@ -1013,12 +1138,140 @@ func runIPUpdateCommand(ctx context.Context, cli *client.Client, args []string, 
 			fmt.Fprintf(os.Stderr, "ip-update config save error: %v\n", err)
 			return 1
 		}
-		updated, _ := cli.IPAutoUpdateStatus(ctx)
+		updated, err := cli.IPAutoUpdateStatus(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ip-update config saved, but failed to fetch updated status: %v\n", err)
+			return 1
+		}
 		printJSON(updated)
 		return 0
 
 	default:
 		fmt.Fprintf(os.Stderr, "unknown ip-update action: %s (use status|start|stop|run|config)\n", action)
+		return 2
+	}
+}
+
+func parsePositionalRuleIDs(cmdName string, args []string) ([]string, error) {
+	var ids []string
+	afterDoubleDash := false
+	for _, a := range args {
+		if !afterDoubleDash {
+			if a == "--" {
+				afterDoubleDash = true
+				continue
+			}
+			if strings.HasPrefix(a, "-") {
+				return nil, fmt.Errorf("unknown %s flag: %s", cmdName, a)
+			}
+		}
+		ids = append(ids, a)
+	}
+	return ids, nil
+}
+
+func reorderBoolFlagsFirst(args []string, boolFlags map[string]bool) []string {
+	var flagsOut []string
+	var posOut []string
+	for i, a := range args {
+		if a == "--" {
+			posOut = append(posOut, args[i:]...)
+			break
+		}
+		if name, _, ok := parseDashFlag(a); ok && boolFlags[name] {
+			flagsOut = append(flagsOut, a)
+			continue
+		}
+		posOut = append(posOut, a)
+	}
+	return append(flagsOut, posOut...)
+}
+
+func runCACommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
+	action := "status"
+	var rest []string
+	if len(args) > 0 {
+		action = strings.ToLower(args[0])
+		rest = args[1:]
+	}
+	switch action {
+	case "status":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ca status arguments: %v\n", rest)
+			return 2
+		}
+		snap, err := cli.Snapshot(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ca status error: %v\n", err)
+			return 1
+		}
+		if asJSON {
+			printJSON(snap.CA)
+			return 0
+		}
+		fmt.Printf("Exists : %v (valid=%v, systemTrusted=%v, nssTrusted=%v)\n", snap.CA.Exists, snap.CA.Valid, snap.CA.SystemTrusted, snap.CA.NSSTrusted)
+		if snap.CA.FingerprintSHA256 != "" {
+			fmt.Printf("SHA256 : %s\n", snap.CA.FingerprintSHA256)
+		}
+		if !snap.CA.NotAfter.IsZero() {
+			fmt.Printf("Expires: %s\n", snap.CA.NotAfter.Format("2006-01-02"))
+		}
+		return 0
+	case "init":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ca init arguments: %v\n", rest)
+			return 2
+		}
+		st, err := cli.CAInit(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ca init error: %v\n", err)
+			return 1
+		}
+		printJSON(st)
+		return 0
+	case "install":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ca install arguments: %v\n", rest)
+			return 2
+		}
+		st, err := cli.CAInstall(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ca install error: %v\n", err)
+			return 1
+		}
+		printJSON(st)
+		return 0
+	case "remove":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ca remove arguments: %v\n", rest)
+			return 2
+		}
+		st, err := cli.CARemove(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ca remove error: %v\n", err)
+			return 1
+		}
+		printJSON(st)
+		return 0
+	case "rotate":
+		fs := flag.NewFlagSet("ca rotate", flag.ContinueOnError)
+		reinstall := fs.Bool("reinstall-trust", true, "Re-install trust store entry after rotating CA")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if fs.NArg() > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ca rotate arguments: %v\n", fs.Args())
+			return 2
+		}
+		st, err := cli.CARotate(ctx, *reinstall)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ca rotate error: %v\n", err)
+			return 1
+		}
+		printJSON(st)
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "unknown ca action: %s (use status|init|install|remove|rotate)\n", action)
 		return 2
 	}
 }

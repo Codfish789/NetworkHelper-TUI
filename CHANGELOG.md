@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.2.0] - 2026-11-25
+
+### Security
+- Hardened privileged OS service installation: Windows `verifyServiceBinarySafe` now walks the entire ancestor chain checking reparse points, privileged ownership (`SYSTEM`/`Administrators`/`TrustedInstaller`), and full DACL/object-ACE write/delete/ACL-modify permissions; Unix `verifyServiceBinarySafe` enforces `uid == 0` and rejects group/world-writable (`0o022`) binaries and ancestors; `InstallService` no longer searches ambient `PATH`.
+- Hardened Windows Task Scheduler XML registration: `opts.DataDir` is locked down with protected `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)` ACL + `Administrators` owner, and temporary Task XML is created inside that protected directory with `CREATE_NEW` and protected `SY`/`BA` `SECURITY_ATTRIBUTES` (never `%TEMP%`). Removed superseded `BuildWindowsTaskAction`.
+- Hardened built-in WebUI while preserving the default `127.0.0.1:35567` no-auth posture:
+  - `webui.LoadConfig` now uses symlink-safe bounded reads with `DisallowUnknownFields()` and trailing-token rejection; `nhctl webui` / `nhctl tui` fail closed (exit `2`) on corrupt `webui.json`.
+  - Enforced strict `sameHostOrigin` scheme parity (`http` vs `https` matching `r.TLS != nil`) and rejected userinfo/path/query/fragment in `Origin`; enforced `Sec-Fetch-Site` across all HTTP methods (including `GET`/`HEAD`) under `/api/v1/*` and `/webui/*`.
+  - Added path-traversal / encoded dot-segment rejection on `/api/v1/*`, `IdleTimeout`, `MaxHeaderBytes`, `http.MaxBytesReader`, non-SSE read deadlines, reusable `ReverseProxy` stripping `Upgrade`/`Forwarded`/`X-Real-IP`/`Sec-Fetch-*`, printable-ASCII static token enforcement, and unauthenticated protection against clearing pre-saved static tokens or TLS paths.
+  - Restricted `POST /webui/sse-ticket` to auth-enabled sessions and created Windows `webui.json` temp files with protected `SECURITY_ATTRIBUTES` at creation time (plus parent-directory `fsync` on Unix).
+- Hardened `nhctl` CLI argument parsing: rejected `--webui-token-file`/`NETWORKHELPER_WEBUI_TOKEN` conflicts without `--webui-auth`, rejected triple-dash flags, `--help=false`, flag-like missing values, negative `audit --limit`, and multiline secrets; preserved `--` boundaries and interspersed subcommand boolean flags.
+- Added terminal ANSI/control-sequence sanitization (`sanitizeTerminalText`) for remote Core strings printed in TUI, and bounded file reads for rule imports and endpoint descriptors.
+
+### Fixed & Improved
+- Refactored `client.Provider.Current()` to run re-discovery outside `p.mu` under a singleflight guard so concurrent WebUI requests never head-of-line block.
+- Hardened Windows Named Pipe client overlapped I/O (`nil` synchronous `done` pointer, preserved bytes on timeout/cancel, trimmed pipe paths, sentinel pre-epoch deadlines) and added strict Unix socket path validation.
+- Fixed `Client.do` / `ExportRulesYAML` to detect oversized response truncation explicitly and reject non-`2xx` (including `3xx`) responses; fixed `Client.StreamEvents` to validate `Content-Type`, flush trailing events on EOF, and return `io.ErrUnexpectedEOF` on unexpected server close.
+- Fixed `coremgr.StartDetached` zombie leakage and early-crash detection via a background reaper goroutine and PID-matched `core-endpoint.json` readiness polling; switched Windows `ResolveSystemBinary` to `windows.GetSystemDirectory()`; checked `Chmod`/`Sync` errors on Linux/macOS service installers and summarized macOS `launchctl print` status.
+- Fixed `tui.New(Options{})` nil-client panic by defaulting to a managed `client.Provider`, fixed `runResolverBench`/`runHealthCheck` terminal job status checks, and made TUI line-reader delivery context-cancellable.
+- Improved embedded WebUI SPA resilience: cursor/instance-ID reset on Core restart/`resync_required`, exponential backoff reconnect even on `/webui/sse-ticket` errors, `navSeq`/`AbortController` tab switching, form-edit preservation across background SSE refreshes, inline Sign-In recovery CTA, 2-step guidance for LAN/TLS settings while auth is disabled, and ARIA landmarks.
+- Added Root CA Rotation (`nhctl ca`, TUI menu, WebUI Proxy/CA view), Linux Port-443 Redirect & Cloudflare Edge Pool WebUI cards, `signatureValid` badge in subscription preview, rule `staticIPs`/`note` inputs, TUI Audit viewer & YAML export, and `build.ps1` `try/finally` environment restoration.
+- Expanded CI/Release workflows to 3-OS pre-release verification, `gofmt -s`, and Windows-tag `govulncheck`.
+
 ## [1.1.0] - 2026-11-24
 
 ### Security

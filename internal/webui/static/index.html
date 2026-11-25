@@ -17,8 +17,8 @@
         </div>
       </div>
 
-      <nav class="nav" id="navMenu">
-        <button class="nav-item active" data-view="overview" data-i18n="nav_overview">Overview</button>
+      <nav class="nav" id="navMenu" aria-label="Main navigation">
+        <button class="nav-item active" aria-current="page" data-view="overview" data-i18n="nav_overview">Overview</button>
         <button class="nav-item" data-view="rules" data-i18n="nav_rules">Rules &amp; Groups</button>
         <button class="nav-item" data-view="subscriptions" data-i18n="nav_subs">Subscriptions</button>
         <button class="nav-item" data-view="results" data-i18n="nav_results">Probe Results</button>
@@ -31,7 +31,7 @@
       </nav>
 
       <div class="sidebar-footer">
-        <div class="pill" id="sseBadge" data-i18n="sse_connecting">SSE: connecting</div>
+        <div class="pill" id="sseBadge" aria-live="polite" data-i18n="sse_connecting">SSE: connecting</div>
         <div class="footer-controls">
           <select id="langSelect" class="btn-ghost" aria-label="Language" style="padding:4px 6px;border-radius:6px;background:var(--panel-alt);color:var(--text);border:1px solid var(--border)">
             <option value="en-US">English</option>
@@ -58,7 +58,7 @@
         </div>
       </header>
 
-      <section class="job-banner hidden" id="jobBanner">
+      <section class="job-banner hidden" id="jobBanner" aria-live="polite">
         <div class="job-info">
           <strong id="jobTitle">Running job…</strong>
           <span id="jobMessage"></span>
@@ -72,17 +72,17 @@
   </div>
 
   <div class="modal-backdrop hidden" id="modalBackdrop">
-    <div class="modal" role="dialog" aria-modal="true">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
       <div class="modal-head">
         <h3 id="modalTitle">Preview Hosts Changes</h3>
-        <button class="btn-ghost" id="modalClose">&times;</button>
+        <button class="btn-ghost" id="modalClose" aria-label="Close">&times;</button>
       </div>
       <div class="modal-body" id="modalBody"></div>
       <div class="modal-foot" id="modalFoot"></div>
     </div>
   </div>
 
-  <div class="toast-stack" id="toastStack"></div>
+  <div class="toast-stack" id="toastStack" aria-live="polite" aria-atomic="false"></div>
   <script src="/i18n.js"></script>
   <script src="/app.js"></script>
 </body>

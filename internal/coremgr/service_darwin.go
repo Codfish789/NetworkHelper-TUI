@@ -32,9 +32,32 @@ func platformServiceStatus(ctx context.Context) ServiceStatus {
 		st.Installed = true
 	}
 	out, err := exec.CommandContext(ctx, launchctlBin, "print", "system/org.networkhelper.core").CombinedOutput()
-	st.Running = err == nil && strings.Contains(string(out), "state = running")
-	st.Detail = strings.TrimSpace(string(out))
+	raw := string(out)
+	st.Running = err == nil && strings.Contains(raw, "state = running")
+	st.Detail = summarizeLaunchctlOutput(raw, err)
 	return st
+}
+
+func summarizeLaunchctlOutput(raw string, err error) string {
+	for _, line := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "state =") {
+			return trimmed
+		}
+	}
+	if err != nil {
+		for _, line := range strings.Split(raw, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed != "" {
+				if len(trimmed) > 160 {
+					return trimmed[:160]
+				}
+				return trimmed
+			}
+		}
+		return "not loaded"
+	}
+	return "loaded"
 }
 
 func platformInstallService(ctx context.Context, opts LaunchOptions) error {
@@ -62,7 +85,23 @@ func platformInstallService(ctx context.Context, opts LaunchOptions) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	_ = tmp.Chmod(0o644)
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("chmod temp plist: %w", err)
+	}
+	if os.Geteuid() == 0 {
+		if err := tmp.Chown(0, 0); err != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			return fmt.Errorf("chown temp plist to root:wheel: %w", err)
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("sync temp plist: %w", err)
+	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
@@ -73,13 +112,16 @@ func platformInstallService(ctx context.Context, opts LaunchOptions) error {
 	}
 
 	_, _ = exec.CommandContext(ctx, launchctlBin, "bootout", "system", launchdPlistPath).CombinedOutput()
-	// Wait briefly for launchd teardown before bootstrapping the updated plist.
-	deadline := time.Now().Add(2 * time.Second)
+	// Wait up to 10s for launchd teardown before bootstrapping the updated plist.
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if _, perr := exec.CommandContext(ctx, launchctlBin, "print", "system/org.networkhelper.core").CombinedOutput(); perr != nil {
 			break
 		}
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(150 * time.Millisecond)
 	}
 	if out, err := exec.CommandContext(ctx, launchctlBin, "bootstrap", "system", launchdPlistPath).CombinedOutput(); err != nil {
 		return fmt.Errorf("launchctl bootstrap: %w (%s)", err, strings.TrimSpace(string(out)))

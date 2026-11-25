@@ -60,3 +60,26 @@ func TestScriptedTUISessionToggleAndQuit(t *testing.T) {
 		t.Fatalf("expected ZH-CN dashboard after pressing 'g'")
 	}
 }
+
+func TestTUINilClientDefaultAndTerminalSanitization(t *testing.T) {
+	// New(Options{}) with nil Client/ClientProvider must not panic when quitting cleanly.
+	var out bytes.Buffer
+	app := New(Options{
+		In:          strings.NewReader("q\n"),
+		Out:         &out,
+		DataDir:     t.TempDir(),
+		Lang:        i18n.EN,
+		WebUIListen: "127.0.0.1:0",
+	})
+	if err := app.Run(context.Background()); err != nil {
+		t.Fatalf("expected clean exit with nil client/provider, got err: %v", err)
+	}
+
+	// Verify ANSI CSI/OSC escape sequences and C0/C1 control characters are stripped while preserving UTF-8.
+	raw := "\x1b[31mRED\x1b[0m\x1b]0;evil-title\x07你好世界\x00\x07日本語"
+	got := sanitizeTerminalText(raw)
+	want := "RED你好世界日本語"
+	if got != want {
+		t.Fatalf("sanitizeTerminalText(%q) = %q, want %q", raw, got, want)
+	}
+}

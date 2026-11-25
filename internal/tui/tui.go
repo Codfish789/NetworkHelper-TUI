@@ -35,6 +35,7 @@ type App struct {
 	cliMu           sync.RWMutex
 	cli             *client.Client
 	cliProvider     *client.Provider
+	ownsProvider    bool
 	web             *webui.Server
 	lang            i18n.Lang
 	coreBin         string
@@ -84,11 +85,22 @@ func New(opts Options) *App {
 		webCfgPath = filepath.Join(opts.DataDir, "webui.json")
 	}
 
+	cliProv := opts.ClientProvider
+	ownsProv := false
+	if opts.Client == nil && cliProv == nil {
+		cliProv = client.NewProvider(client.Config{
+			DataDir:  opts.DataDir,
+			Language: string(opts.Lang),
+		})
+		ownsProv = true
+	}
+
 	app := &App{
 		in:              in,
 		out:             out,
 		cli:             opts.Client,
-		cliProvider:     opts.ClientProvider,
+		cliProvider:     cliProv,
+		ownsProvider:    ownsProv,
 		lang:            opts.Lang,
 		coreBin:         opts.CoreBinary,
 		dataDir:         opts.DataDir,
@@ -108,7 +120,7 @@ func New(opts Options) *App {
 	return app
 }
 
-func (a *App) startLineReader() {
+func (a *App) startLineReader(ctx context.Context) {
 	a.linesOnce.Do(func() {
 		ch := make(chan scanLine, 1)
 		a.lineCh = ch
@@ -117,10 +129,18 @@ func (a *App) startLineReader() {
 			sc := bufio.NewScanner(a.in)
 			sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 			for sc.Scan() {
-				ch <- scanLine{text: strings.TrimSpace(sc.Text()), ok: true}
+				item := scanLine{text: strings.TrimSpace(sc.Text()), ok: true}
+				select {
+				case ch <- item:
+				case <-ctx.Done():
+					return
+				}
 			}
 			if err := sc.Err(); err != nil {
-				ch <- scanLine{ok: false, err: err}
+				select {
+				case ch <- scanLine{ok: false, err: err}:
+				case <-ctx.Done():
+				}
 			}
 		}()
 	})
@@ -145,11 +165,27 @@ func (a *App) inputErr() error {
 
 func (a *App) currentClient() *client.Client {
 	if a.cliProvider != nil {
-		return a.cliProvider.Current()
+		if c := a.cliProvider.Current(); c != nil {
+			return c
+		}
 	}
 	a.cliMu.RLock()
-	defer a.cliMu.RUnlock()
-	return a.cli
+	c := a.cli
+	a.cliMu.RUnlock()
+	if c != nil {
+		return c
+	}
+	// Defensive fallback if an external provider was already closed so Run() never panics on nil client.
+	fallback := client.New(client.Config{DataDir: a.dataDir, Language: string(a.lang)})
+	a.cliMu.Lock()
+	if a.cli == nil {
+		a.cli = fallback
+	} else {
+		fallback.Close()
+	}
+	c = a.cli
+	a.cliMu.Unlock()
+	return c
 }
 
 func (a *App) refreshClient() {
@@ -179,8 +215,13 @@ func (a *App) setClientLanguage(lang string) {
 
 // Run executes the main TUI menu loop until the user quits, context is canceled, or input reaches EOF.
 func (a *App) Run(ctx context.Context) error {
-	defer func() { _ = a.web.Stop() }()
-	a.startLineReader()
+	defer func() {
+		_ = a.web.Stop()
+		if a.ownsProvider && a.cliProvider != nil {
+			a.cliProvider.Close()
+		}
+	}()
+	a.startLineReader(ctx)
 
 	for {
 		if ctx.Err() != nil {
@@ -227,6 +268,8 @@ func (a *App) Run(ctx context.Context) error {
 			a.showDoctor(ctx)
 		case "l":
 			a.showLogs(ctx)
+		case "a":
+			a.showAuditLogs(ctx)
 		case "w":
 			a.menuWebUI(ctx)
 		case "g":
@@ -245,7 +288,7 @@ func (a *App) Run(ctx context.Context) error {
 		case "q", "quit", "exit":
 			return nil
 		default:
-			fmt.Fprintln(a.out, i18n.T(a.lang, "unknown_choice", choice))
+			fmt.Fprintln(a.out, i18n.T(a.lang, "unknown_choice", sanitizeTerminalText(choice)))
 		}
 	}
 }
@@ -320,7 +363,10 @@ func (a *App) menuRules(ctx context.Context) {
 			if r.Enabled {
 				mark = "[x]"
 			}
-			fmt.Fprintf(a.out, "  %2d) %s %-24s %-16s %s\n", i+1, mark, truncate(r.ID, 24), truncate(r.Group, 16), truncate(strings.Join(r.Domains, ", "), 38))
+			fmt.Fprintf(a.out, "  %2d) %s %-24s %-16s %s\n", i+1, mark,
+				truncate(sanitizeTerminalText(r.ID), 24),
+				truncate(sanitizeTerminalText(r.Group), 16),
+				truncate(sanitizeTerminalText(strings.Join(r.Domains, ", ")), 38))
 		}
 		fmt.Fprintln(a.out, "\n"+i18n.T(a.lang, "rules_cmds"))
 		cmd, ok := a.prompt(ctx, "rules> ")
@@ -439,6 +485,13 @@ func (a *App) menuRules(ctx context.Context) {
 			} else {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "rules_imported", res.Imported, res.Total))
 			}
+		case "e":
+			raw, err := a.currentClient().ExportRulesYAML(ctx)
+			if err != nil {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
+			} else {
+				fmt.Fprintf(a.out, "\n%s\n", string(raw))
+			}
 		}
 	}
 }
@@ -451,10 +504,29 @@ func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("%s must be a regular non-symlink file", path)
 	}
-	if info.Size() > maxBytes {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	finfo, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !finfo.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s must be a regular file", path)
+	}
+	if finfo.Size() > maxBytes {
 		return nil, fmt.Errorf("%s exceeds maximum size of %d bytes", path, maxBytes)
 	}
-	return os.ReadFile(path)
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("%s exceeds maximum size of %d bytes", path, maxBytes)
+	}
+	return raw, nil
 }
 
 func (a *App) runProbeOrPreview(ctx context.Context, withPreview bool) {
@@ -525,6 +597,8 @@ func (a *App) runProbeOrPreview(ctx context.Context, withPreview bool) {
 		} else {
 			fmt.Fprintln(a.out, i18n.T(a.lang, "preview_committed", out.EntryCount, out.Flush.Status, out.Flush.Successes, out.Flush.Attempts))
 		}
+	} else {
+		fmt.Fprintln(a.out, i18n.T(a.lang, "canceled"))
 	}
 }
 
@@ -537,7 +611,7 @@ func (a *App) showLastResults(ctx context.Context) {
 	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "results_header", len(snap.LastResults)))
 	for _, r := range snap.LastResults {
 		fmt.Fprintf(a.out, "  %-24s %-11s %-18s %6.1fms  %s\n",
-			truncate(r.RuleName, 24), r.Status, truncate(r.SelectedIP, 18), r.BestLatencyMs, truncate(r.Reason, 40))
+			truncate(sanitizeTerminalText(r.RuleName), 24), sanitizeTerminalText(r.Status), truncate(sanitizeTerminalText(r.SelectedIP), 18), r.BestLatencyMs, truncate(sanitizeTerminalText(r.Reason), 40))
 	}
 }
 
@@ -588,16 +662,28 @@ func (a *App) runResolverBench(ctx context.Context) {
 		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
 	}
+	if final.Status != "completed" {
+		detail := final.Message
+		if final.Error != nil {
+			detail = final.Error.Error()
+		}
+		fmt.Fprintf(a.out, "Job ended with status=%s (%s)\n", sanitizeTerminalText(final.Status), sanitizeTerminalText(detail))
+		return
+	}
 	raw, _ := json.Marshal(final.Report)
 	var list []client.ResolverNodeResult
 	_ = json.Unmarshal(raw, &list)
-	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "resolver_header", dom))
+	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "resolver_header", sanitizeTerminalText(dom)))
 	for _, r := range list {
 		st := "OK"
 		if !r.Success {
 			st = "FAIL"
 		}
-		fmt.Fprintf(a.out, "  [%-4s] %-18s %-6s %6.1fms  %s\n", st, truncate(r.Name, 18), strings.ToUpper(r.Type), r.LatencyMs, truncate(strings.Join(r.IPs, ", ")+r.Error, 36))
+		fmt.Fprintf(a.out, "  [%-4s] %-18s %-6s %6.1fms  %s\n", st,
+			truncate(sanitizeTerminalText(r.Name), 18),
+			strings.ToUpper(sanitizeTerminalText(r.Type)),
+			r.LatencyMs,
+			truncate(sanitizeTerminalText(strings.Join(r.IPs, ", ")+r.Error), 36))
 	}
 }
 
@@ -612,6 +698,14 @@ func (a *App) runHealthCheck(ctx context.Context) {
 		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
 		return
 	}
+	if final.Status != "completed" {
+		detail := final.Message
+		if final.Error != nil {
+			detail = final.Error.Error()
+		}
+		fmt.Fprintf(a.out, "Job ended with status=%s (%s)\n", sanitizeTerminalText(final.Status), sanitizeTerminalText(detail))
+		return
+	}
 	raw, _ := json.Marshal(final.Report)
 	var rep client.HealthReport
 	_ = json.Unmarshal(raw, &rep)
@@ -621,7 +715,11 @@ func (a *App) runHealthCheck(ctx context.Context) {
 		if !it.Healthy {
 			st = "BAD"
 		}
-		fmt.Fprintf(a.out, "  [%-3s] %-34s %-16s %6.1fms %s\n", st, truncate(it.Domain, 34), it.IP, it.LatencyMs, it.Error)
+		fmt.Fprintf(a.out, "  [%-3s] %-34s %-16s %6.1fms %s\n", st,
+			truncate(sanitizeTerminalText(it.Domain), 34),
+			sanitizeTerminalText(it.IP),
+			it.LatencyMs,
+			sanitizeTerminalText(it.Error))
 	}
 }
 
@@ -701,6 +799,8 @@ func (a *App) menuProxyAndCA(ctx context.Context) {
 		_, err = a.currentClient().RedirectInstall(ctx)
 	case "8":
 		_, err = a.currentClient().RedirectRemove(ctx)
+	case "9":
+		_, err = a.currentClient().CARotate(ctx, true)
 	default:
 		return
 	}
@@ -765,9 +865,9 @@ func (a *App) showDoctor(ctx context.Context) {
 	}
 	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "doctor_header", rep.Problems, rep.Warnings))
 	for _, it := range rep.Items {
-		fmt.Fprintf(a.out, "  [%-4s] %-22s %s\n", strings.ToUpper(it.Status), it.Name, it.Detail)
+		fmt.Fprintf(a.out, "  [%-4s] %-22s %s\n", strings.ToUpper(sanitizeTerminalText(it.Status)), sanitizeTerminalText(it.Name), sanitizeTerminalText(it.Detail))
 		if it.Hint != "" {
-			fmt.Fprintf(a.out, "         -> %s\n", it.Hint)
+			fmt.Fprintf(a.out, "         -> %s\n", sanitizeTerminalText(it.Hint))
 		}
 	}
 }
@@ -780,7 +880,28 @@ func (a *App) showLogs(ctx context.Context) {
 	}
 	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "logs_header", len(list)))
 	for _, l := range list {
-		fmt.Fprintf(a.out, "  %s [%-5s] %s: %s\n", l.Timestamp.Format("15:04:05"), strings.ToUpper(l.Level), l.Component, l.Message)
+		fmt.Fprintf(a.out, "  %s [%-5s] %s: %s\n", l.Timestamp.Format("15:04:05"), strings.ToUpper(sanitizeTerminalText(l.Level)), sanitizeTerminalText(l.Component), sanitizeTerminalText(l.Message))
+	}
+}
+
+func (a *App) showAuditLogs(ctx context.Context) {
+	entries, err := a.currentClient().AuditLogs(ctx, 30)
+	if err != nil {
+		fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
+		return
+	}
+	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "audit_header", len(entries)))
+	if len(entries) == 0 {
+		fmt.Fprintln(a.out, i18n.T(a.lang, "audit_empty"))
+		return
+	}
+	for _, e := range entries {
+		fmt.Fprintf(a.out, "  %s [%-8s] %-16s actor=%-8s %s\n",
+			e.Timestamp.Format("2006-01-02 15:04:05"),
+			sanitizeTerminalText(e.Outcome),
+			sanitizeTerminalText(e.Action),
+			sanitizeTerminalText(e.Actor),
+			sanitizeTerminalText(e.Detail))
 	}
 }
 
@@ -1153,6 +1274,13 @@ func (a *App) menuIPAutoUpdate(ctx context.Context) {
 			} else {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "ipup_stopped"))
 			}
+		case "5":
+			cf, err := a.currentClient().CloudflareRefresh(ctx)
+			if err != nil {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "op_failed", err))
+			} else {
+				fmt.Fprintf(a.out, "Cloudflare pool refreshed (size=%d, source=%s)\n", cf.PoolSize, sanitizeTerminalText(cf.Source))
+			}
 		}
 	}
 }
@@ -1269,7 +1397,7 @@ func (a *App) configureWebUI(ctx context.Context, cur webui.Config, running bool
 }
 
 func (a *App) prompt(ctx context.Context, label string) (string, bool) {
-	a.startLineReader()
+	a.startLineReader(ctx)
 	fmt.Fprint(a.out, label)
 	select {
 	case <-ctx.Done():
@@ -1295,6 +1423,63 @@ func parseBoolInput(raw string) (bool, bool) {
 	default:
 		return false, false
 	}
+}
+
+// sanitizeTerminalText strips ANSI/VT escape sequences and C0/C1 control characters
+// before printing untrusted remote strings to a terminal.
+func sanitizeTerminalText(s string) string {
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		ch := s[i]
+		if ch == 0x1b { // ESC
+			i++
+			if i < len(s) && s[i] == '[' { // CSI: ESC [ ... final byte 0x40..0x7E
+				i++
+				for i < len(s) && (s[i] < 0x40 || s[i] > 0x7e) {
+					i++
+				}
+				if i < len(s) {
+					i++
+				}
+				continue
+			}
+			if i < len(s) && s[i] == ']' { // OSC: ESC ] ... BEL or ST (ESC \)
+				i++
+				for i < len(s) {
+					if s[i] == 0x07 {
+						i++
+						break
+					}
+					if s[i] == 0x1b && i+1 < len(s) && s[i+1] == '\\' {
+						i += 2
+						break
+					}
+					i++
+				}
+				continue
+			}
+			continue
+		}
+		if ch < 0x20 || ch == 0x7f {
+			if ch == '\t' {
+				b.WriteByte(' ')
+			}
+			i++
+			continue
+		}
+		// Skip UTF-8 encoded C1 controls (U+0080..U+009F -> 0xC2 0x80..0x9F).
+		if ch == 0xc2 && i+1 < len(s) && s[i+1] >= 0x80 && s[i+1] <= 0x9f {
+			i += 2
+			continue
+		}
+		b.WriteByte(ch)
+		i++
+	}
+	return b.String()
 }
 
 func truncate(s string, max int) string {

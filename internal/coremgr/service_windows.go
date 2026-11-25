@@ -4,17 +4,27 @@ package coremgr
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const windowsTaskName = "NetworkHelper-Core"
 const defaultWindowsCoreIPC = `\\.\pipe\networkhelper-core`
 const createNoWindow = 0x08000000
 const detachedProcess = 0x00000008
+
+// Protected SDDL granting full control strictly to SYSTEM and local Administrators.
+const windowsServiceDirSDDL = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+const windowsServiceFileSDDL = "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
 
 func configureDetached(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
@@ -45,31 +55,6 @@ func ValidateWindowsTaskArg(label, val string) error {
 		return fmt.Errorf("%s containing paired %% characters is rejected to prevent environment variable expansion", label)
 	}
 	return nil
-}
-
-// BuildWindowsTaskAction validates all arguments and builds a safe Windows Task Scheduler command string.
-func BuildWindowsTaskAction(opts LaunchOptions) (string, error) {
-	for _, pair := range [][2]string{
-		{"coreBinary", opts.CoreBinary},
-		{"dataDir", opts.DataDir},
-		{"controlListen", opts.ControlListen},
-		{"controlIPC", opts.ControlIPC},
-	} {
-		if pair[1] == "" {
-			continue
-		}
-		if err := ValidateWindowsTaskArg(pair[0], pair[1]); err != nil {
-			return "", err
-		}
-	}
-	tr := fmt.Sprintf(`"%s" serve --mode service --data-dir "%s"`, opts.CoreBinary, opts.DataDir)
-	if opts.ControlListen != "" {
-		tr += fmt.Sprintf(` --control-listen "%s"`, opts.ControlListen)
-	}
-	if opts.ControlIPC != "" {
-		tr += fmt.Sprintf(` --control-ipc "%s"`, opts.ControlIPC)
-	}
-	return tr, nil
 }
 
 // BuildWindowsTaskXML generates a hardened Windows Task Scheduler 1.2 XML definition with
@@ -141,6 +126,103 @@ func BuildWindowsTaskXML(opts LaunchOptions) (string, error) {
 `, escapeXML(opts.CoreBinary), escapeXML(args)), nil
 }
 
+func ensureProtectedWindowsServiceDir(dir string) error {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return fmt.Errorf("resolve service dataDir %s: %w", dir, err)
+	}
+	// Reject any existing reparse points along the target or ancestor path.
+	for _, p := range windowsAncestorChain(abs) {
+		if _, serr := os.Lstat(p); serr == nil {
+			reparse, rerr := hasReparsePoint(p)
+			if rerr != nil {
+				return fmt.Errorf("check reparse point on %s: %w", p, rerr)
+			}
+			if reparse {
+				return fmt.Errorf("refusing reparse point / symlink in service dataDir path: %s", p)
+			}
+		}
+	}
+	if err := os.MkdirAll(abs, 0o700); err != nil {
+		return fmt.Errorf("create service dataDir %s: %w", abs, err)
+	}
+	sd, err := windows.SecurityDescriptorFromString(windowsServiceDirSDDL)
+	if err != nil {
+		return fmt.Errorf("parse service dir SDDL: %w", err)
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return fmt.Errorf("extract service dir DACL: %w", err)
+	}
+	adminSID, err := windows.StringToSid("S-1-5-32-544")
+	if err != nil {
+		return fmt.Errorf("parse Administrators SID: %w", err)
+	}
+	if err := windows.SetNamedSecurityInfo(
+		abs,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		adminSID,
+		nil,
+		dacl,
+		nil,
+	); err != nil {
+		return fmt.Errorf("harden service dataDir ACL on %s (Administrator privileges required): %w", abs, err)
+	}
+	return nil
+}
+
+func createProtectedTaskXMLFile(dir, xmlDoc string) (string, error) {
+	sd, err := windows.SecurityDescriptorFromString(windowsServiceFileSDDL)
+	if err != nil {
+		return "", fmt.Errorf("parse task XML SDDL: %w", err)
+	}
+	sa := &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: sd,
+	}
+
+	var rnd [12]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return "", fmt.Errorf("generate task XML filename: %w", err)
+	}
+	tmpPath := filepath.Join(dir, ".nh-task-"+hex.EncodeToString(rnd[:])+".xml")
+	pathPtr, err := windows.UTF16PtrFromString(tmpPath)
+	if err != nil {
+		return "", err
+	}
+
+	h, err := windows.CreateFile(
+		pathPtr,
+		windows.GENERIC_WRITE,
+		0,
+		sa,
+		windows.CREATE_NEW,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return "", fmt.Errorf("create protected task XML in %s: %w", dir, err)
+	}
+
+	f := os.NewFile(uintptr(h), tmpPath)
+	if _, err := f.WriteString(xmlDoc); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return tmpPath, nil
+}
+
 func platformServiceStatus(ctx context.Context) ServiceStatus {
 	st := ServiceStatus{
 		Platform: "windows",
@@ -186,26 +268,18 @@ func platformInstallService(ctx context.Context, opts LaunchOptions) error {
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(opts.DataDir, 0o700); err != nil {
-		return fmt.Errorf("create service dataDir %s: %w", opts.DataDir, err)
+	if err := ensureProtectedWindowsServiceDir(opts.DataDir); err != nil {
+		return err
 	}
 	xmlDoc, err := BuildWindowsTaskXML(opts)
 	if err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp("", "nh-task-*.xml")
+	tmpPath, err := createProtectedTaskXMLFile(opts.DataDir, xmlDoc)
 	if err != nil {
-		return fmt.Errorf("create temp task XML: %w", err)
+		return err
 	}
-	tmpPath := tmp.Name()
 	defer os.Remove(tmpPath)
-	if _, err := tmp.WriteString(xmlDoc); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
 
 	out, err := runHidden(ctx, schtasksBin, "/Create", "/F", "/TN", windowsTaskName, "/XML", tmpPath)
 	if err != nil {

@@ -3,8 +3,10 @@ package coremgr
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,30 +45,15 @@ func ValidateServiceArg(label, val string) error {
 
 // ResolveSystemBinary resolves a standard OS management binary strictly from OS system directories.
 func ResolveSystemBinary(name string) (string, error) {
-	if runtime.GOOS == "windows" {
-		root := os.Getenv("SystemRoot")
-		if root == "" {
-			root = `C:\Windows`
-		}
-		sys32 := filepath.Join(root, "System32")
-		for _, cand := range []string{
-			filepath.Join(sys32, name),
-			filepath.Join(sys32, name+".exe"),
-			filepath.Join(sys32, "WindowsPowerShell", "v1.0", name+".exe"),
-		} {
-			if info, err := os.Stat(cand); err == nil && !info.IsDir() {
-				return cand, nil
-			}
-		}
-		return "", fmt.Errorf("system binary %q not found under %s", name, sys32)
+	if strings.ContainsAny(name, `/\:`+"\r\n\x00") || strings.TrimSpace(name) == "" {
+		return "", fmt.Errorf("invalid system binary name %q", name)
 	}
-	for _, dir := range []string{"/usr/sbin", "/sbin", "/usr/bin", "/bin"} {
-		cand := filepath.Join(dir, name)
+	for _, cand := range resolveSystemBinaryCandidates(name) {
 		if info, err := os.Stat(cand); err == nil && !info.IsDir() {
 			return cand, nil
 		}
 	}
-	return "", fmt.Errorf("system binary %q not found in standard system directories", name)
+	return "", fmt.Errorf("system binary %q not found in standard OS system directories", name)
 }
 
 func resolveRegularNonSymlink(path string) (string, error) {
@@ -152,7 +139,71 @@ func DefaultSystemDataDir() string {
 	}
 }
 
-// StartDetached spawns networkhelper-core in the background and polls briefly for endpoint readiness.
+// FindCoreBinaryForService locates networkhelper-core for privileged OS service registration.
+// Unlike FindCoreBinary, it never searches ambient PATH to avoid untrusted binary hijacking.
+func FindCoreBinaryForService(explicit string) (string, error) {
+	if strings.TrimSpace(explicit) != "" {
+		realPath, err := resolveRegularNonSymlink(explicit)
+		if err != nil {
+			return "", fmt.Errorf("specified core binary invalid: %w", err)
+		}
+		return realPath, nil
+	}
+
+	binName := "networkhelper-core"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+
+	var candidates []string
+	if exe, err := os.Executable(); err == nil {
+		dir := filepath.Dir(exe)
+		candidates = append(candidates, filepath.Join(dir, binName))
+	}
+	if runtime.GOOS == "windows" {
+		candidates = append(candidates,
+			filepath.Join(`C:\Program Files\NetworkHelper`, binName),
+			filepath.Join(`C:\Program Files\NetworkHelper-Core`, binName),
+		)
+	} else {
+		candidates = append(candidates,
+			filepath.Join("/usr/local/bin", binName),
+			filepath.Join("/usr/bin", binName),
+		)
+	}
+	for _, cand := range candidates {
+		if realPath, rerr := resolveRegularNonSymlink(cand); rerr == nil {
+			return realPath, nil
+		}
+	}
+	return "", fmt.Errorf("could not locate privileged %s binary (pass --core-bin pointing to a root/Administrator-owned location)", binName)
+}
+
+func readEndpointPID(epPath string) (int, bool) {
+	info, err := os.Lstat(epPath)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > 32*1024 {
+		return 0, false
+	}
+	f, err := os.Open(epPath)
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	raw, err := io.ReadAll(io.LimitReader(f, 32*1024+1))
+	if err != nil || len(raw) > 32*1024 {
+		return 0, false
+	}
+	var ep struct {
+		PID int `json:"pid"`
+	}
+	if json.Unmarshal(raw, &ep) != nil || ep.PID <= 0 {
+		return 0, false
+	}
+	return ep.PID, true
+}
+
+// StartDetached spawns networkhelper-core in the background, reaps it cleanly if it exits
+// while the parent stays alive, and waits briefly for core-endpoint.json matching the child PID.
 func StartDetached(opts LaunchOptions) (int, error) {
 	bin, err := FindCoreBinary(opts.CoreBinary)
 	if err != nil {
@@ -185,7 +236,6 @@ func StartDetached(opts LaunchOptions) (int, error) {
 		return 0, fmt.Errorf("open core log: %w", err)
 	}
 
-	launchedAt := time.Now().Add(-500 * time.Millisecond)
 	cmd := exec.Command(bin, args...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
@@ -197,18 +247,35 @@ func StartDetached(opts LaunchOptions) (int, error) {
 	}
 	pid := cmd.Process.Pid
 	_ = logFile.Close()
-	_ = cmd.Process.Release()
 
-	// Poll up to 3s for Core to publish a fresh core-endpoint.json.
+	// Reap the child in the background to prevent zombies in long-lived nhctl tui sessions
+	// and detect immediate startup crashes cleanly.
+	exitedCh := make(chan error, 1)
+	go func() {
+		exitedCh <- cmd.Wait()
+	}()
+
 	epPath := filepath.Join(dataDir, "core-endpoint.json")
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		if info, serr := os.Lstat(epPath); serr == nil && info.Mode().IsRegular() && info.Size() > 0 && info.ModTime().After(launchedAt) {
-			break
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	timeout := time.NewTimer(3 * time.Second)
+	defer timeout.Stop()
+
+	for {
+		if epPID, ok := readEndpointPID(epPath); ok && epPID == pid {
+			return pid, nil
 		}
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case exitErr := <-exitedCh:
+			if exitErr != nil {
+				return 0, fmt.Errorf("networkhelper-core (pid %d) exited immediately: %w (see %s)", pid, exitErr, logPath)
+			}
+			return 0, fmt.Errorf("networkhelper-core (pid %d) exited immediately with status 0 (see %s)", pid, logPath)
+		case <-timeout.C:
+			return pid, nil
+		case <-ticker.C:
+		}
 	}
-	return pid, nil
 }
 
 // StatusService queries the OS service manager state.
@@ -218,7 +285,7 @@ func StatusService(ctx context.Context) ServiceStatus {
 
 // InstallService registers and enables NetworkHelper-Core as an OS startup service.
 func InstallService(ctx context.Context, opts LaunchOptions) (ServiceStatus, error) {
-	bin, err := FindCoreBinary(opts.CoreBinary)
+	bin, err := FindCoreBinaryForService(opts.CoreBinary)
 	if err != nil {
 		return StatusService(ctx), err
 	}

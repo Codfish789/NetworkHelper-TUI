@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -443,5 +444,139 @@ func TestWebUIDynamicClientProviderPicksUpCoreRestart(t *testing.T) {
 	_ = r2.Body.Close()
 	if !strings.Contains(string(body2), "secret-v2") {
 		t.Fatalf("expected secret-v2 response, got %s", string(body2))
+	}
+}
+
+func TestWebUIV12HardeningGuards(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. LoadConfig rejects unknown JSON fields and trailing garbage.
+	unknownCfg := filepath.Join(dir, "unknown.json")
+	if err := os.WriteFile(unknownCfg, []byte(`{"require_auth":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(unknownCfg); err == nil {
+		t.Fatalf("expected LoadConfig to reject unknown field 'require_auth'")
+	}
+	trailingCfg := filepath.Join(dir, "trailing.json")
+	if err := os.WriteFile(trailingCfg, []byte(`{"listen":"127.0.0.1:35567"}{"extra":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(trailingCfg); err == nil {
+		t.Fatalf("expected LoadConfig to reject trailing JSON data")
+	}
+
+	// 2. Non-ASCII / whitespace static token rejected.
+	if err := ValidateConfig(Config{Listen: DefaultListen, RequireAuth: true, Token: "token with spaces 12345"}); err == nil {
+		t.Fatalf("expected whitespace token to be rejected")
+	}
+	if err := ValidateConfig(Config{Listen: DefaultListen, RequireAuth: true, Token: "中文令牌测试值超过十六字节啦啦"}); err == nil {
+		t.Fatalf("expected non-ASCII token to be rejected")
+	}
+
+	coreMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer coreMock.Close()
+
+	// 3. Server started with saved token but RequireAuth=false (simulating CLI temporary no-auth override).
+	srv := NewServer(Options{
+		Listen:      "127.0.0.1:0",
+		RequireAuth: false,
+		Token:       "pre-saved-static-token-2026",
+		Client:      client.New(client.Config{HTTPURL: coreMock.URL}),
+	})
+	launchURL, err := srv.Start()
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	baseURL := strings.TrimRight(launchURL, "/")
+	doneCh := srv.Done()
+
+	// GET with Sec-Fetch-Site: cross-site must be rejected (403).
+	reqCrossGet, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/info", nil)
+	reqCrossGet.Header.Set("Sec-Fetch-Site", "cross-site")
+	rCrossGet, err := http.DefaultClient.Do(reqCrossGet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rCrossGet.Body.Close()
+	if rCrossGet.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-site GET, got %d", rCrossGet.StatusCode)
+	}
+
+	// Scheme mismatch (https Origin against plain http server) and Origin with path/userinfo rejected (403).
+	hostOnly := strings.TrimPrefix(baseURL, "http://")
+	for _, badOrigin := range []string{
+		"https://" + hostOnly,
+		"http://user@" + hostOnly,
+		"http://" + hostOnly + "/subpath",
+	} {
+		req, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/info", nil)
+		req.Header.Set("Origin", badOrigin)
+		resp, rerr := http.DefaultClient.Do(req)
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for malformed/scheme-mismatch Origin %q, got %d", badOrigin, resp.StatusCode)
+		}
+	}
+
+	// Encoded dot-segment traversal under /api/v1/ rejected (400).
+	travReq, _ := http.NewRequest(http.MethodGet, baseURL+"/api/v1/rules/%2e%2e", nil)
+	rTrav, err := http.DefaultClient.Do(travReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rTrav.Body.Close()
+	if rTrav.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for encoded traversal path, got %d", rTrav.StatusCode)
+	}
+
+	// POST /webui/sse-ticket when auth is disabled rejected (400).
+	tReq, _ := http.NewRequest(http.MethodPost, baseURL+"/webui/sse-ticket", strings.NewReader(`{}`))
+	tReq.Header.Set("X-NH-Control", "1")
+	tResp, err := http.DefaultClient.Do(tReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = tResp.Body.Close()
+	if tResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for /webui/sse-ticket when auth disabled, got %d", tResp.StatusCode)
+	}
+
+	// Unauthenticated PATCH attempting to clear pre-saved static token rejected (403).
+	clrReq, _ := http.NewRequest(http.MethodPatch, baseURL+"/webui/config", strings.NewReader(`{"clearToken":true}`))
+	clrReq.Header.Set("X-NH-Control", "1")
+	clrResp, err := http.DefaultClient.Do(clrReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = clrResp.Body.Close()
+	if clrResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when unauth PATCH tries to clear pre-saved token, got %d", clrResp.StatusCode)
+	}
+
+	// Trailing JSON tokens in PATCH rejected (400).
+	trReq, _ := http.NewRequest(http.MethodPatch, baseURL+"/webui/config", strings.NewReader(`{"requireAuth":true}{"extra":1}`))
+	trReq.Header.Set("X-NH-Control", "1")
+	trResp, err := http.DefaultClient.Do(trReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = trResp.Body.Close()
+	if trResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 for trailing JSON data in PATCH, got %d", trResp.StatusCode)
+	}
+
+	if err := srv.Stop(); err != nil {
+		t.Fatalf("Stop failed: %v", err)
+	}
+	select {
+	case <-doneCh:
+	default:
+		t.Fatalf("expected Done() channel to be closed after Stop()")
 	}
 }
