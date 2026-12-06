@@ -1,0 +1,17 @@
+/bin/
+/dist/
+*.exe
+*.test
+*.out
+coverage.txt
+*.log
+*.log.*
+*.bak
+*.pem
+*.key
+webui.json
+core-endpoint.json
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,1016 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/Codfish789/NetworkHelper-TUI/internal/client"
+	"github.com/Codfish789/NetworkHelper-TUI/internal/updater"
+)
+
+func TestParseCLIArgsGlobalBeforeAndAfterSubcommand(t *testing.T) {
+	// Post-subcommand --webui-auth MUST NOT be silently ignored!
+	p1, err := parseCLIArgs([]string{"webui", "--webui-listen", "127.0.0.1:35990", "--webui-auth"})
+	if err != nil {
+		t.Fatalf("parseCLIArgs failed: %v", err)
+	}
+	if p1.cmd != "webui" || len(p1.subArgs) != 0 {
+		t.Fatalf("unexpected cmd/subArgs: cmd=%q subArgs=%v", p1.cmd, p1.subArgs)
+	}
+	if !p1.seen["webui-auth"] || !p1.g.webuiAuth {
+		t.Fatalf("expected post-subcommand --webui-auth to enable webuiAuth, got seen=%v val=%v", p1.seen["webui-auth"], p1.g.webuiAuth)
+	}
+	if p1.g.webuiListen != "127.0.0.1:35990" {
+		t.Fatalf("unexpected webuiListen: %q", p1.g.webuiListen)
+	}
+
+	// Post-subcommand --json and --data-dir work cleanly.
+	p2, err := parseCLIArgs([]string{"status", "--json", "--data-dir", "/tmp/nh-test"})
+	if err != nil {
+		t.Fatalf("parseCLIArgs status failed: %v", err)
+	}
+	if p2.cmd != "status" || !p2.g.asJSON || p2.g.dataDir != "/tmp/nh-test" || len(p2.subArgs) != 0 {
+		t.Fatalf("unexpected parsed status args: %+v", p2)
+	}
+
+	// Subcommand-specific flags stay in subArgs while global flags are extracted.
+	p3, err := parseCLIArgs([]string{"sub", "sync", "--force", "--data-dir", "/tmp/nh-sub", "pack1", "--json"})
+	if err != nil {
+		t.Fatalf("parseCLIArgs sub sync failed: %v", err)
+	}
+	if p3.cmd != "sub" || !p3.g.asJSON || p3.g.dataDir != "/tmp/nh-sub" {
+		t.Fatalf("unexpected global flags for sub sync: %+v", p3)
+	}
+	if len(p3.subArgs) != 3 || p3.subArgs[0] != "sync" || p3.subArgs[1] != "--force" || p3.subArgs[2] != "pack1" {
+		t.Fatalf("unexpected subArgs for sub sync: %v", p3.subArgs)
+	}
+
+	// Unknown global flag before subcommand returns error.
+	if _, err := parseCLIArgs([]string{"--definitely-unknown"}); err == nil {
+		t.Fatalf("expected unknown global flag to fail")
+	}
+
+	// Unknown flag after webui lands in subArgs and exits 2.
+	if code := run([]string{"webui", "--bogus"}); code != 2 {
+		t.Fatalf("expected exit 2 for `webui --bogus`, got %d", code)
+	}
+}
+
+func TestHelpAndVersionExitZero(t *testing.T) {
+	for _, args := range [][]string{
+		{"--help"},
+		{"-h"},
+		{"help"},
+		{"--version"},
+		{"-v"},
+		{"version"},
+	} {
+		if code := run(args); code != 0 {
+			t.Fatalf("expected exit 0 for %v, got %d", args, code)
+		}
+	}
+}
+
+func TestReadSecretFromFileOrEnvValidation(t *testing.T) {
+	dir := t.TempDir()
+	emptyPath := filepath.Join(dir, "empty.secret")
+	if err := os.WriteFile(emptyPath, []byte("   \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSecretFromFileOrEnv(emptyPath, "UNUSED_ENV"); err == nil {
+		t.Fatalf("expected empty explicit secret file to fail")
+	}
+
+	validPath := filepath.Join(dir, "ok.secret")
+	if err := os.WriteFile(validPath, []byte("  super-secret-value-12345  \n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readSecretFromFileOrEnv(validPath, "UNUSED_ENV")
+	if err != nil || got != "super-secret-value-12345" {
+		t.Fatalf("expected trimmed secret, got %q err=%v", got, err)
+	}
+}
+
+func TestParseBoolStrict(t *testing.T) {
+	if v, err := parseBoolStrict("x", "true"); err != nil || !v {
+		t.Fatalf("expected true, got %v err=%v", v, err)
+	}
+	if v, err := parseBoolStrict("x", "false"); err != nil || v {
+		t.Fatalf("expected false, got %v err=%v", v, err)
+	}
+	if _, err := parseBoolStrict("x", "tru"); err == nil {
+		t.Fatalf("expected typo 'tru' to fail strict bool parsing")
+	}
+}
+
+func TestV12CLIFailClosedAndFlagHardening(t *testing.T) {
+	// 1. Corrupt webui.json MUST fail closed (exit 2) on `nhctl webui`.
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "webui.json"), []byte(`{"require_auth": true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := run([]string{"webui", "--data-dir", dir}); code != 2 {
+		t.Fatalf("expected exit 2 on corrupt webui.json, got %d", code)
+	}
+
+	// 2. --webui-token-file without --webui-auth or with --webui-auth=false must fail closed (exit 2).
+	tokDir := t.TempDir()
+	tokPath := filepath.Join(tokDir, "webui.token")
+	if err := os.WriteFile(tokPath, []byte("strong-webui-token-123456\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := run([]string{"webui", "--data-dir", tokDir, "--webui-token-file", tokPath}); code != 2 {
+		t.Fatalf("expected exit 2 when --webui-token-file is passed without --webui-auth, got %d", code)
+	}
+	if code := run([]string{"webui", "--data-dir", tokDir, "--webui-token-file", tokPath, "--webui-auth=false"}); code != 2 {
+		t.Fatalf("expected exit 2 when --webui-token-file conflicts with --webui-auth=false, got %d", code)
+	}
+
+	// 3. Reject triple-dash flags, --help=false, and missing flag value swallowed by next global flag.
+	for _, badArgs := range [][]string{
+		{"---help"},
+		{"--help=false"},
+		{"--version=false"},
+		{"webui", "--data-dir", "--webui-auth"},
+	} {
+		if _, err := parseCLIArgs(badArgs); err == nil {
+			t.Errorf("expected parseCLIArgs(%v) to fail", badArgs)
+		}
+	}
+
+	// 4. Preserve `--` separator for subcommands and reorder interspersed bool flags.
+	p, err := parseCLIArgs([]string{"test", "--", "-rule-id"})
+	if err != nil {
+		t.Fatalf("parseCLIArgs test -- failed: %v", err)
+	}
+	ids, err := parsePositionalRuleIDs("probe", p.subArgs)
+	if err != nil || len(ids) != 1 || ids[0] != "-rule-id" {
+		t.Fatalf("expected -rule-id after --, got ids=%v err=%v", ids, err)
+	}
+
+	reordered := reorderBoolFlagsFirst([]string{"pack1", "--force"}, map[string]bool{"force": true})
+	if len(reordered) != 2 || reordered[0] != "--force" || reordered[1] != "pack1" {
+		t.Fatalf("unexpected reordered flags: %v", reordered)
+	}
+
+	// 5. Negative audit limit exits 2.
+	if code := run([]string{"audit", "--limit", "-5"}); code != 2 {
+		t.Fatalf("expected exit 2 for audit --limit -5, got %d", code)
+	}
+
+	// 6. Multiline secret file rejected.
+	multiPath := filepath.Join(tokDir, "multi.secret")
+	if err := os.WriteFile(multiPath, []byte("line1\nline2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readSecretFromFileOrEnv(multiPath, "UNUSED_ENV"); err == nil {
+		t.Fatalf("expected multiline secret file to be rejected")
+	}
+}
+
+func TestScopedSubcommandFlagsApplyAndJSON(t *testing.T) {
+	// `nhctl sub sync-all --apply --json` MUST NOT swallow --json as value of boolean --apply!
+	p1, err := parseCLIArgs([]string{"sub", "sync-all", "--apply", "--json"})
+	if err != nil {
+		t.Fatalf("parseCLIArgs sub sync-all --apply --json failed: %v", err)
+	}
+	if p1.cmd != "sub" || !p1.g.asJSON {
+		t.Fatalf("expected cmd=sub and asJSON=true, got cmd=%q asJSON=%v", p1.cmd, p1.g.asJSON)
+	}
+	if len(p1.subArgs) != 2 || p1.subArgs[0] != "sync-all" || p1.subArgs[1] != "--apply" {
+		t.Fatalf("unexpected subArgs: %v", p1.subArgs)
+	}
+
+	// `nhctl sub add --enabled --json --id a --url https://example.com/r.yaml` keeps --json global!
+	p2, err := parseCLIArgs([]string{"sub", "add", "--enabled", "--json", "--id", "a", "--url", "https://example.com/r.yaml"})
+	if err != nil {
+		t.Fatalf("parseCLIArgs sub add failed: %v", err)
+	}
+	if !p2.g.asJSON {
+		t.Fatalf("expected --json to be parsed globally after boolean --enabled on sub add")
+	}
+
+	// Meanwhile `nhctl ip-update config --apply true --json` DOES consume `true` as value of --apply and still extracts --json!
+	p3, err := parseCLIArgs([]string{"ip-update", "config", "--apply", "true", "--json"})
+	if err != nil {
+		t.Fatalf("parseCLIArgs ip-update config failed: %v", err)
+	}
+	if !p3.g.asJSON || len(p3.subArgs) != 3 || p3.subArgs[1] != "--apply" || p3.subArgs[2] != "true" {
+		t.Fatalf("unexpected ip-update config parse result: asJSON=%v subArgs=%v", p3.g.asJSON, p3.subArgs)
+	}
+}
+
+func TestWebUITokenEnvDoesNotBreakNonWebUICommands(t *testing.T) {
+	t.Setenv("NETWORKHELPER_WEBUI_TOKEN", "my-env-webui-token-123456")
+
+	mockCore := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/snapshot":
+			_ = json.NewEncoder(w).Encode(client.Snapshot{
+				Info: client.CoreInfo{Version: "1.2.0", OS: "windows", Arch: "amd64", Mode: "user", ProtocolVersion: "1.0"},
+			})
+		case "/api/v1/doctor":
+			_ = json.NewEncoder(w).Encode(client.DoctorReport{Problems: 0, Warnings: 0})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockCore.Close()
+
+	// Non-WebUI commands MUST succeed even when NETWORKHELPER_WEBUI_TOKEN is set without --webui-auth.
+	if code := run([]string{"status", "--core-url", mockCore.URL, "--json"}); code != 0 {
+		t.Fatalf("expected `nhctl status` to exit 0 with NETWORKHELPER_WEBUI_TOKEN set, got %d", code)
+	}
+	if code := run([]string{"doctor", "--core-url", mockCore.URL, "--json"}); code != 0 {
+		t.Fatalf("expected `nhctl doctor` to exit 0 with NETWORKHELPER_WEBUI_TOKEN set, got %d", code)
+	}
+
+	// Meanwhile `nhctl webui` without --webui-auth MUST still fail closed (exit 2).
+	if code := run([]string{"webui", "--data-dir", t.TempDir()}); code != 2 {
+		t.Fatalf("expected `nhctl webui` to exit 2 when NETWORKHELPER_WEBUI_TOKEN is set without --webui-auth, got %d", code)
+	}
+}
+
+func TestExplicitCoreURLValidationInCLI(t *testing.T) {
+	// Cleartext non-loopback http:// rejected (exit 2).
+	if code := run([]string{"status", "--core-url", "http://192.168.1.50:35566"}); code != 2 {
+		t.Fatalf("expected exit 2 for cleartext non-loopback --core-url, got %d", code)
+	}
+	// Embedded userinfo rejected (exit 2).
+	if code := run([]string{"status", "--core-url", "https://user:pass@core.example:35566"}); code != 2 {
+		t.Fatalf("expected exit 2 for --core-url with userinfo, got %d", code)
+	}
+	// Path prefix rejected (exit 2).
+	if code := run([]string{"status", "--core-url", "https://core.example:35566/prefix"}); code != 2 {
+		t.Fatalf("expected exit 2 for --core-url with path prefix, got %d", code)
+	}
+}
+
+func TestPriorityCLISubcommandsEndToEnd(t *testing.T) {
+	var gotSNIMode string
+	var gotCFIPs []string
+	var syncedApply bool
+
+	mockCore := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/snapshot":
+			_ = json.NewEncoder(w).Encode(client.Snapshot{
+				ConfigVersion: 5,
+				Info:          client.CoreInfo{Version: "1.2.0", OS: "windows", Arch: "amd64", Mode: "user", ProtocolVersion: "1.0"},
+				Proxy:         client.ProxyStatus{Running: true, Listen: "127.0.0.1:443", SNIMode: gotSNIMode, RestartRequired: gotSNIMode != ""},
+				Cloudflare:    client.CloudflarePoolStatus{Enabled: true, PoolSize: 4, CustomIPs: gotCFIPs},
+				Scheduler:     client.SchedulerStatus{Running: true, RefreshIntervalSec: 3600, HealthCheckSec: 300},
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/config":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if v, ok := body["proxySniMode"].(string); ok {
+				gotSNIMode = v
+			}
+			if arr, ok := body["cloudflareCustomIPs"].([]any); ok {
+				gotCFIPs = nil
+				for _, x := range arr {
+					if s, ok := x.(string); ok {
+						gotCFIPs = append(gotCFIPs, s)
+					}
+				}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"version": 6})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/rules":
+			_ = json.NewEncoder(w).Encode(client.RulesResponse{
+				Version: 1,
+				Rules:   []client.Rule{{ID: "r1", Name: "R1", Group: "Custom", Enabled: true, Domains: []string{"example.com"}}},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/subscriptions/sync-all":
+			var body client.SubscriptionSyncRequest
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			syncedApply = body.Apply
+			_ = json.NewEncoder(w).Encode([]client.SubscriptionSyncResult{{SubscriptionID: "s1", Changed: true, Applied: body.Apply}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/scheduler/start":
+			_ = json.NewEncoder(w).Encode(client.SchedulerStatus{Running: true, RefreshIntervalSec: 1800, HealthCheckSec: 120})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/jobs/health":
+			_ = json.NewEncoder(w).Encode(client.JobSnapshot{JobID: "h-1", Kind: "health", Status: "running"})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/jobs/h-1":
+			_ = json.NewEncoder(w).Encode(client.JobSnapshot{
+				JobID: "h-1", Kind: "health", Status: "completed", Seq: 2,
+				Report: client.HealthReport{Total: 1, Healthy: 1, Unhealthy: 0, Items: []client.HealthCheckItem{{Domain: "example.com", IP: "1.2.3.4", Healthy: true, LatencyMs: 12.5}}},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/logs":
+			_ = json.NewEncoder(w).Encode([]client.LogEntry{{Timestamp: time.Now(), Level: "info", Component: "core", Message: "ready"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/support-bundle":
+			_ = json.NewEncoder(w).Encode(map[string]any{"version": "1.2.0", "redacted": true})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockCore.Close()
+
+	for _, args := range [][]string{
+		{"sub", "sync-all", "--apply", "--json", "--core-url", mockCore.URL},
+		{"rules", "list", "--core-url", mockCore.URL},
+		{"proxy", "sni-mode", "empty", "--core-url", mockCore.URL},
+		{"cf", "custom-ips", "set", "104.16.0.1,172.64.0.1", "--core-url", mockCore.URL},
+		{"scheduler", "start", "--refresh", "1800", "--health", "120", "--core-url", mockCore.URL},
+		{"health", "--core-url", mockCore.URL},
+		{"logs", "--level", "info", "--limit", "10", "--core-url", mockCore.URL},
+		{"support-bundle", "--core-url", mockCore.URL},
+	} {
+		if code := run(args); code != 0 {
+			t.Fatalf("command %v exited %d, want 0", args, code)
+		}
+	}
+	if !syncedApply {
+		t.Fatalf("expected `sub sync-all --apply --json` to pass apply=true")
+	}
+	if gotSNIMode != "empty" {
+		t.Fatalf("expected proxySniMode=empty, got %q", gotSNIMode)
+	}
+	if len(gotCFIPs) != 2 || !strings.EqualFold(gotCFIPs[0], "104.16.0.1") {
+		t.Fatalf("expected cloudflareCustomIPs updated, got %v", gotCFIPs)
+	}
+}
+
+func TestCLIRulesImportVerificationFlags(t *testing.T) {
+	var got client.RuleImportRequest
+	mockCore := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/rules/import" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"version":3,"imported":1,"total":5}`))
+	}))
+	defer mockCore.Close()
+
+	packPath := filepath.Join(t.TempDir(), "pack.yaml")
+	if err := os.WriteFile(packPath, []byte("rules: []\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code := run([]string{
+		"rules", "import",
+		"--file", packPath,
+		"--sha256", "abcdef012345",
+		"--ed25519-pubkey", "pub-123",
+		"--signature", "sig-456",
+		"--allow-overwrite",
+		"--json",
+		"--core-url", mockCore.URL,
+	})
+	if code != 0 {
+		t.Fatalf("expected rules import to exit 0, got %d", code)
+	}
+	if got.Content != "rules: []\n" ||
+		got.ExpectedSHA256 != "abcdef012345" ||
+		got.Ed25519PublicKey != "pub-123" ||
+		got.Signature != "sig-456" ||
+		!got.AllowOverwrite {
+		t.Fatalf("unexpected RuleImportRequest sent by CLI: %+v", got)
+	}
+}
+
+func TestCLITimeoutFlagMultiProviderCDNAndRulesGroupAll(t *testing.T) {
+	// 1. --timeout parsing and validation.
+	p, err := parseCLIArgs([]string{"status", "--timeout", "45s", "--json"})
+	if err != nil {
+		t.Fatalf("parseCLIArgs --timeout failed: %v", err)
+	}
+	if p.g.timeout != 45*time.Second || !p.g.asJSON {
+		t.Fatalf("unexpected parsed timeout/json: %+v", p.g)
+	}
+	if code := run([]string{"status", "--timeout", "0s"}); code != 2 {
+		t.Fatalf("expected exit 2 for --timeout 0s, got %d", code)
+	}
+
+	// 2. Multi-provider CDN custom IPs (`--provider fastly` vs default `cloudflare`) + `rules group * on`.
+	var lastPatch map[string]any
+	var lastGroup string
+	var lastEnabled bool
+	mockCore := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/snapshot":
+			_ = json.NewEncoder(w).Encode(client.Snapshot{
+				ConfigVersion: 7,
+				Cloudflare: client.CloudflarePoolStatus{
+					Enabled:   true,
+					PoolSize:  20,
+					Source:    "remote",
+					Origin:    "cache",
+					CustomIPs: []string{"104.16.0.1"},
+					Providers: []client.CDNProviderStatus{
+						{ID: "cloudflare", Name: "Cloudflare", PoolSize: 20, CustomIPs: []string{"104.16.0.1"}},
+						{ID: "fastly", Name: "Fastly", PoolSize: 12},
+					},
+				},
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/config":
+			lastPatch = nil
+			_ = json.NewDecoder(r.Body).Decode(&lastPatch)
+			_ = json.NewEncoder(w).Encode(map[string]any{"version": 8})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/rules/group-toggle":
+			var body struct {
+				Group   string `json:"group"`
+				Enabled bool   `json:"enabled"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			lastGroup = body.Group
+			lastEnabled = body.Enabled
+			_ = json.NewEncoder(w).Encode(client.GroupToggleResponse{Version: 2, Changed: 5, Total: 5})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockCore.Close()
+
+	// cf status displays multi-provider pools without error.
+	if code := run([]string{"cf", "status", "--core-url", mockCore.URL}); code != 0 {
+		t.Fatalf("cf status exited %d", code)
+	}
+
+	// cf custom --provider fastly set preserves cloudflare IPs and updates cdnCustomIPs["fastly"].
+	if code := run([]string{"cf", "custom", "--provider", "fastly", "set", "151.101.1.69,199.232.69.194", "--core-url", mockCore.URL, "--json"}); code != 0 {
+		t.Fatalf("cf custom --provider fastly set exited %d", code)
+	}
+	cdnMap, _ := lastPatch["cdnCustomIPs"].(map[string]any)
+	if cdnMap == nil || cdnMap["fastly"] == nil || cdnMap["cloudflare"] == nil {
+		t.Fatalf("expected cdnCustomIPs to preserve cloudflare and set fastly, got %+v", lastPatch)
+	}
+	if _, hasCF := lastPatch["cloudflareCustomIPs"]; hasCF {
+		t.Fatalf("did not expect cloudflareCustomIPs when updating fastly provider: %+v", lastPatch)
+	}
+
+	// cf custom --provider cloudflare set sends BOTH cdnCustomIPs and cloudflareCustomIPs.
+	if code := run([]string{"cf", "custom", "--provider", "cloudflare", "set", "104.16.0.9", "--core-url", mockCore.URL}); code != 0 {
+		t.Fatalf("cf custom --provider cloudflare set exited %d", code)
+	}
+	if _, hasCF := lastPatch["cloudflareCustomIPs"]; !hasCF {
+		t.Fatalf("expected cloudflareCustomIPs when updating cloudflare provider: %+v", lastPatch)
+	}
+
+	// Invalid provider rejected with exit 2.
+	if code := run([]string{"cf", "custom", "--provider", "bogus", "list", "--core-url", mockCore.URL}); code != 2 {
+		t.Fatalf("expected exit 2 for invalid CDN provider, got %d", code)
+	}
+
+	// rules group * on works atomically.
+	if code := run([]string{"rules", "group", "*", "on", "--core-url", mockCore.URL}); code != 0 {
+		t.Fatalf("rules group * on exited %d", code)
+	}
+	if lastGroup != "*" || !lastEnabled {
+		t.Fatalf("expected group=* enabled=true, got group=%q enabled=%v", lastGroup, lastEnabled)
+	}
+}
+
+func TestCLIHostsRawBunnyCDNRefreshAndSpeedTest(t *testing.T) {
+	// 1. Flag scoping for new commands with trailing --json.
+	for _, tc := range []struct {
+		args    []string
+		wantCmd string
+	}{
+		{[]string{"hosts", "set-raw", "--file", "hosts.txt", "--json"}, "hosts"},
+		{[]string{"cf", "refresh", "--provider", "bunny", "--json"}, "cf"},
+		{[]string{"speed-test", "set", "--enabled", "true", "--interval", "1800", "--apply", "false", "--json"}, "speed-test"},
+	} {
+		p, err := parseCLIArgs(tc.args)
+		if err != nil {
+			t.Fatalf("parseCLIArgs(%v) failed: %v", tc.args, err)
+		}
+		if p.cmd != tc.wantCmd || !p.g.asJSON {
+			t.Fatalf("parseCLIArgs(%v) got cmd=%q asJSON=%v", tc.args, p.cmd, p.g.asJSON)
+		}
+	}
+
+	var gotHostsWrites []client.HostsRawWriteRequest
+	var gotRefreshProviders []string
+	var lastConfigPatch map[string]any
+	var speedStartCalled, speedStopCalled, speedRunCalled bool
+
+	mockCore := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/snapshot":
+			_ = json.NewEncoder(w).Encode(client.Snapshot{
+				ConfigVersion: 11,
+				Hosts:         client.HostsStatus{Path: "/etc/hosts", Writable: true, Digest: "digest-v1", Mode: "ip", EntryCount: 1},
+				Cloudflare: client.CloudflarePoolStatus{
+					Enabled: true, PoolSize: 20, Source: "https://www.cloudflare.com/ips-v4", Origin: "remote",
+					Providers: []client.CDNProviderStatus{
+						{ID: "cloudflare", Name: "Cloudflare", Source: "https://www.cloudflare.com/ips-v4", Origin: "remote", PoolSize: 20, UpdatedAt: time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)},
+						{ID: "bunny", Name: "Bunny CDN", Source: "https://api.bunny.net/system/edgeserverlist", Origin: "remote", PoolSize: 64, UpdatedAt: time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)},
+					},
+				},
+				SpeedTestSchedule: client.SpeedTestScheduleStatus{Running: false, Enabled: false, IntervalSec: 3600},
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/hosts/raw":
+			_ = json.NewEncoder(w).Encode(client.HostsRawDocument{
+				Path: "/etc/hosts", Writable: true, Digest: "digest-v1", SizeBytes: 20, Content: "127.0.0.1 localhost\n",
+			})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v1/hosts/raw":
+			var req client.HostsRawWriteRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			gotHostsWrites = append(gotHostsWrites, req)
+			_ = json.NewEncoder(w).Encode(client.ApplyOutcome{
+				Action: "manual", Success: true, HostsCommitted: true, EntryCount: 1,
+				Flush: client.FlushResult{Status: "ok", Attempts: 1, Successes: 1},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/cloudflare/refresh":
+			gotRefreshProviders = append(gotRefreshProviders, r.URL.Query().Get("provider"))
+			_ = json.NewEncoder(w).Encode(client.CloudflarePoolStatus{Enabled: true, PoolSize: 64})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/config":
+			lastConfigPatch = nil
+			_ = json.NewDecoder(r.Body).Decode(&lastConfigPatch)
+			_ = json.NewEncoder(w).Encode(map[string]any{"version": 12})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/speed-test/status":
+			_ = json.NewEncoder(w).Encode(client.SpeedTestScheduleStatus{
+				Running: true, Enabled: true, IntervalSec: 1800, ApplyOnSuccess: true,
+				RunCount: 2, LastAvgKBps: 450.0, LastMaxKBps: 900.0,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/speed-test/start":
+			speedStartCalled = true
+			_ = json.NewEncoder(w).Encode(client.SpeedTestScheduleStatus{Running: true, Enabled: true, IntervalSec: 1800})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/speed-test/stop":
+			speedStopCalled = true
+			_ = json.NewEncoder(w).Encode(client.SpeedTestScheduleStatus{Running: false, Enabled: true, IntervalSec: 1800})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/speed-test/run":
+			speedRunCalled = true
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(client.JobSnapshot{JobID: "speed-1", Kind: "probe", Status: "running"})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/jobs/speed-1":
+			_ = json.NewEncoder(w).Encode(client.JobSnapshot{
+				JobID: "speed-1", Kind: "probe", Status: "completed", Seq: 2,
+				Report: []client.RuleProbeResult{
+					{RuleID: "r1", RuleName: "Rule 1", Status: "ok", SelectedIP: "104.16.0.1", BestLatencyMs: 22.5, SpeedKBps: 780.5},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockCore.Close()
+
+	// 2. Manual hosts commands: raw, set-raw, add (and invalid IP rejection).
+	hostsFile := filepath.Join(t.TempDir(), "custom.hosts")
+	if err := os.WriteFile(hostsFile, []byte("127.0.0.1 localhost\n1.1.1.1 custom.local\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"hosts", "raw", "--core-url", mockCore.URL},
+		{"hosts", "raw", "--json", "--core-url", mockCore.URL},
+		{"hosts", "set-raw", "--file", hostsFile, "--core-url", mockCore.URL},
+		{"hosts", "add", "104.16.0.1", "example.test", "--core-url", mockCore.URL},
+	} {
+		if code := run(args); code != 0 {
+			t.Fatalf("command %v exited %d, want 0", args, code)
+		}
+	}
+	if len(gotHostsWrites) != 2 {
+		t.Fatalf("expected 2 PUT /api/v1/hosts/raw calls, got %d", len(gotHostsWrites))
+	}
+	if gotHostsWrites[0].ExpectedDigest != "digest-v1" || gotHostsWrites[0].CreateBackup == nil || !*gotHostsWrites[0].CreateBackup || gotHostsWrites[0].FlushDNS == nil || !*gotHostsWrites[0].FlushDNS {
+		t.Fatalf("expected set-raw to populate expectedDigest and enable backup & flushDns, got %+v", gotHostsWrites[0])
+	}
+	if gotHostsWrites[1].ExpectedDigest != "digest-v1" || !strings.Contains(gotHostsWrites[1].Content, "104.16.0.1 example.test") {
+		t.Fatalf("expected hosts add to pass expectedDigest and appended line, got %+v", gotHostsWrites[1])
+	}
+	if code := run([]string{"hosts", "add", "not-an-ip", "example.test", "--core-url", mockCore.URL}); code != 2 {
+		t.Fatalf("expected exit 2 for invalid IP in hosts add, got %d", code)
+	}
+
+	// 3. Multi-provider CDN including bunny & cf refresh --provider bunny / all.
+	for _, args := range [][]string{
+		{"cf", "status", "--core-url", mockCore.URL},
+		{"cf", "custom", "--provider", "bunny", "set", "185.152.64.1", "--core-url", mockCore.URL},
+		{"cf", "refresh", "--core-url", mockCore.URL},
+		{"cf", "refresh", "--provider", "bunny", "--core-url", mockCore.URL},
+	} {
+		if code := run(args); code != 0 {
+			t.Fatalf("command %v exited %d, want 0", args, code)
+		}
+	}
+	if len(gotRefreshProviders) != 2 || gotRefreshProviders[0] != "" || gotRefreshProviders[1] != "bunny" {
+		t.Fatalf("expected cf refresh providers ['', 'bunny'], got %v", gotRefreshProviders)
+	}
+	if code := run([]string{"cf", "refresh", "--provider", "unknown", "--core-url", mockCore.URL}); code != 2 {
+		t.Fatalf("expected exit 2 for invalid cf refresh provider, got %d", code)
+	}
+
+	// 4. Scheduled speed-test commands: status, set, start, run, stop.
+	for _, args := range [][]string{
+		{"speed-test", "status", "--core-url", mockCore.URL},
+		{"speed-test", "set", "--enabled=true", "--interval", "1800", "--apply=true", "--core-url", mockCore.URL},
+		{"speed-test", "start", "--core-url", mockCore.URL},
+		{"speed-test", "run", "--core-url", mockCore.URL},
+		{"speed-test", "stop", "--core-url", mockCore.URL},
+	} {
+		if code := run(args); code != 0 {
+			t.Fatalf("command %v exited %d, want 0", args, code)
+		}
+	}
+	if !speedStartCalled || !speedStopCalled || !speedRunCalled {
+		t.Fatalf("expected speed-test start/stop/run endpoints to be called (start=%v stop=%v run=%v)", speedStartCalled, speedStopCalled, speedRunCalled)
+	}
+	stPatch, _ := lastConfigPatch["speedTestSchedule"].(map[string]any)
+	if stPatch == nil || stPatch["enabled"] != true || stPatch["intervalSec"] != float64(1800) || stPatch["applyOnSuccess"] != true {
+		t.Fatalf("unexpected speedTestSchedule config patch: %+v", lastConfigPatch)
+	}
+	if code := run([]string{"speed-test", "set", "--interval", "0", "--core-url", mockCore.URL}); code != 2 {
+		t.Fatalf("expected exit 2 for --interval 0, got %d", code)
+	}
+}
+
+func TestCLIDetailedLogsCommandsAndFollow(t *testing.T) {
+	// 1. Flag scoping for new logs flags + trailing --json.
+	for _, args := range [][]string{
+		{"logs", "--level", "warn", "--min-level", "info", "--component", "proxy", "--search", "tls", "--limit", "50", "--follow", "--json"},
+		{"logs", "-f", "--fields=false", "--json"},
+		{"logs", "status", "--json"},
+		{"logs", "level", "debug", "--json"},
+		{"logs", "file", "on", "--json"},
+		{"logs", "clear", "--json"},
+	} {
+		p, err := parseCLIArgs(args)
+		if err != nil {
+			t.Fatalf("parseCLIArgs(%v) failed: %v", args, err)
+		}
+		if p.cmd != "logs" || !p.g.asJSON {
+			t.Fatalf("parseCLIArgs(%v) got cmd=%q asJSON=%v", args, p.cmd, p.g.asJSON)
+		}
+	}
+
+	var lastLogsQuery string
+	var lastConfigPatch map[string]any
+	var clearCount atomic.Int32
+	curLevel := "info"
+	curFile := false
+
+	mockCore := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/snapshot":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(client.Snapshot{
+				ConfigVersion: 15,
+				Logging: client.LoggingStatus{
+					Level:       curLevel,
+					FileEnabled: curFile,
+					FilePath:    "/var/log/nh-core.log",
+					FileSize:    2048,
+					MaxFileMB:   10,
+					MaxBackups:  3,
+					RingCount:   5,
+					RingCap:     2000,
+					TotalLogged: 25,
+					Components:  []string{"control", "proxy"},
+				},
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/config":
+			lastConfigPatch = nil
+			_ = json.NewDecoder(r.Body).Decode(&lastConfigPatch)
+			if v, ok := lastConfigPatch["logLevel"].(string); ok {
+				curLevel = v
+			}
+			if v, ok := lastConfigPatch["logFileEnabled"].(bool); ok {
+				curFile = v
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"version": 16})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/logs":
+			lastLogsQuery = r.URL.RawQuery
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]client.LogEntry{
+				{
+					Seq:       10,
+					Timestamp: time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC),
+					Level:     "warn",
+					Component: "proxy",
+					Message:   "sni handshake retry",
+					Fields:    map[string]any{"domain": "example.com", "attempt": 2},
+				},
+			})
+		case r.Method == http.MethodDelete && r.URL.Path == "/api/v1/logs":
+			clearCount.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/events":
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			fl, _ := w.(http.Flusher)
+			_, _ = io.WriteString(w, ": connected\n\n")
+			_, _ = io.WriteString(w, "id: 11\nevent: log.entry\ndata: {\"type\":\"log.entry\",\"seq\":11,\"payload\":{\"seq\":11,\"timestamp\":\"2026-12-06T12:00:01Z\",\"level\":\"info\",\"component\":\"proxy\",\"message\":\"noise\"}}\n\n")
+			_, _ = io.WriteString(w, "id: 12\nevent: log.entry\ndata: {\"type\":\"log.entry\",\"seq\":12,\"payload\":{\"seq\":12,\"timestamp\":\"2026-12-06T12:00:02Z\",\"level\":\"error\",\"component\":\"proxy\",\"message\":\"tls fail\",\"fields\":{\"host\":\"a.example\"}}}\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+			<-r.Context().Done()
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockCore.Close()
+
+	// 2. status, level, file, clear, filtered list
+	for _, args := range [][]string{
+		{"logs", "status", "--core-url", mockCore.URL},
+		{"logs", "status", "--json", "--core-url", mockCore.URL},
+		{"logs", "level", "debug", "--core-url", mockCore.URL},
+		{"logs", "file", "on", "--core-url", mockCore.URL},
+		{"logs", "file", "off", "--json", "--core-url", mockCore.URL},
+		{"logs", "clear", "--core-url", mockCore.URL},
+		{"logs", "clear", "--json", "--core-url", mockCore.URL},
+		{"logs", "--level", "warn", "--min-level", "info", "--component", "proxy", "--search", "sni", "--limit", "250", "--fields=true", "--core-url", mockCore.URL},
+	} {
+		if code := run(args); code != 0 {
+			t.Fatalf("command %v exited %d, want 0", args, code)
+		}
+	}
+	if curLevel != "debug" || curFile != false || clearCount.Load() != 2 {
+		t.Fatalf("unexpected state after logs commands: level=%q file=%v clears=%d patch=%+v", curLevel, curFile, clearCount.Load(), lastConfigPatch)
+	}
+	for _, want := range []string{"level=warn", "minLevel=info", "component=proxy", "q=sni", "limit=250"} {
+		if !strings.Contains(lastLogsQuery, want) {
+			t.Fatalf("expected %q in logs query %q", want, lastLogsQuery)
+		}
+	}
+
+	// 3. Invalid arguments fail closed with exit 2.
+	for _, bad := range [][]string{
+		{"logs", "level", "trace", "--core-url", mockCore.URL},
+		{"logs", "file", "maybe", "--core-url", mockCore.URL},
+		{"logs", "--limit", "2001", "--core-url", mockCore.URL},
+		{"logs", "--limit", "-1", "--core-url", mockCore.URL},
+		{"logs", "--min-level", "bogus", "--core-url", mockCore.URL},
+		{"logs", "unknown-sub", "--core-url", mockCore.URL},
+	} {
+		if code := run(bad); code != 2 {
+			t.Fatalf("expected exit 2 for %v, got %d", bad, code)
+		}
+	}
+
+	// 4. Structured formatting sanitizes ANSI sequences & matchesLogFilter works across fields.
+	formatted := formatLogLine(client.LogEntry{
+		Timestamp: time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC),
+		Level:     "warn",
+		Component: "proxy\x1b[31m",
+		Message:   "retry\x1b[0m",
+		Fields:    map[string]any{"b": "val\x1b]0;pwn\x07", "a": float64(443)},
+	}, true)
+	if strings.Contains(formatted, "\x1b") || !strings.Contains(formatted, "a=443 b=val") {
+		t.Fatalf("unexpected formatted log line: %q", formatted)
+	}
+	if !matchesLogFilter(client.LogEntry{Level: "error", Component: "proxy", Message: "boom", Fields: map[string]any{"host": "steam.example"}}, "", "warn", "proxy", "steam.example") {
+		t.Fatalf("expected matchesLogFilter to match minLevel + component + field substring")
+	}
+	if matchesLogFilter(client.LogEntry{Level: "info", Component: "proxy", Message: "ok"}, "", "warn", "proxy", "") {
+		t.Fatalf("expected info entry to be excluded by minLevel=warn")
+	}
+
+	// 5. --follow (-f) streams live SSE entries without passing ?cursor= and exits 0 cleanly on context cancel.
+	cli := client.New(client.Config{HTTPURL: mockCore.URL})
+	defer cli.Close()
+	followCtx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	if code := runLogsCommand(followCtx, cli, []string{"-f", "--min-level", "warn", "--component", "proxy"}, false); code != 0 {
+		t.Fatalf("expected logs -f to exit 0 on context cancel, got %d", code)
+	}
+}
+
+func TestCLIIPAutoUpdateClearCustomFeedsAndFollowNoCursor(t *testing.T) {
+	var rawPatches []string
+	var sseCursor string
+
+	mockCore := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/snapshot":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(client.Snapshot{
+				ConfigVersion: 4,
+				IPAutoUpdate: client.IPAutoUpdateStatus{
+					Enabled:               true,
+					IntervalSec:           3600,
+					AttemptsPerInterval:   3,
+					RetryBackoffSec:       30,
+					RefreshCloudflarePool: true,
+					CustomFeedURLs:        []string{"https://example.com/feed.txt"},
+				},
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/config":
+			raw, _ := io.ReadAll(r.Body)
+			rawPatches = append(rawPatches, string(raw))
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{"version": 5})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/ip-update/status":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(client.IPAutoUpdateStatus{Enabled: true, IntervalSec: 3600})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/logs":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode([]client.LogEntry{{Seq: 42, Level: "info", Component: "core", Message: "init"}})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/events":
+			sseCursor = r.URL.Query().Get("cursor")
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			fl, _ := w.(http.Flusher)
+			_, _ = io.WriteString(w, ": connected\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+			<-r.Context().Done()
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockCore.Close()
+
+	// `nhctl ip-update config --feeds ""` MUST send `"customFeedUrls":[]` in JSON.
+	if code := run([]string{"ip-update", "config", "--feeds", "", "--core-url", mockCore.URL}); code != 0 {
+		t.Fatalf("ip-update config --feeds '' exited %d, want 0", code)
+	}
+	// Omitting --feeds MUST omit customFeedUrls from the patch.
+	if code := run([]string{"ip-update", "config", "--interval", "1800", "--core-url", mockCore.URL}); code != 0 {
+		t.Fatalf("ip-update config --interval 1800 exited %d, want 0", code)
+	}
+	if len(rawPatches) != 2 {
+		t.Fatalf("expected 2 PATCH calls, got %d", len(rawPatches))
+	}
+	if !strings.Contains(rawPatches[0], `"customFeedUrls":[]`) {
+		t.Fatalf("expected --feeds '' to serialize \"customFeedUrls\":[], got %s", rawPatches[0])
+	}
+	if strings.Contains(rawPatches[1], "customFeedUrls") {
+		t.Fatalf("expected omitted --feeds to leave customFeedUrls out of patch, got %s", rawPatches[1])
+	}
+
+	// `nhctl logs -f` MUST NOT send LogEntry.Seq (42) as EventBus ?cursor=.
+	cli := client.New(client.Config{HTTPURL: mockCore.URL})
+	defer cli.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	if code := runLogsCommand(ctx, cli, []string{"-f"}, false); code != 0 {
+		t.Fatalf("expected logs -f to exit 0, got %d", code)
+	}
+	if sseCursor != "" {
+		t.Fatalf("expected logs -f to connect to /api/v1/events without ?cursor=, got %q", sseCursor)
+	}
+}
+
+func TestCLIIntervalBoundsSchedulerZeroHostnameAndUpdate(t *testing.T) {
+	var lastSchedBody string
+	var lastConfigBody string
+	var lastSubBody string
+
+	mockCore := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/snapshot":
+			_ = json.NewEncoder(w).Encode(client.Snapshot{
+				ConfigVersion: 7,
+				Info:          client.CoreInfo{Version: "1.4.3", InstanceID: "inst-cli-1"},
+				IPAutoUpdate:  client.IPAutoUpdateStatus{Enabled: true, IntervalSec: 3600, AttemptsPerInterval: 3, RetryBackoffSec: 30},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/scheduler/start":
+			raw, _ := io.ReadAll(r.Body)
+			lastSchedBody = string(raw)
+			_ = json.NewEncoder(w).Encode(client.SchedulerStatus{Running: true})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/config":
+			raw, _ := io.ReadAll(r.Body)
+			lastConfigBody = string(raw)
+			_ = json.NewEncoder(w).Encode(map[string]any{"version": 8})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/ip-update/status":
+			_ = json.NewEncoder(w).Encode(client.IPAutoUpdateStatus{Enabled: true, IntervalSec: 3600, RetryBackoffSec: 0})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/speed-test/status":
+			_ = json.NewEncoder(w).Encode(client.SpeedTestScheduleStatus{Enabled: true, IntervalSec: 60})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/subscriptions":
+			raw, _ := io.ReadAll(r.Body)
+			lastSubBody = string(raw)
+			_ = json.NewEncoder(w).Encode(client.SubscriptionsResponse{Version: 2})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockCore.Close()
+
+	// 1. scheduler start forwards explicit --refresh 0 via fs.Visit, rejects both-0 and out-of-range.
+	if code := run([]string{"scheduler", "start", "--refresh", "0", "--health", "60", "--core-url", mockCore.URL}); code != 0 {
+		t.Fatalf("scheduler start --refresh 0 --health 60 exited %d", code)
+	}
+	if !strings.Contains(lastSchedBody, `"refreshIntervalSec":0`) || !strings.Contains(lastSchedBody, `"healthCheckSec":60`) {
+		t.Fatalf("expected explicit 0 refreshIntervalSec forwarded, got %s", lastSchedBody)
+	}
+	for _, bad := range [][]string{
+		{"scheduler", "start", "--refresh", "0", "--health", "0", "--core-url", mockCore.URL},
+		{"scheduler", "start", "--refresh", "5", "--core-url", mockCore.URL},
+		{"scheduler", "start", "--health", "604801", "--core-url", mockCore.URL},
+	} {
+		if code := run(bad); code != 2 {
+			t.Fatalf("expected exit 2 for %v, got %d", bad, code)
+		}
+	}
+
+	// 2. ip-update config allows --retry-backoff 0 and enforces Core bounds.
+	if code := run([]string{"ip-update", "config", "--retry-backoff", "0", "--core-url", mockCore.URL}); code != 0 {
+		t.Fatalf("ip-update config --retry-backoff 0 exited %d", code)
+	}
+	if !strings.Contains(lastConfigBody, `"retryBackoffSec":0`) {
+		t.Fatalf("expected retryBackoffSec:0 in PATCH body, got %s", lastConfigBody)
+	}
+	for _, bad := range [][]string{
+		{"ip-update", "config", "--interval", "59", "--core-url", mockCore.URL},
+		{"ip-update", "config", "--interval", "604801", "--core-url", mockCore.URL},
+		{"ip-update", "config", "--attempts", "0", "--core-url", mockCore.URL},
+		{"ip-update", "config", "--attempts", "121", "--core-url", mockCore.URL},
+		{"ip-update", "config", "--retry-backoff", "-1", "--core-url", mockCore.URL},
+		{"ip-update", "config", "--retry-backoff", "3601", "--core-url", mockCore.URL},
+	} {
+		if code := run(bad); code != 2 {
+			t.Fatalf("expected exit 2 for %v, got %d", bad, code)
+		}
+	}
+
+	// 3. speed-test set and sub add bounds.
+	for _, bad := range [][]string{
+		{"speed-test", "set", "--interval", "59", "--core-url", mockCore.URL},
+		{"speed-test", "set", "--interval", "86401", "--core-url", mockCore.URL},
+		{"sub", "add", "--id", "s1", "--url", "https://example.com/r.yaml", "--interval", "59", "--core-url", mockCore.URL},
+		{"sub", "add", "--id", "s1", "--url", "https://example.com/r.yaml", "--interval", "2592001", "--core-url", mockCore.URL},
+	} {
+		if code := run(bad); code != 2 {
+			t.Fatalf("expected exit 2 for %v, got %d", bad, code)
+		}
+	}
+	if code := run([]string{"speed-test", "set", "--interval", "60", "--core-url", mockCore.URL}); code != 0 {
+		t.Fatalf("speed-test set --interval 60 exited %d", code)
+	}
+	if code := run([]string{"sub", "add", "--id", "s1", "--url", "https://example.com/r.yaml", "--interval", "0", "--core-url", mockCore.URL}); code != 0 {
+		t.Fatalf("sub add --interval 0 exited %d", code)
+	}
+	if !strings.Contains(lastSubBody, `"id":"s1"`) {
+		t.Fatalf("expected subscription POST body, got %s", lastSubBody)
+	}
+
+	// 4. hosts add rejects non-ASCII, double-dot, and URL hostnames.
+	for _, badDom := range []string{".", "bad..example.com", "https://example.com", "foo/bar"} {
+		if code := run([]string{"hosts", "add", "104.16.0.1", badDom, "--core-url", mockCore.URL}); code != 2 {
+			t.Fatalf("expected exit 2 for hosts add domain %q, got %d", badDom, code)
+		}
+	}
+
+	// 5. nhctl update check / apply CLI parsing & execution.
+	pCheck, err := parseCLIArgs([]string{"update", "check", "--json"})
+	if err != nil || pCheck.cmd != "update" || !pCheck.g.asJSON {
+		t.Fatalf("parseCLIArgs(update check --json) = (%+v, %v)", pCheck, err)
+	}
+	pApply, err := parseCLIArgs([]string{"update", "apply", "--yes", "--json"})
+	if err != nil || pApply.cmd != "update" || !pApply.g.asJSON {
+		t.Fatalf("parseCLIArgs(update apply --yes --json) = (%+v, %v)", pApply, err)
+	}
+
+	origCheck, origApply := updaterCheckFn, updaterApplyFn
+	defer func() {
+		updaterCheckFn = origCheck
+		updaterApplyFn = origApply
+	}()
+	updaterCheckFn = func(_ context.Context, cur string) (updater.CheckResult, error) {
+		return updater.CheckResult{
+			CurrentVersion:  cur,
+			LatestVersion:   "1.5.0",
+			UpdateAvailable: true,
+			ReleaseURL:      "https://github.com/Codfish789/NetworkHelper-TUI/releases/tag/v1.5.0",
+			AssetName:       "nhctl-linux-amd64",
+			SHA256Available: true,
+		}, nil
+	}
+	applyCalled := false
+	updaterApplyFn = func(_ context.Context, opts updater.ApplyOptions) (updater.ApplyResult, error) {
+		applyCalled = true
+		return updater.ApplyResult{
+			PreviousVersion: opts.CurrentVersion,
+			UpdatedVersion:  "1.5.0",
+			Updated:         true,
+			ExecutablePath:  "/usr/local/bin/nhctl",
+			SHA256:          strings.Repeat("b", 64),
+			Message:         "updated",
+		}, nil
+	}
+	if code := run([]string{"update", "check", "--json"}); code != 0 {
+		t.Fatalf("update check --json exited %d", code)
+	}
+	if code := run([]string{"update", "apply", "--json"}); code != 2 {
+		t.Fatalf("expected update apply --json without --yes to exit 2, got %d", code)
+	}
+	if code := run([]string{"update", "apply", "--yes", "--json"}); code != 0 || !applyCalled {
+		t.Fatalf("update apply --yes --json exited %d (applyCalled=%v)", code, applyCalled)
+	}
+	if code := run([]string{"update", "bogus"}); code != 2 {
+		t.Fatalf("expected exit 2 for unknown update subcommand, got %d", code)
+	}
+}

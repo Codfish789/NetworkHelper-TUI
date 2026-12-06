@@ -1,0 +1,1146 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/Codfish789/NetworkHelper-TUI/internal/client"
+	"github.com/Codfish789/NetworkHelper-TUI/internal/coremgr"
+	"github.com/Codfish789/NetworkHelper-TUI/internal/termutil"
+	"github.com/Codfish789/NetworkHelper-TUI/internal/webui"
+)
+
+func isValidProxySNIMode(mode string) bool {
+	switch mode {
+	case "auto", "real", "random", "empty":
+		return true
+	default:
+		return false
+	}
+}
+
+func runWebUICommand(ctx context.Context, prov *client.Provider, persistedCfg, effectiveCfg webui.Config, webCfgPath string, subArgs []string) int {
+	if len(subArgs) > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected webui arguments: %v\n", subArgs)
+		return 2
+	}
+	srv := webui.NewServer(webui.Options{
+		Listen:             effectiveCfg.Listen,
+		AllowLAN:           effectiveCfg.AllowLAN,
+		RequireAuth:        effectiveCfg.RequireAuth,
+		Token:              effectiveCfg.Token,
+		TLSCertFile:        effectiveCfg.TLSCertFile,
+		TLSKeyFile:         effectiveCfg.TLSKeyFile,
+		ConfigPath:         webCfgPath,
+		PersistedConfig:    &persistedCfg,
+		ClientProvider:     prov.Current,
+		OnCoreUnauthorized: func() { prov.Refresh() },
+	})
+	launchURL, err := srv.Start()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "WebUI error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	authDesc := "disabled (default)"
+	if effectiveCfg.RequireAuth {
+		if effectiveCfg.Token != "" {
+			authDesc = "enabled (custom token)"
+		} else {
+			authDesc = "enabled (ephemeral session token)"
+		}
+	}
+	bindDesc := "127.0.0.1 / loopback only (default)"
+	if effectiveCfg.AllowLAN {
+		bindDesc = "LAN allowed"
+	}
+	fmt.Printf("NetworkHelper Built-in WebUI listening!\n")
+	fmt.Printf("  Launch URL : %s\n", termutil.Sanitize(launchURL))
+	fmt.Printf("  Bind Policy: %s\n", bindDesc)
+	fmt.Printf("  Auth Mode  : %s\n", authDesc)
+	if webCfgPath != "" {
+		fmt.Printf("  Config File: %s\n", termutil.Sanitize(webCfgPath))
+	}
+	fmt.Printf("  Core Target: %s\n", termutil.Sanitize(prov.Current().EndpointSummary()))
+	fmt.Printf("  Press Ctrl+C to stop.\n")
+	select {
+	case <-ctx.Done():
+		_ = srv.Stop()
+		return 0
+	case <-srv.Done():
+		if serr := srv.Err(); serr != nil {
+			fmt.Fprintf(os.Stderr, "WebUI listener exited unexpectedly: %s\n", termutil.Sanitize(serr.Error()))
+			return 1
+		}
+		return 0
+	}
+}
+
+func runProxyCommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
+	action := "status"
+	var rest []string
+	if len(args) > 0 {
+		action = strings.ToLower(args[0])
+		rest = args[1:]
+	}
+	switch action {
+	case "status":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected proxy status arguments: %v\n", rest)
+			return 2
+		}
+		snap, err := cli.Snapshot(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "proxy status error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(snap.Proxy)
+			return 0
+		}
+		fmt.Printf("Running         : %v\nListen          : %s\nSNI Mode        : %s\nRestartRequired : %v\nHTTPS / Tunnel  : %d / %d (certCache=%d)\n",
+			snap.Proxy.Running,
+			termutil.Sanitize(snap.Proxy.Listen),
+			termutil.Sanitize(snap.Proxy.SNIMode),
+			snap.Proxy.RestartRequired,
+			snap.Proxy.HTTPSRequests, snap.Proxy.TunneledConns, snap.Proxy.CertCacheSize)
+		if snap.Proxy.LastError != "" {
+			fmt.Printf("Last Error      : %s\n", termutil.Sanitize(snap.Proxy.LastError))
+		}
+		return 0
+
+	case "start":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected proxy start arguments: %v\n", rest)
+			return 2
+		}
+		st, err := cli.ProxyStart(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "proxy start error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(st)
+		return 0
+
+	case "stop":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected proxy stop arguments: %v\n", rest)
+			return 2
+		}
+		st, err := cli.ProxyStop(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "proxy stop error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(st)
+		return 0
+
+	case "restart":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected proxy restart arguments: %v\n", rest)
+			return 2
+		}
+		st, err := cli.ProxyRestart(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "proxy restart error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(st)
+		return 0
+
+	case "sni-mode", "sni":
+		if len(rest) != 1 {
+			fmt.Fprintln(os.Stderr, "usage: nhctl proxy sni-mode <auto|real|random|empty>")
+			return 2
+		}
+		mode := strings.ToLower(strings.TrimSpace(rest[0]))
+		if !isValidProxySNIMode(mode) {
+			fmt.Fprintf(os.Stderr, "invalid proxy SNI mode %q (use auto|real|random|empty)\n", rest[0])
+			return 2
+		}
+		snap, err := cli.Snapshot(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "proxy sni-mode error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if _, err := cli.PatchConfig(ctx, map[string]any{
+			"expectedVersion": snap.ConfigVersion,
+			"proxySniMode":    mode,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "proxy sni-mode save error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		updated, err := cli.Snapshot(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "proxy sni-mode saved, but failed to fetch status: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(updated.Proxy)
+		} else {
+			fmt.Printf("Proxy SNI mode updated to %s (restartRequired=%v).\n", termutil.Sanitize(updated.Proxy.SNIMode), updated.Proxy.RestartRequired)
+			if updated.Proxy.RestartRequired {
+				fmt.Println("Notice: Run `nhctl proxy restart` for the new SNI mode to take effect.")
+			}
+		}
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown proxy action: %s (use status|start|stop|restart|sni-mode)\n", termutil.Sanitize(action))
+		return 2
+	}
+}
+
+func runSchedulerCommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
+	action := "status"
+	var rest []string
+	if len(args) > 0 {
+		action = strings.ToLower(args[0])
+		rest = args[1:]
+	}
+	switch action {
+	case "status":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected scheduler status arguments: %v\n", rest)
+			return 2
+		}
+		snap, err := cli.Snapshot(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "scheduler status error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(snap.Scheduler)
+			return 0
+		}
+		sc := snap.Scheduler
+		fmt.Printf("Running  : %v\nIntervals: refresh=%ds health=%ds\nCounters : runs=%d healthChecks=%d\n",
+			sc.Running, sc.RefreshIntervalSec, sc.HealthCheckSec, sc.RunCount, sc.HealthCount)
+		if sc.LastError != "" {
+			fmt.Printf("Error    : %s\n", termutil.Sanitize(sc.LastError))
+		}
+		return 0
+
+	case "start":
+		fs := flag.NewFlagSet("scheduler start", flag.ContinueOnError)
+		refreshSec := fs.Int("refresh", 0, "Refresh interval in seconds (0 or 10-604800)")
+		healthSec := fs.Int("health", 0, "Health check interval in seconds (0 or 10-604800)")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if fs.NArg() > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected scheduler start arguments: %v\n", fs.Args())
+			return 2
+		}
+		visited := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+		var rPtr, hPtr *int
+		if visited["refresh"] {
+			if *refreshSec != 0 && (*refreshSec < 10 || *refreshSec > 604800) {
+				fmt.Fprintln(os.Stderr, "scheduler start error: --refresh must be 0 or between 10 and 604800 seconds")
+				return 2
+			}
+			v := *refreshSec
+			rPtr = &v
+		}
+		if visited["health"] {
+			if *healthSec != 0 && (*healthSec < 10 || *healthSec > 604800) {
+				fmt.Fprintln(os.Stderr, "scheduler start error: --health must be 0 or between 10 and 604800 seconds")
+				return 2
+			}
+			v := *healthSec
+			hPtr = &v
+		}
+		if rPtr != nil && hPtr != nil && *rPtr == 0 && *hPtr == 0 {
+			fmt.Fprintln(os.Stderr, "scheduler start error: --refresh and --health cannot both be 0")
+			return 2
+		}
+		st, err := cli.SchedulerStart(ctx, rPtr, hPtr)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "scheduler start error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(st)
+		return 0
+
+	case "stop":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected scheduler stop arguments: %v\n", rest)
+			return 2
+		}
+		st, err := cli.SchedulerStop(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "scheduler stop error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(st)
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown scheduler action: %s (use status|start|stop)\n", termutil.Sanitize(action))
+		return 2
+	}
+}
+
+func isValidCDNProvider(id string) bool {
+	switch id {
+	case "cloudflare", "fastly", "cloudfront", "akamai", "gcore", "bunny":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractProviderFlag(args []string) (provider string, remaining []string, err error) {
+	provider = "cloudflare"
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			remaining = append(remaining, args[i+1:]...)
+			break
+		}
+		if a == "--provider" || a == "-provider" {
+			if i+1 >= len(args) {
+				return "", nil, fmt.Errorf("flag %s needs a provider ID (cloudflare|fastly|cloudfront|akamai|gcore|bunny)", a)
+			}
+			provider = strings.ToLower(strings.TrimSpace(args[i+1]))
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--provider=") {
+			provider = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(a, "--provider=")))
+			continue
+		}
+		if strings.HasPrefix(a, "-provider=") {
+			provider = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(a, "-provider=")))
+			continue
+		}
+		remaining = append(remaining, a)
+	}
+	if !isValidCDNProvider(provider) {
+		return "", nil, fmt.Errorf("unsupported CDN provider %q (use cloudflare|fastly|cloudfront|akamai|gcore|bunny)", provider)
+	}
+	return provider, remaining, nil
+}
+
+func currentCDNCustomIPsMap(snap client.Snapshot) map[string][]string {
+	out := map[string][]string{}
+	if len(snap.Cloudflare.Providers) > 0 {
+		for _, p := range snap.Cloudflare.Providers {
+			id := strings.ToLower(strings.TrimSpace(p.ID))
+			if id != "" && len(p.CustomIPs) > 0 {
+				out[id] = append([]string(nil), p.CustomIPs...)
+			}
+		}
+		return out
+	}
+	if probeRaw, ok := snap.Config["probe"].(map[string]any); ok {
+		if rawMap, ok := probeRaw["cdnCustomIPs"].(map[string]any); ok {
+			for k, v := range rawMap {
+				id := strings.ToLower(strings.TrimSpace(k))
+				if arr, ok := v.([]any); ok && id != "" {
+					var ips []string
+					for _, x := range arr {
+						if s, ok := x.(string); ok && strings.TrimSpace(s) != "" {
+							ips = append(ips, strings.TrimSpace(s))
+						}
+					}
+					if len(ips) > 0 {
+						out[id] = ips
+					}
+				}
+			}
+		}
+	}
+	if len(snap.Cloudflare.CustomIPs) > 0 {
+		out["cloudflare"] = append([]string(nil), snap.Cloudflare.CustomIPs...)
+	}
+	return out
+}
+
+func buildCDNCustomIPsPatch(snap client.Snapshot, provider string, ips []string) map[string]any {
+	cdnMap := currentCDNCustomIPsMap(snap)
+	if len(ips) > 0 {
+		cdnMap[provider] = append([]string(nil), ips...)
+	} else {
+		delete(cdnMap, provider)
+	}
+	patch := map[string]any{
+		"expectedVersion": snap.ConfigVersion,
+		"cdnCustomIPs":    cdnMap,
+	}
+	if provider == "cloudflare" {
+		if ips == nil {
+			ips = []string{}
+		}
+		patch["cloudflareCustomIPs"] = ips
+	}
+	return patch
+}
+
+func providerCustomIPs(snap client.Snapshot, provider string) []string {
+	for _, p := range snap.Cloudflare.Providers {
+		if strings.EqualFold(strings.TrimSpace(p.ID), provider) {
+			if p.CustomIPs == nil {
+				return []string{}
+			}
+			return append([]string(nil), p.CustomIPs...)
+		}
+	}
+	if m := currentCDNCustomIPsMap(snap); len(m[provider]) > 0 {
+		return m[provider]
+	}
+	if provider == "cloudflare" && len(snap.Cloudflare.CustomIPs) > 0 {
+		return append([]string(nil), snap.Cloudflare.CustomIPs...)
+	}
+	return []string{}
+}
+
+func runCloudflareCustomIPs(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
+	provider, cleanArgs, perr := extractProviderFlag(args)
+	if perr != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", perr)
+		return 2
+	}
+	subAction := "list"
+	var rest []string
+	if len(cleanArgs) > 0 {
+		subAction = strings.ToLower(cleanArgs[0])
+		rest = cleanArgs[1:]
+	}
+	snap, err := cli.Snapshot(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "cdn custom-ips error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	switch subAction {
+	case "list", "ls", "show":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected custom-ips list arguments: %v\n", rest)
+			return 2
+		}
+		ips := providerCustomIPs(snap, provider)
+		if asJSON {
+			printJSON(ips)
+			return 0
+		}
+		if len(ips) == 0 {
+			fmt.Printf("No custom %s IPs configured.\n", termutil.Sanitize(provider))
+			return 0
+		}
+		for _, ip := range ips {
+			fmt.Println(termutil.Sanitize(ip))
+		}
+		return 0
+
+	case "set":
+		if len(rest) == 0 {
+			fmt.Fprintln(os.Stderr, "usage: nhctl cf custom [--provider cloudflare|fastly|cloudfront|akamai|gcore|bunny] set <ip1,ip2,...>")
+			return 2
+		}
+		var ips []string
+		for _, a := range rest {
+			ips = append(ips, splitCSV(a)...)
+		}
+		if _, err := cli.PatchConfig(ctx, buildCDNCustomIPsPatch(snap, provider, ips)); err != nil {
+			fmt.Fprintf(os.Stderr, "cdn custom-ips set error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		updated, err := cli.Snapshot(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "saved custom IPs, but failed to fetch status: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(updated.Cloudflare)
+		} else {
+			fmt.Printf("Saved %d custom %s IPs.\n", len(providerCustomIPs(updated, provider)), termutil.Sanitize(provider))
+		}
+		return 0
+
+	case "clear":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected custom-ips clear arguments: %v\n", rest)
+			return 2
+		}
+		if _, err := cli.PatchConfig(ctx, buildCDNCustomIPsPatch(snap, provider, []string{})); err != nil {
+			fmt.Fprintf(os.Stderr, "cdn custom-ips clear error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(map[string]any{"provider": provider, "customIps": []string{}})
+		} else {
+			fmt.Printf("Cleared custom %s IPs.\n", termutil.Sanitize(provider))
+		}
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown custom-ips action: %s (use list|set <ips>|clear with optional --provider <id>)\n", termutil.Sanitize(subAction))
+		return 2
+	}
+}
+
+func runCloudflareCommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
+	action := "status"
+	var rest []string
+	if len(args) > 0 {
+		action = strings.ToLower(args[0])
+		rest = args[1:]
+	}
+	switch action {
+	case "status":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected cf status arguments: %v\n", rest)
+			return 2
+		}
+		snap, err := cli.Snapshot(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cf status error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(snap.Cloudflare)
+			return 0
+		}
+		cf := snap.Cloudflare
+		fmt.Printf("Enabled   : %v\nPool Size : %d\nSource    : %s\nOrigin    : %s\nCustom IPs: %s\n",
+			cf.Enabled, cf.PoolSize, termutil.Sanitize(cf.Source), termutil.Sanitize(cf.Origin),
+			termutil.Sanitize(strings.Join(cf.CustomIPs, ", ")))
+		if len(cf.Providers) > 0 {
+			fmt.Println("CDN Pools :")
+			for _, p := range cf.Providers {
+				origin := p.Origin
+				if origin == "" {
+					origin = "-"
+				}
+				updatedPart := ""
+				if !p.UpdatedAt.IsZero() {
+					updatedPart = " updated=" + p.UpdatedAt.UTC().Format("2006-01-02T15:04:05Z")
+				}
+				sourcePart := ""
+				if p.Source != "" {
+					sourcePart = " source=" + p.Source
+				}
+				customPart := ""
+				if len(p.CustomIPs) > 0 {
+					customPart = " custom=[" + strings.Join(p.CustomIPs, ", ") + "]"
+				}
+				errPart := ""
+				if p.LastError != "" {
+					errPart = " err=" + p.LastError
+				}
+				fmt.Printf("  - %-14s (%-10s) pool=%-4d origin=%-8s%s%s%s%s\n",
+					termutil.Sanitize(p.Name), termutil.Sanitize(p.ID), p.PoolSize,
+					termutil.Sanitize(origin), termutil.Sanitize(updatedPart),
+					termutil.Sanitize(sourcePart), termutil.Sanitize(customPart), termutil.Sanitize(errPart))
+			}
+		}
+		if cf.LastError != "" {
+			fmt.Printf("Last Error: %s\n", termutil.Sanitize(cf.LastError))
+		}
+		return 0
+
+	case "refresh":
+		fs := flag.NewFlagSet("cf refresh", flag.ContinueOnError)
+		provider := fs.String("provider", "", "Optional CDN provider ID (cloudflare|fastly|cloudfront|akamai|gcore|bunny; empty refreshes all)")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if fs.NArg() > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected cf refresh arguments: %v\n", fs.Args())
+			return 2
+		}
+		pid := strings.ToLower(strings.TrimSpace(*provider))
+		if pid != "" && !isValidCDNProvider(pid) {
+			fmt.Fprintf(os.Stderr, "unsupported CDN provider %q (use cloudflare|fastly|cloudfront|akamai|gcore|bunny)\n", termutil.Sanitize(pid))
+			return 2
+		}
+		st, err := cli.CloudflareRefreshProvider(ctx, pid)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "cf refresh error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(st)
+		return 0
+
+	case "custom-ips", "custom", "ips":
+		return runCloudflareCustomIPs(ctx, cli, rest, asJSON)
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown cf action: %s (use status|refresh|custom|custom-ips)\n", termutil.Sanitize(action))
+		return 2
+	}
+}
+
+func runIPUpdateCommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
+	action := "status"
+	var rest []string
+	if len(args) > 0 {
+		action = strings.ToLower(args[0])
+		rest = args[1:]
+	}
+	switch action {
+	case "status":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ip-update status arguments: %v\n", rest)
+			return 2
+		}
+		st, err := cli.IPAutoUpdateStatus(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ip-update status error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("Running        : %v (enabled=%v)\n", st.Running, st.Enabled)
+			fmt.Printf("Schedule       : %d attempts per %ds (spacing=%ds, retryBackoff=%ds)\n",
+				st.AttemptsPerInterval, st.IntervalSec, st.AttemptSpacingSec, st.RetryBackoffSec)
+			fmt.Printf("Actions        : refreshCF=%v probe=%v apply=%v\n",
+				st.RefreshCloudflarePool, st.ProbeOnUpdate, st.ApplyOnUpdate)
+			fmt.Printf("Telemetry      : windowAttempts=%d totalAttempts=%d poolSize=%d\n",
+				st.AttemptsInWindow, st.TotalAttempts, st.LastPoolSize)
+			if st.LastError != "" {
+				fmt.Printf("Last Error     : %s\n", termutil.Sanitize(st.LastError))
+			}
+		}
+		return 0
+
+	case "start":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ip-update start arguments: %v\n", rest)
+			return 2
+		}
+		st, err := cli.IPAutoUpdateStart(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ip-update start error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(st)
+		return 0
+
+	case "stop":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ip-update stop arguments: %v\n", rest)
+			return 2
+		}
+		st, err := cli.IPAutoUpdateStop(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ip-update stop error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(st)
+		return 0
+
+	case "run":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ip-update run arguments: %v\n", rest)
+			return 2
+		}
+		st, err := cli.IPAutoUpdateRunNow(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ip-update run error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(st)
+		return 0
+
+	case "cf-ips":
+		return runCloudflareCustomIPs(ctx, cli, rest, asJSON)
+
+	case "config":
+		snap, err := cli.Snapshot(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ip-update config error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		cur := snap.IPAutoUpdate
+		fs := flag.NewFlagSet("ip-update config", flag.ContinueOnError)
+		enStr := fs.String("enabled", "", "Enable scheduled IP auto-update (true|false)")
+		interval := fs.Int("interval", cur.IntervalSec, "Interval window in seconds (60-604800)")
+		attempts := fs.Int("attempts", cur.AttemptsPerInterval, "Scheduled attempts per interval (1-120)")
+		backoff := fs.Int("retry-backoff", cur.RetryBackoffSec, "Retry backoff in seconds (0-3600)")
+		refreshCF := fs.String("refresh-cf", "", "Refresh Cloudflare IP pool (true|false)")
+		probeStr := fs.String("probe", "", "Probe enabled rules on update (true|false)")
+		applyStr := fs.String("apply", "", "Apply optimal IPs on update (true|false)")
+		feedsStr := fs.String("feeds", "__keep__", "Comma-separated custom IP/CIDR feed URLs (empty to clear)")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if fs.NArg() > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ip-update config arguments: %v\n", fs.Args())
+			return 2
+		}
+		visited := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+		if visited["interval"] && (*interval < 60 || *interval > 604800) {
+			fmt.Fprintln(os.Stderr, "ip-update config error: --interval must be between 60 and 604800 seconds")
+			return 2
+		}
+		if visited["attempts"] && (*attempts < 1 || *attempts > 120) {
+			fmt.Fprintln(os.Stderr, "ip-update config error: --attempts must be between 1 and 120")
+			return 2
+		}
+		if visited["retry-backoff"] && (*backoff < 0 || *backoff > 3600) {
+			fmt.Fprintln(os.Stderr, "ip-update config error: --retry-backoff must be between 0 and 3600 seconds")
+			return 2
+		}
+		enabledVal := cur.Enabled
+		intervalVal := *interval
+		attemptsVal := *attempts
+		backoffVal := *backoff
+		refreshCFVal := cur.RefreshCloudflarePool
+		probeVal := cur.ProbeOnUpdate
+		applyVal := cur.ApplyOnUpdate
+		next := client.IPAutoUpdatePatch{
+			Enabled:               &enabledVal,
+			IntervalSec:           &intervalVal,
+			AttemptsPerInterval:   &attemptsVal,
+			RetryBackoffSec:       &backoffVal,
+			RefreshCloudflarePool: &refreshCFVal,
+			ProbeOnUpdate:         &probeVal,
+			ApplyOnUpdate:         &applyVal,
+		}
+		if *enStr != "" {
+			v, berr := parseBoolStrict("--enabled", *enStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "%v\n", berr)
+				return 2
+			}
+			enabledVal = v
+		}
+		if *refreshCF != "" {
+			v, berr := parseBoolStrict("--refresh-cf", *refreshCF)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "%v\n", berr)
+				return 2
+			}
+			refreshCFVal = v
+		}
+		if *probeStr != "" {
+			v, berr := parseBoolStrict("--probe", *probeStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "%v\n", berr)
+				return 2
+			}
+			probeVal = v
+		}
+		if *applyStr != "" {
+			v, berr := parseBoolStrict("--apply", *applyStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "%v\n", berr)
+				return 2
+			}
+			applyVal = v
+		}
+		if *feedsStr != "__keep__" {
+			feeds := splitCSV(*feedsStr)
+			if feeds == nil {
+				feeds = []string{}
+			}
+			next.CustomFeedURLs = &feeds
+		}
+		if _, err := cli.PatchConfig(ctx, map[string]any{
+			"expectedVersion": snap.ConfigVersion,
+			"ipAutoUpdate":    next,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "ip-update config save error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		updated, err := cli.IPAutoUpdateStatus(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ip-update config saved, but failed to fetch updated status: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(updated)
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown ip-update action: %s (use status|start|stop|run|config|cf-ips)\n", termutil.Sanitize(action))
+		return 2
+	}
+}
+
+func printSpeedTestStatus(st client.SpeedTestScheduleStatus) {
+	fmt.Printf("Running        : %v (enabled=%v)\n", st.Running, st.Enabled)
+	fmt.Printf("Schedule       : interval=%ds applyOnSuccess=%v\n", st.IntervalSec, st.ApplyOnSuccess)
+	fmt.Printf("Telemetry      : runs=%d avg=%.1f KB/s max=%.1f KB/s\n", st.RunCount, st.LastAvgKBps, st.LastMaxKBps)
+	if !st.LastRunAt.IsZero() {
+		fmt.Printf("Last Run       : %s\n", st.LastRunAt.UTC().Format("2006-01-02 15:04:05Z"))
+	}
+	if !st.NextRunAt.IsZero() {
+		fmt.Printf("Next Run       : %s\n", st.NextRunAt.UTC().Format("2006-01-02 15:04:05Z"))
+	}
+	if st.LastError != "" {
+		fmt.Printf("Last Error     : %s\n", termutil.Sanitize(st.LastError))
+	}
+}
+
+func runSpeedTestCommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
+	action := "status"
+	var rest []string
+	if len(args) > 0 {
+		action = strings.ToLower(args[0])
+		rest = args[1:]
+	}
+	switch action {
+	case "status":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected speed-test status arguments: %v\n", rest)
+			return 2
+		}
+		st, err := cli.SpeedTestStatus(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "speed-test status error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(st)
+		} else {
+			printSpeedTestStatus(st)
+		}
+		return 0
+
+	case "start":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected speed-test start arguments: %v\n", rest)
+			return 2
+		}
+		st, err := cli.SpeedTestStart(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "speed-test start error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(st)
+		} else {
+			printSpeedTestStatus(st)
+		}
+		return 0
+
+	case "stop":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected speed-test stop arguments: %v\n", rest)
+			return 2
+		}
+		st, err := cli.SpeedTestStop(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "speed-test stop error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(st)
+		} else {
+			printSpeedTestStatus(st)
+		}
+		return 0
+
+	case "run":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected speed-test run arguments: %v\n", rest)
+			return 2
+		}
+		job, err := cli.SpeedTestRun(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "speed-test run error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		final, err := cli.WaitJob(ctx, job.JobID, func(s client.JobSnapshot) {
+			if !asJSON {
+				fmt.Fprintf(os.Stderr, "[%s] %d/%d %s\n", termutil.Sanitize(s.Phase), s.Done, s.Total, termutil.Sanitize(s.Message))
+			}
+		})
+		if err != nil || final.Status != "completed" {
+			fmt.Fprintf(os.Stderr, "speed-test run failed: %s\n", formatJobFailure(final, err))
+			return 1
+		}
+		if asJSON {
+			if final.Report != nil {
+				printJSON(final.Report)
+			} else {
+				printJSON(final)
+			}
+			return 0
+		}
+		raw, _ := json.Marshal(final.Report)
+		var results []client.RuleProbeResult
+		var appliedEntries int
+		applied := false
+		if json.Unmarshal(raw, &results) != nil {
+			var outcome client.ApplyOutcome
+			if json.Unmarshal(raw, &outcome) == nil && (len(outcome.Results) > 0 || outcome.Action != "") {
+				results = outcome.Results
+				appliedEntries = outcome.EntryCount
+				applied = outcome.HostsCommitted
+			}
+		}
+		if len(results) == 0 {
+			printJSON(final.Report)
+			return 0
+		}
+		var sumKBps, maxKBps float64
+		tested := 0
+		for _, r := range results {
+			if r.SpeedKBps > 0 {
+				sumKBps += r.SpeedKBps
+				tested++
+				if r.SpeedKBps > maxKBps {
+					maxKBps = r.SpeedKBps
+				}
+			}
+			fmt.Printf("  %-24s %-10s %-16s %6.1fms  %8.1f KB/s\n",
+				termutil.Sanitize(r.RuleName),
+				termutil.Sanitize(r.Status),
+				termutil.Sanitize(r.SelectedIP),
+				r.BestLatencyMs,
+				r.SpeedKBps)
+		}
+		avgKBps := 0.0
+		if tested > 0 {
+			avgKBps = sumKBps / float64(tested)
+		}
+		if applied {
+			fmt.Printf("Speed Test Summary: tested=%d avg=%.1f KB/s max=%.1f KB/s (applied=%d entries)\n", tested, avgKBps, maxKBps, appliedEntries)
+		} else {
+			fmt.Printf("Speed Test Summary: tested=%d avg=%.1f KB/s max=%.1f KB/s\n", tested, avgKBps, maxKBps)
+		}
+		return 0
+
+	case "set", "config":
+		fs := flag.NewFlagSet("speed-test set", flag.ContinueOnError)
+		enStr := fs.String("enabled", "", "Enable scheduled speed testing (true|false)")
+		interval := fs.Int("interval", -1, "Speed test interval in seconds (60-86400)")
+		applyStr := fs.String("apply", "", "Apply optimized hosts on success (true|false)")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if fs.NArg() > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected speed-test set arguments: %v\n", fs.Args())
+			return 2
+		}
+		var patch client.SpeedTestSchedulePatch
+		changed := false
+		if *enStr != "" {
+			v, berr := parseBoolStrict("--enabled", *enStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "%v\n", berr)
+				return 2
+			}
+			patch.Enabled = &v
+			changed = true
+		}
+		if *interval != -1 {
+			if *interval < 60 || *interval > 86400 {
+				fmt.Fprintln(os.Stderr, "speed-test set error: --interval must be between 60 and 86400 seconds")
+				return 2
+			}
+			v := *interval
+			patch.IntervalSec = &v
+			changed = true
+		}
+		if *applyStr != "" {
+			v, berr := parseBoolStrict("--apply", *applyStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "%v\n", berr)
+				return 2
+			}
+			patch.ApplyOnSuccess = &v
+			changed = true
+		}
+		if !changed {
+			fmt.Fprintln(os.Stderr, "usage: nhctl speed-test set [--enabled=true|false] [--interval <sec>] [--apply=true|false]")
+			return 2
+		}
+		snap, err := cli.Snapshot(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "speed-test set error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if _, err := cli.PatchConfig(ctx, map[string]any{
+			"expectedVersion":   snap.ConfigVersion,
+			"speedTestSchedule": patch,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "speed-test set save error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		updated, err := cli.SpeedTestStatus(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "speed-test settings saved, but failed to fetch status: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(updated)
+		} else {
+			printSpeedTestStatus(updated)
+		}
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown speed-test action: %s (use status|start|stop|run|set)\n", termutil.Sanitize(action))
+		return 2
+	}
+}
+
+func runCACommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
+	action := "status"
+	var rest []string
+	if len(args) > 0 {
+		action = strings.ToLower(args[0])
+		rest = args[1:]
+	}
+	switch action {
+	case "status":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ca status arguments: %v\n", rest)
+			return 2
+		}
+		snap, err := cli.Snapshot(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ca status error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(snap.CA)
+			return 0
+		}
+		fmt.Printf("Exists : %v (valid=%v, systemTrusted=%v, nssTrusted=%v)\n", snap.CA.Exists, snap.CA.Valid, snap.CA.SystemTrusted, snap.CA.NSSTrusted)
+		if snap.CA.FingerprintSHA256 != "" {
+			fmt.Printf("SHA256 : %s\n", termutil.Sanitize(snap.CA.FingerprintSHA256))
+		}
+		if !snap.CA.NotAfter.IsZero() {
+			fmt.Printf("Expires: %s\n", snap.CA.NotAfter.Format("2006-01-02"))
+		}
+		return 0
+	case "init":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ca init arguments: %v\n", rest)
+			return 2
+		}
+		st, err := cli.CAInit(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ca init error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(st)
+		return 0
+	case "install":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ca install arguments: %v\n", rest)
+			return 2
+		}
+		st, err := cli.CAInstall(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ca install error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(st)
+		return 0
+	case "remove":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ca remove arguments: %v\n", rest)
+			return 2
+		}
+		st, err := cli.CARemove(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ca remove error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(st)
+		return 0
+	case "rotate":
+		fs := flag.NewFlagSet("ca rotate", flag.ContinueOnError)
+		reinstall := fs.Bool("reinstall-trust", true, "Re-install trust store entry after rotating CA")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if fs.NArg() > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ca rotate arguments: %v\n", fs.Args())
+			return 2
+		}
+		st, err := cli.CARotate(ctx, *reinstall)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ca rotate error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(st)
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "unknown ca action: %s (use status|init|install|remove|rotate)\n", termutil.Sanitize(action))
+		return 2
+	}
+}
+
+func runServiceCommand(ctx context.Context, g globalOpts, seen map[string]bool, subArgs []string) int {
+	action := "status"
+	var rest []string
+	if len(subArgs) > 0 {
+		action = strings.ToLower(subArgs[0])
+		rest = subArgs[1:]
+	}
+	if len(rest) > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected service arguments: %v\n", rest)
+		return 2
+	}
+	switch action {
+	case "status":
+		st := coremgr.StatusService(ctx)
+		printJSON(st)
+	case "install":
+		svcDataDir := ""
+		if seen["data-dir"] {
+			svcDataDir = g.dataDir
+		}
+		st, err := coremgr.InstallService(ctx, coremgr.LaunchOptions{CoreBinary: g.coreBin, DataDir: svcDataDir})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "service install error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(st)
+	case "uninstall", "remove":
+		st, err := coremgr.UninstallService(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "service uninstall error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(st)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown service action: %s (use status|install|uninstall)\n", termutil.Sanitize(action))
+		return 2
+	}
+	return 0
+}
+
+func runCoreCommand(ctx context.Context, cli *client.Client, g globalOpts, subArgs []string) int {
+	action := "start"
+	var rest []string
+	if len(subArgs) > 0 {
+		action = strings.ToLower(subArgs[0])
+		rest = subArgs[1:]
+	}
+	if len(rest) > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected core arguments: %v\n", rest)
+		return 2
+	}
+	switch action {
+	case "start":
+		pid, err := coremgr.StartDetached(coremgr.LaunchOptions{CoreBinary: g.coreBin, DataDir: g.dataDir})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "core start error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		fmt.Printf("Started networkhelper-core (PID %d)\n", pid)
+	case "stop":
+		if err := cli.ShutdownCore(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "core stop error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		fmt.Println("Shutdown signal sent to networkhelper-core.")
+	default:
+		fmt.Fprintf(os.Stderr, "unknown core action: %s (use start|stop)\n", termutil.Sanitize(action))
+		return 2
+	}
+	return 0
+}

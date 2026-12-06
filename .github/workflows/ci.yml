@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.x'
+      - name: Check formatting
+        shell: bash
+        run: |
+          unformatted=$(gofmt -s -l .)
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted files:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Go vet
+        run: go vet ./...
+      - name: Go test (race + coverage)
+        run: go test -race -cover -count=1 ./...
+
+  webui-static:
+    name: WebUI Static JS & i18n Parity
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Syntax-check WebUI JavaScript
+        run: |
+          for f in internal/webui/static/*.js; do
+            node --check "$f"
+          done
+      - name: Verify 4-locale WebUI i18n key parity
+        run: |
+          node -e '
+            global.window = {};
+            require("./internal/webui/static/i18n.js");
+            const msgs = global.window.NH_I18N.MESSAGES;
+            const base = Object.keys(msgs["en-US"]).sort();
+            for (const loc of ["zh-CN", "zh-TW", "ja-JP"]) {
+              const keys = Object.keys(msgs[loc]).sort();
+              const missing = base.filter((k) => !keys.includes(k));
+              const extra = keys.filter((k) => !base.includes(k));
+              if (missing.length || extra.length) {
+                console.error(loc, { missing, extra });
+                process.exit(1);
+              }
+            }
+            console.log("WebUI i18n parity OK:", base.length, "keys across 4 locales");
+          '
+      - name: Run WebUI static JS contract tests
+        run: node --test internal/webui/webui_static_test.mjs
+
+  security:
+    name: Security Scan & Static Analysis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.x'
+      - name: Run govulncheck (Linux + Windows build tags)
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
+          govulncheck ./...
+          GOOS=windows GOARCH=amd64 govulncheck ./...
+
+  cross-compile:
+    name: Cross-Compile Matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.x'
+      - name: Cross-OS go vet
+        run: |
+          GOOS=linux   GOARCH=amd64 go vet ./...
+          GOOS=windows GOARCH=amd64 go vet ./...
+          GOOS=darwin  GOARCH=arm64 go vet ./...
+      - name: Build all 6 targets
+        run: make dist
+      - name: Verify checksums
+        run: sha256sum dist/*

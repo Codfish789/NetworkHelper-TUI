@@ -1,0 +1,870 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"net/netip"
+	"os"
+	"strings"
+
+	"github.com/Codfish789/NetworkHelper-TUI/internal/client"
+	"github.com/Codfish789/NetworkHelper-TUI/internal/safefs"
+	"github.com/Codfish789/NetworkHelper-TUI/internal/termutil"
+)
+
+func runStatusCommand(ctx context.Context, cli *client.Client, subArgs []string, asJSON bool) int {
+	if len(subArgs) > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected status arguments: %v\n", subArgs)
+		return 2
+	}
+	snap, err := cli.Snapshot(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "status error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	if asJSON {
+		printJSON(snap)
+		return 0
+	}
+	fmt.Printf("Core     : v%s (%s/%s, mode=%s, protocol v%s)\n",
+		termutil.Sanitize(snap.Info.Version),
+		termutil.Sanitize(snap.Info.OS),
+		termutil.Sanitize(snap.Info.Arch),
+		termutil.Sanitize(snap.Info.Mode),
+		termutil.Sanitize(snap.Info.ProtocolVersion))
+	fmt.Printf("Modes    : hostsOptimize=%v sniGuard=%v (effective=%s)\n",
+		snap.Modes.HostsOptimize, snap.Modes.SNIGuard, termutil.Sanitize(snap.Modes.EffectiveMode))
+	fmt.Printf("Hosts    : %s (mode=%s, entries=%d, writable=%v)\n",
+		termutil.Sanitize(snap.Hosts.Path), termutil.Sanitize(snap.Hosts.Mode), snap.Hosts.EntryCount, snap.Hosts.Writable)
+	restartTag := ""
+	if snap.Proxy.RestartRequired {
+		restartTag = " [restart required]"
+	}
+	fmt.Printf("Proxy    : running=%v listen=%s sni=%s%s\n",
+		snap.Proxy.Running, termutil.Sanitize(snap.Proxy.Listen), termutil.Sanitize(snap.Proxy.SNIMode), restartTag)
+	fmt.Printf("Scheduler: running=%v runs=%d healthChecks=%d\n", snap.Scheduler.Running, snap.Scheduler.RunCount, snap.Scheduler.HealthCount)
+	fmt.Printf("IP Update: running=%v (%d attempts/%ds, spacing=%ds, total=%d)\n",
+		snap.IPAutoUpdate.Running, snap.IPAutoUpdate.AttemptsPerInterval, snap.IPAutoUpdate.IntervalSec, snap.IPAutoUpdate.AttemptSpacingSec, snap.IPAutoUpdate.TotalAttempts)
+	fmt.Printf("SpeedTest: running=%v enabled=%v interval=%ds runs=%d avg=%.1fKB/s max=%.1fKB/s\n",
+		snap.SpeedTestSchedule.Running, snap.SpeedTestSchedule.Enabled, snap.SpeedTestSchedule.IntervalSec,
+		snap.SpeedTestSchedule.RunCount, snap.SpeedTestSchedule.LastAvgKBps, snap.SpeedTestSchedule.LastMaxKBps)
+	if snap.Logging.Level != "" || snap.Logging.RingCap > 0 {
+		fileState := "off"
+		if snap.Logging.FileEnabled {
+			fileState = fmt.Sprintf("on (%s)", termutil.FormatBytes(snap.Logging.FileSize))
+		}
+		fmt.Printf("Logging  : level=%s file=%s ring=%d/%d\n",
+			termutil.Sanitize(snap.Logging.Level), fileState, snap.Logging.RingCount, snap.Logging.RingCap)
+	}
+	fmt.Printf("Subs     : %d configured\n", len(snap.Subscriptions))
+	return 0
+}
+
+func runModeCommand(ctx context.Context, cli *client.Client, subArgs []string, asJSON bool) int {
+	snap, err := cli.Snapshot(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mode error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	if len(subArgs) == 0 {
+		if asJSON {
+			printJSON(snap.Modes)
+		} else {
+			fmt.Printf("Effective Mode : %s\nHosts Optimize : %v\nSNI Guard      : %v\nProxy SNI Mode : %s\n",
+				termutil.Sanitize(snap.Modes.EffectiveMode), snap.Modes.HostsOptimize, snap.Modes.SNIGuard, termutil.Sanitize(snap.Proxy.SNIMode))
+		}
+		return 0
+	}
+	mfs := flag.NewFlagSet("mode", flag.ContinueOnError)
+	hoStr := mfs.String("hosts-optimize", "", "enable/disable Hosts Optimize (true|false)")
+	sgStr := mfs.String("sni-guard", "", "enable/disable SNI Guard (true|false)")
+	sniModeStr := mfs.String("proxy-sni-mode", "", "Proxy SNI mode (auto|real|random|empty)")
+	if err := mfs.Parse(subArgs); err != nil {
+		return 2
+	}
+	if mfs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected mode arguments: %v\n", mfs.Args())
+		return 2
+	}
+	patch := map[string]any{"expectedVersion": snap.ConfigVersion}
+	if *hoStr != "" {
+		v, berr := parseBoolStrict("--hosts-optimize", *hoStr)
+		if berr != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", berr)
+			return 2
+		}
+		patch["hostsOptimize"] = v
+	}
+	if *sgStr != "" {
+		v, berr := parseBoolStrict("--sni-guard", *sgStr)
+		if berr != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", berr)
+			return 2
+		}
+		patch["sniGuard"] = v
+	}
+	if *sniModeStr != "" {
+		m := strings.ToLower(strings.TrimSpace(*sniModeStr))
+		if !isValidProxySNIMode(m) {
+			fmt.Fprintf(os.Stderr, "invalid --proxy-sni-mode %q (use auto|real|random|empty)\n", *sniModeStr)
+			return 2
+		}
+		patch["proxySniMode"] = m
+	}
+	if len(patch) == 1 {
+		fmt.Fprintln(os.Stderr, "specify --hosts-optimize=true|false, --sni-guard=true|false, and/or --proxy-sni-mode=auto|real|random|empty")
+		return 2
+	}
+	if _, err := cli.PatchConfig(ctx, patch); err != nil {
+		fmt.Fprintf(os.Stderr, "mode update error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	updated, err := cli.Snapshot(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mode saved, but failed to fetch updated snapshot: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	if asJSON {
+		printJSON(map[string]any{
+			"modes":           updated.Modes,
+			"proxySniMode":    updated.Proxy.SNIMode,
+			"restartRequired": updated.Proxy.RestartRequired,
+		})
+	} else {
+		fmt.Printf("Updated Modes -> effective=%s (hostsOptimize=%v, sniGuard=%v, proxySniMode=%s)\n",
+			termutil.Sanitize(updated.Modes.EffectiveMode), updated.Modes.HostsOptimize, updated.Modes.SNIGuard, termutil.Sanitize(updated.Proxy.SNIMode))
+		if updated.Proxy.RestartRequired {
+			fmt.Println("Notice: Proxy restart required (`nhctl proxy restart`) for the new SNI mode to take effect.")
+		}
+	}
+	return 0
+}
+
+func runDoctorCommand(ctx context.Context, cli *client.Client, subArgs []string, asJSON bool) int {
+	if len(subArgs) > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected doctor arguments: %v\n", subArgs)
+		return 2
+	}
+	rep, err := cli.Doctor(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "doctor error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	if asJSON {
+		printJSON(rep)
+	} else {
+		for _, it := range rep.Items {
+			fmt.Printf("[%-4s] %-22s %s\n", strings.ToUpper(termutil.Sanitize(it.Status)), termutil.Sanitize(it.Name), termutil.Sanitize(it.Detail))
+			if it.Hint != "" {
+				fmt.Printf("       -> %s\n", termutil.Sanitize(it.Hint))
+			}
+		}
+	}
+	if rep.Problems > 0 {
+		return 1
+	}
+	return 0
+}
+
+func runHealthCommand(ctx context.Context, cli *client.Client, subArgs []string, asJSON bool) int {
+	if len(subArgs) > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected health arguments: %v\n", subArgs)
+		return 2
+	}
+	job, err := cli.StartHealthCheck(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "health error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	final, err := cli.WaitJob(ctx, job.JobID, func(s client.JobSnapshot) {
+		if !asJSON {
+			fmt.Fprintf(os.Stderr, "[%s] %d/%d %s\n", termutil.Sanitize(s.Phase), s.Done, s.Total, termutil.Sanitize(s.Message))
+		}
+	})
+	if err != nil || final.Status != "completed" {
+		fmt.Fprintf(os.Stderr, "health failed: %s\n", formatJobFailure(final, err))
+		return 1
+	}
+	if asJSON {
+		printJSON(final.Report)
+	}
+	raw, _ := json.Marshal(final.Report)
+	var rep client.HealthReport
+	_ = json.Unmarshal(raw, &rep)
+	if !asJSON {
+		fmt.Printf("Health: %d/%d healthy\n", rep.Healthy, rep.Total)
+		for _, it := range rep.Items {
+			st := "OK"
+			if !it.Healthy {
+				st = "BAD"
+			}
+			fmt.Printf("  [%-3s] %-34s %-16s %6.1fms %s\n", st, termutil.Sanitize(it.Domain), termutil.Sanitize(it.IP), it.LatencyMs, termutil.Sanitize(it.Error))
+		}
+	}
+	if rep.Unhealthy > 0 {
+		return 1
+	}
+	return 0
+}
+
+func isValidLogLevel(lvl string) bool {
+	switch strings.ToLower(strings.TrimSpace(lvl)) {
+	case "debug", "info", "warn", "error":
+		return true
+	default:
+		return false
+	}
+}
+
+func logLevelRank(lvl string) int {
+	switch strings.ToLower(strings.TrimSpace(lvl)) {
+	case "debug":
+		return 0
+	case "info":
+		return 1
+	case "warn":
+		return 2
+	case "error":
+		return 3
+	default:
+		return 1
+	}
+}
+
+func formatLogLine(l client.LogEntry, showFields bool) string {
+	ts := "-"
+	if !l.Timestamp.IsZero() {
+		ts = l.Timestamp.Format("2006-01-02 15:04:05")
+	}
+	line := fmt.Sprintf("%s [%-5s] %s: %s",
+		ts,
+		strings.ToUpper(termutil.Sanitize(l.Level)),
+		termutil.Sanitize(l.Component),
+		termutil.Sanitize(l.Message))
+	if showFields && len(l.Fields) > 0 {
+		if formatted := termutil.FormatFields(l.Fields); formatted != "" {
+			line += "  " + formatted
+		}
+	}
+	return line
+}
+
+func matchesLogFilter(l client.LogEntry, exactLevel, minLevel, component, search string) bool {
+	if exactLevel != "" && !strings.EqualFold(l.Level, exactLevel) {
+		return false
+	}
+	if minLevel != "" && logLevelRank(l.Level) < logLevelRank(minLevel) {
+		return false
+	}
+	if component != "" && !strings.EqualFold(l.Component, component) {
+		return false
+	}
+	if search != "" {
+		q := strings.ToLower(search)
+		if !strings.Contains(strings.ToLower(l.Message), q) &&
+			!strings.Contains(strings.ToLower(l.Component), q) &&
+			!strings.Contains(strings.ToLower(l.Level), q) &&
+			!strings.Contains(strings.ToLower(termutil.FormatFields(l.Fields)), q) {
+			return false
+		}
+	}
+	return true
+}
+
+func runLogsCommand(ctx context.Context, cli *client.Client, subArgs []string, asJSON bool) int {
+	if len(subArgs) > 0 && !strings.HasPrefix(subArgs[0], "-") {
+		action := strings.ToLower(strings.TrimSpace(subArgs[0]))
+		rest := subArgs[1:]
+		switch action {
+		case "status":
+			if len(rest) > 0 {
+				fmt.Fprintf(os.Stderr, "unexpected logs status arguments: %v\n", rest)
+				return 2
+			}
+			snap, err := cli.Snapshot(ctx)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "logs status error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
+			}
+			if asJSON {
+				printJSON(snap.Logging)
+				return 0
+			}
+			st := snap.Logging
+			lvl := st.Level
+			if lvl == "" {
+				lvl = "info"
+			}
+			fmt.Printf("Level       : %s\n", termutil.Sanitize(lvl))
+			if st.FileEnabled {
+				pathPart := termutil.Sanitize(st.FilePath)
+				if pathPart == "" {
+					pathPart = "(default)"
+				}
+				fmt.Printf("File Logging: enabled (%s, %s, max %d MB x %d backups)\n",
+					pathPart, termutil.FormatBytes(st.FileSize), st.MaxFileMB, st.MaxBackups)
+			} else {
+				if st.FilePath != "" {
+					fmt.Printf("File Logging: disabled (%s)\n", termutil.Sanitize(st.FilePath))
+				} else {
+					fmt.Println("File Logging: disabled")
+				}
+			}
+			fmt.Printf("Ring Buffer : %d / %d (total logged: %d)\n", st.RingCount, st.RingCap, st.TotalLogged)
+			if len(st.Components) > 0 {
+				cleanComps := make([]string, 0, len(st.Components))
+				for _, c := range st.Components {
+					if sc := termutil.Sanitize(c); sc != "" {
+						cleanComps = append(cleanComps, sc)
+					}
+				}
+				if len(cleanComps) > 0 {
+					fmt.Printf("Components  : %s\n", strings.Join(cleanComps, ", "))
+				}
+			}
+			if st.LastError != "" {
+				fmt.Printf("Last Error  : %s\n", termutil.Sanitize(st.LastError))
+			}
+			return 0
+
+		case "level":
+			if len(rest) != 1 {
+				fmt.Fprintln(os.Stderr, "usage: nhctl logs level <debug|info|warn|error>")
+				return 2
+			}
+			lvl := strings.ToLower(strings.TrimSpace(rest[0]))
+			if !isValidLogLevel(lvl) {
+				fmt.Fprintf(os.Stderr, "invalid log level %q (use debug|info|warn|error)\n", termutil.Sanitize(rest[0]))
+				return 2
+			}
+			snap, err := cli.Snapshot(ctx)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "logs level error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
+			}
+			if _, err := cli.PatchConfig(ctx, map[string]any{
+				"expectedVersion": snap.ConfigVersion,
+				"logLevel":        lvl,
+			}); err != nil {
+				fmt.Fprintf(os.Stderr, "logs level update error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
+			}
+			updated, uerr := cli.Snapshot(ctx)
+			if asJSON {
+				if uerr == nil {
+					printJSON(updated.Logging)
+				} else {
+					printJSON(map[string]any{"level": lvl})
+				}
+				return 0
+			}
+			eff := lvl
+			if uerr == nil && updated.Logging.Level != "" {
+				eff = updated.Logging.Level
+			}
+			fmt.Printf("Core log level updated to %s\n", termutil.Sanitize(eff))
+			return 0
+
+		case "file":
+			if len(rest) != 1 {
+				fmt.Fprintln(os.Stderr, "usage: nhctl logs file <on|off>")
+				return 2
+			}
+			enabled, berr := parseBoolStrict("logs file", rest[0])
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "usage: nhctl logs file <on|off> (%v)\n", berr)
+				return 2
+			}
+			snap, err := cli.Snapshot(ctx)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "logs file error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
+			}
+			if _, err := cli.PatchConfig(ctx, map[string]any{
+				"expectedVersion": snap.ConfigVersion,
+				"logFileEnabled":  enabled,
+			}); err != nil {
+				fmt.Fprintf(os.Stderr, "logs file update error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
+			}
+			updated, uerr := cli.Snapshot(ctx)
+			if asJSON {
+				if uerr == nil {
+					printJSON(updated.Logging)
+				} else {
+					printJSON(map[string]any{"fileEnabled": enabled})
+				}
+				return 0
+			}
+			if uerr == nil && updated.Logging.FilePath != "" {
+				fmt.Printf("Core file logging updated: enabled=%v (%s, %s)\n",
+					enabled, termutil.Sanitize(updated.Logging.FilePath), termutil.FormatBytes(updated.Logging.FileSize))
+			} else {
+				fmt.Printf("Core file logging updated: enabled=%v\n", enabled)
+			}
+			return 0
+
+		case "clear":
+			if len(rest) > 0 {
+				fmt.Fprintf(os.Stderr, "unexpected logs clear arguments: %v\n", rest)
+				return 2
+			}
+			if err := cli.ClearLogs(ctx); err != nil {
+				fmt.Fprintf(os.Stderr, "logs clear error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
+			}
+			if asJSON {
+				printJSON(map[string]any{"cleared": true})
+			} else {
+				fmt.Println("Cleared in-memory Core log buffer.")
+			}
+			return 0
+
+		default:
+			fmt.Fprintf(os.Stderr, "unknown logs action: %s (use status|level|file|clear or --level/--min-level/--component/--search/--limit/--fields/--follow)\n", termutil.Sanitize(action))
+			return 2
+		}
+	}
+
+	lfs := flag.NewFlagSet("logs", flag.ContinueOnError)
+	level := lfs.String("level", "", "Exact log level filter (debug|info|warn|error)")
+	minLevel := lfs.String("min-level", "", "Minimum log severity filter (debug|info|warn|error)")
+	component := lfs.String("component", "", "Filter logs by Core component name")
+	search := lfs.String("search", "", "Substring search across message, component, and structured fields")
+	limit := lfs.Int("limit", 100, "Maximum log entries to return (0-2000)")
+	showFields := lfs.Bool("fields", true, "Render structured key=value fields alongside log entries")
+	var follow bool
+	lfs.BoolVar(&follow, "follow", false, "Stream live log entries via SSE until interrupted")
+	lfs.BoolVar(&follow, "f", false, "Shorthand for --follow")
+	if err := lfs.Parse(subArgs); err != nil {
+		return 2
+	}
+	if lfs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected logs arguments: %v\n", lfs.Args())
+		return 2
+	}
+	lvl := strings.ToLower(strings.TrimSpace(*level))
+	if lvl != "" && !isValidLogLevel(lvl) {
+		fmt.Fprintf(os.Stderr, "invalid --level %q (use debug|info|warn|error)\n", termutil.Sanitize(*level))
+		return 2
+	}
+	minLvl := strings.ToLower(strings.TrimSpace(*minLevel))
+	if minLvl != "" && !isValidLogLevel(minLvl) {
+		fmt.Fprintf(os.Stderr, "invalid --min-level %q (use debug|info|warn|error)\n", termutil.Sanitize(*minLevel))
+		return 2
+	}
+	if *limit < 0 || *limit > 2000 {
+		fmt.Fprintln(os.Stderr, "logs error: --limit must be between 0 and 2000")
+		return 2
+	}
+
+	comp := strings.TrimSpace(*component)
+	q := strings.TrimSpace(*search)
+
+	var entries []client.LogEntry
+	var lastSeq int64
+	var knownInstanceID string
+	if follow {
+		if snap, serr := cli.Snapshot(ctx); serr == nil {
+			knownInstanceID = strings.TrimSpace(snap.Info.InstanceID)
+		}
+	}
+	if *limit > 0 || !follow {
+		var err error
+		entries, err = cli.LogsWithQuery(ctx, client.LogsQuery{
+			Level:     lvl,
+			MinLevel:  minLvl,
+			Component: comp,
+			Query:     q,
+			Limit:     *limit,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "logs error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		for _, e := range entries {
+			if e.Seq > lastSeq {
+				lastSeq = e.Seq
+			}
+		}
+		if follow && lastSeq == 0 && (lvl != "" || minLvl != "" || comp != "" || q != "") {
+			// Anchor catch-up seq to Core's current log head when the initial filtered query matched nothing,
+			// so entries emitted between the initial query and SSE subscribe are not dropped.
+			if head, herr := cli.LogsWithQuery(ctx, client.LogsQuery{Limit: 1}); herr == nil {
+				for _, e := range head {
+					if e.Seq > lastSeq {
+						lastSeq = e.Seq
+					}
+				}
+			}
+		}
+	}
+
+	if !follow {
+		if asJSON {
+			if entries == nil {
+				entries = []client.LogEntry{}
+			}
+			printJSON(entries)
+			return 0
+		}
+		if len(entries) == 0 {
+			fmt.Println("No log entries available.")
+			return 0
+		}
+		for _, l := range entries {
+			fmt.Println(formatLogLine(l, *showFields))
+		}
+		return 0
+	}
+
+	// Stream mode (--follow / -f)
+	for _, l := range entries {
+		if asJSON {
+			_ = json.NewEncoder(os.Stdout).Encode(l)
+		} else {
+			fmt.Println(formatLogLine(l, *showFields))
+		}
+	}
+	err := cli.StreamLogEventsWithInstance(ctx, lastSeq, knownInstanceID, func(l client.LogEntry) {
+		if !matchesLogFilter(l, lvl, minLvl, comp, q) {
+			return
+		}
+		if asJSON {
+			_ = json.NewEncoder(os.Stdout).Encode(l)
+		} else {
+			fmt.Println(formatLogLine(l, *showFields))
+		}
+	})
+	if err != nil && ctx.Err() == nil {
+		fmt.Fprintf(os.Stderr, "logs follow error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	return 0
+}
+
+func runSupportBundleCommand(ctx context.Context, cli *client.Client, subArgs []string) int {
+	if len(subArgs) > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected support-bundle arguments: %v\n", subArgs)
+		return 2
+	}
+	bundle, err := cli.SupportBundle(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "support-bundle error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	printJSON(bundle)
+	return 0
+}
+
+func runProbeOrApplyCommand(ctx context.Context, cli *client.Client, isApply bool, subArgs []string, asJSON bool) int {
+	cmdName := "probe"
+	defaultFresh := true
+	if isApply {
+		cmdName = "apply"
+		defaultFresh = false
+	}
+	pfs := flag.NewFlagSet(cmdName, flag.ContinueOnError)
+	fresh := pfs.Bool("fresh", defaultFresh, "Bypass reuse window and run fresh probe measurements")
+	withSpeed := pfs.Bool("speed", false, "Include HTTP download speed measurement")
+	reordered := reorderBoolFlagsFirst(subArgs, map[string]bool{"fresh": true, "speed": true})
+	if err := pfs.Parse(reordered); err != nil {
+		return 2
+	}
+	ruleIDs, rerr := parsePositionalRuleIDs(cmdName, pfs.Args())
+	if rerr != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", rerr)
+		return 2
+	}
+	var job client.JobSnapshot
+	var err error
+	if isApply {
+		job, err = cli.StartApply(ctx, ruleIDs, *fresh, *withSpeed)
+	} else {
+		job, err = cli.StartProbe(ctx, ruleIDs, *fresh, *withSpeed)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%s error: %s\n", cmdName, termutil.Sanitize(err.Error()))
+		return 1
+	}
+	final, err := cli.WaitJob(ctx, job.JobID, func(s client.JobSnapshot) {
+		if !asJSON {
+			fmt.Fprintf(os.Stderr, "[%s] %d/%d %s\n", termutil.Sanitize(s.Phase), s.Done, s.Total, termutil.Sanitize(s.Message))
+		}
+	})
+	if err != nil || final.Status != "completed" {
+		fmt.Fprintf(os.Stderr, "%s failed: %s\n", cmdName, formatJobFailure(final, err))
+		return 1
+	}
+	printJSON(final.Report)
+	return 0
+}
+
+func runRestoreCommand(ctx context.Context, cli *client.Client, subArgs []string) int {
+	rfs := flag.NewFlagSet("restore", flag.ContinueOnError)
+	fromBackupFlag := rfs.Bool("from-backup", false, "Restore hosts file from original backup")
+	if err := rfs.Parse(subArgs); err != nil {
+		return 2
+	}
+	fromBackup := *fromBackupFlag
+	if rfs.NArg() == 1 && strings.EqualFold(rfs.Arg(0), "backup") {
+		fromBackup = true
+	} else if rfs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected restore arguments: %v\n", rfs.Args())
+		return 2
+	}
+	out, err := cli.RestoreHosts(ctx, fromBackup)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "restore error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	printJSON(out)
+	return 0
+}
+
+func appendHostsRawLine(existing, ip, domain string) string {
+	lineSep := "\n"
+	if strings.Contains(existing, "\r\n") {
+		lineSep = "\r\n"
+	}
+	var b strings.Builder
+	b.WriteString(existing)
+	if existing != "" && !strings.HasSuffix(existing, "\n") {
+		b.WriteString(lineSep)
+	}
+	b.WriteString(ip)
+	b.WriteByte(' ')
+	b.WriteString(domain)
+	b.WriteString(lineSep)
+	return b.String()
+}
+
+func runHostsCommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
+	action := "status"
+	var rest []string
+	if len(args) > 0 {
+		action = strings.ToLower(args[0])
+		rest = args[1:]
+	}
+	switch action {
+	case "status":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected hosts status arguments: %v\n", rest)
+			return 2
+		}
+		snap, err := cli.Snapshot(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "hosts status error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(snap.Hosts)
+			return 0
+		}
+		fmt.Printf("Path     : %s\nWritable : %v\nMode     : %s\nDigest   : %s\nEntries  : %d\n",
+			termutil.Sanitize(snap.Hosts.Path), snap.Hosts.Writable, termutil.Sanitize(snap.Hosts.Mode),
+			termutil.Sanitize(snap.Hosts.Digest), snap.Hosts.EntryCount)
+		return 0
+
+	case "raw":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected hosts raw arguments: %v\n", rest)
+			return 2
+		}
+		doc, err := cli.HostsRaw(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "hosts raw error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(doc)
+			return 0
+		}
+		_, _ = os.Stdout.WriteString(doc.Content)
+		return 0
+
+	case "set-raw":
+		fs := flag.NewFlagSet("hosts set-raw", flag.ContinueOnError)
+		filePath := fs.String("file", "", "Local file path containing raw hosts content (required)")
+		expectedDigest := fs.String("expected-digest", "", "Optional expected SHA-256 hosts digest for optimistic concurrency")
+		createBackup := fs.Bool("backup", true, "Create automatic hosts backup before writing")
+		flushDNS := fs.Bool("flush-dns", true, "Flush OS DNS cache after writing")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if fs.NArg() > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected hosts set-raw arguments: %v\n", fs.Args())
+			return 2
+		}
+		fp := strings.TrimSpace(*filePath)
+		if fp == "" {
+			fmt.Fprintln(os.Stderr, "usage: nhctl hosts set-raw --file <path> [--expected-digest <hex>] [--backup=true] [--flush-dns=true]")
+			return 2
+		}
+		raw, rerr := safefs.ReadBoundedRegularFile(fp, maxHostsRawFileBytes)
+		if rerr != nil {
+			fmt.Fprintf(os.Stderr, "hosts set-raw read error: %s\n", termutil.Sanitize(rerr.Error()))
+			return 1
+		}
+		digest := strings.TrimSpace(*expectedDigest)
+		if digest == "" {
+			doc, derr := cli.HostsRaw(ctx)
+			if derr != nil {
+				fmt.Fprintf(os.Stderr, "hosts set-raw digest fetch error: %s\n", termutil.Sanitize(derr.Error()))
+				return 1
+			}
+			digest = strings.TrimSpace(doc.Digest)
+		}
+		backupVal := *createBackup
+		flushVal := *flushDNS
+		out, err := cli.WriteHostsRaw(ctx, client.HostsRawWriteRequest{
+			Content:        string(raw),
+			ExpectedDigest: digest,
+			CreateBackup:   &backupVal,
+			FlushDNS:       &flushVal,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "hosts set-raw error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(out)
+		} else {
+			fmt.Printf("Saved raw hosts (%d B, entries=%d, DNS flush=%s)\n", len(raw), out.EntryCount, termutil.Sanitize(out.Flush.Status))
+		}
+		return 0
+
+	case "add":
+		if len(rest) != 2 {
+			fmt.Fprintln(os.Stderr, "usage: nhctl hosts add <ip> <domain>")
+			return 2
+		}
+		ipStr := strings.TrimSpace(rest[0])
+		domain := strings.TrimSpace(rest[1])
+		addr, perr := netip.ParseAddr(ipStr)
+		if perr != nil {
+			fmt.Fprintf(os.Stderr, "invalid IP address %q\n", termutil.Sanitize(ipStr))
+			return 2
+		}
+		if !client.IsValidHostsHostname(domain) {
+			fmt.Fprintf(os.Stderr, "invalid domain %q\n", termutil.Sanitize(domain))
+			return 2
+		}
+		doc, err := cli.HostsRaw(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "hosts add read error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		nextContent := appendHostsRawLine(doc.Content, addr.String(), domain)
+		backupVal := true
+		flushVal := true
+		out, err := cli.WriteHostsRaw(ctx, client.HostsRawWriteRequest{
+			Content:        nextContent,
+			ExpectedDigest: doc.Digest,
+			CreateBackup:   &backupVal,
+			FlushDNS:       &flushVal,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "hosts add write error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(out)
+		} else {
+			fmt.Printf("Added manual hosts entry: %s %s (DNS flush=%s)\n", termutil.Sanitize(addr.String()), termutil.Sanitize(domain), termutil.Sanitize(out.Flush.Status))
+		}
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown hosts action: %s (use status|raw|set-raw|add)\n", termutil.Sanitize(action))
+		return 2
+	}
+}
+
+func runBackupsCommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
+	action := "list"
+	var rest []string
+	if len(args) > 0 {
+		action = strings.ToLower(args[0])
+		rest = args[1:]
+	}
+	switch action {
+	case "list", "ls":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected backups list arguments: %v\n", rest)
+			return 2
+		}
+		list, err := cli.HostsBackups(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "backups list error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(list)
+			return 0
+		}
+		if len(list) == 0 {
+			fmt.Println("No hosts backups available.")
+			return 0
+		}
+		for _, b := range list {
+			fmt.Printf("%-28s  %6d B  %s\n", termutil.Sanitize(b.ID), b.SizeBytes, b.CreatedAt.Format("2006-01-02 15:04:05"))
+		}
+		return 0
+	case "restore":
+		if len(rest) != 1 {
+			fmt.Fprintln(os.Stderr, "usage: nhctl backups restore <backupId>")
+			return 2
+		}
+		out, err := cli.RestoreBackupByID(ctx, rest[0])
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "backups restore error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(out)
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "unknown backups action: %s (use list|restore)\n", termutil.Sanitize(action))
+		return 2
+	}
+}
+
+func runAuditCommand(ctx context.Context, cli *client.Client, subArgs []string, asJSON bool) int {
+	afs := flag.NewFlagSet("audit", flag.ContinueOnError)
+	limit := afs.Int("limit", 50, "Maximum number of audit records to return")
+	if err := afs.Parse(subArgs); err != nil {
+		return 2
+	}
+	if afs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected audit arguments: %v\n", afs.Args())
+		return 2
+	}
+	if *limit < 0 {
+		fmt.Fprintln(os.Stderr, "audit error: --limit must be >= 0")
+		return 2
+	}
+	entries, err := cli.AuditLogs(ctx, *limit)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "audit error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	if asJSON {
+		printJSON(entries)
+		return 0
+	}
+	if len(entries) == 0 {
+		fmt.Println("No audit entries recorded.")
+		return 0
+	}
+	for _, e := range entries {
+		fmt.Printf("%s [%-8s] %-16s actor=%-8s %s\n",
+			e.Timestamp.Format("2006-01-02 15:04:05"),
+			termutil.Sanitize(e.Outcome),
+			termutil.Sanitize(e.Action),
+			termutil.Sanitize(e.Actor),
+			termutil.Sanitize(e.Detail))
+	}
+	return 0
+}

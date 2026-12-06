@@ -1,0 +1,762 @@
+(() => {
+  const W = window.NH_WEBUI;
+  const { DEFAULT_WEBUI_CFG, state, $, t, token, esc, isValidTimestamp, formatTimestamp, downloadFile, asArray, fmtSpeed, fmtBytes, formatLogFields, toast, api, hydrateLogs, loadSnapshot, clearSessionState, markDirtyOnInput } = W;
+
+  const CDN_PROVIDERS = [
+    { id: "cloudflare", name: "Cloudflare", placeholder: "e.g. 104.16.0.1, 172.64.0.1" },
+    { id: "fastly", name: "Fastly", placeholder: "e.g. 151.101.1.69, 199.232.69.194" },
+    { id: "cloudfront", name: "AWS CloudFront", placeholder: "e.g. 13.224.2.1, 18.64.1.1" },
+    { id: "akamai", name: "Akamai", placeholder: "e.g. 23.32.0.1, 104.64.0.1" },
+    { id: "gcore", name: "Gcore", placeholder: "e.g. 92.223.97.1, 5.188.184.1" },
+    { id: "bunny", name: "Bunny CDN", placeholder: "e.g. 185.152.64.1, 185.172.148.1" },
+  ];
+
+  function renderProxyView(root) {
+    const snapshot = state.snapshot;
+    const p = snapshot.proxy;
+    const ca = snapshot.ca;
+    const redir = snapshot.redirect || { supported: false, installed: false };
+    const cf = snapshot.cloudflare || { enabled: false, poolSize: 0, customIps: [], providers: [] };
+    const caExp = isValidTimestamp(ca.notAfter) ? ` · ${t("ca_expires", { date: String(ca.notAfter).slice(0, 10) })}` : "";
+    const curSni = snapshot.config?.proxy?.sniMode || p.sniMode || "auto";
+    const stopLocked = Boolean(snapshot.modes?.sniGuard && p.running);
+
+    const providerMap = new Map(asArray(cf.providers).map((item) => [String(item.id || "").toLowerCase(), item]));
+    const cfgCdnMap = (snapshot.config?.probe?.cdnCustomIPs && typeof snapshot.config.probe.cdnCustomIPs === "object")
+      ? snapshot.config.probe.cdnCustomIPs
+      : {};
+    const activeProviderId = CDN_PROVIDERS.some((item) => item.id === state.cdnProviderTab)
+      ? state.cdnProviderTab
+      : "cloudflare";
+    const activeMeta = CDN_PROVIDERS.find((item) => item.id === activeProviderId) || CDN_PROVIDERS[0];
+    const providerCustomIPs = (provId) => {
+      const st = providerMap.get(provId);
+      if (st && Array.isArray(st.customIps)) return st.customIps;
+      if (provId === "cloudflare") return asArray(cf.customIps);
+      return asArray(cfgCdnMap[provId]);
+    };
+    const activeStatus = providerMap.get(activeProviderId);
+    const activePoolSize = activeStatus
+      ? (activeStatus.poolSize || 0)
+      : (activeProviderId === "cloudflare" ? (cf.poolSize || 0) : 0);
+    const activeOrigin = activeStatus?.origin || (activeProviderId === "cloudflare" ? cf.origin : "") || "builtin";
+    const activeSource = activeStatus?.source || (activeProviderId === "cloudflare" ? cf.source : "") || "";
+    const activeUpdatedAt = activeStatus?.updatedAt || (activeProviderId === "cloudflare" ? cf.updatedAt : "");
+    const activeLastError = activeStatus?.lastError || (activeProviderId === "cloudflare" ? cf.lastError : "") || "";
+    const originCls = activeOrigin === "remote" ? "ok" : activeOrigin === "cache" ? "warn" : "";
+    const activeCustomIPs = providerCustomIPs(activeProviderId);
+    const cdnTabsHtml = CDN_PROVIDERS.map((prov) => {
+      const count = providerCustomIPs(prov.id).length;
+      const isActive = prov.id === activeProviderId;
+      return `<button class="btn btn-sm ${isActive ? "btn-primary" : ""}" role="tab" aria-selected="${isActive ? "true" : "false"}" data-cdn-tab="${esc(prov.id)}">${esc(prov.name)}${count ? ` (${esc(count)})` : ""}</button>`;
+    }).join("");
+
+    root.innerHTML = `
+      <div class="grid-kpi">
+        <div class="card">
+          <h3>${esc(t("proxy_title"))}</h3>
+          <p style="margin:8px 0;color:var(--muted)">${esc(t("th_status"))}: <strong>${esc(p.running ? t("status_running") : t("status_stopped"))}</strong> · <code>${esc(p.listen)}</code> · SNI: <strong>${esc(curSni)}</strong></p>
+          <p style="margin-bottom:10px;color:var(--muted)">HTTPS: ${esc(p.httpsRequests)} · Tunneled: ${esc(p.tunneledConns)} · Cert LRU: ${esc(p.certCacheSize)}</p>
+          ${p.restartRequired ? `<div class="badge warn" style="display:block;margin-bottom:10px;border-radius:8px;padding:8px">${esc(t("proxy_restart_required"))}</div>` : ""}
+          <div class="toolbar" style="margin-bottom:10px">
+            <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted)">
+              <span>${esc(t("proxy_sni_mode"))}:</span>
+              <select id="selProxySniMode" aria-label="${esc(t("proxy_sni_mode"))}">
+                <option value="auto" ${curSni === "auto" ? "selected" : ""}>auto</option>
+                <option value="real" ${curSni === "real" ? "selected" : ""}>real</option>
+                <option value="random" ${curSni === "random" ? "selected" : ""}>random</option>
+                <option value="empty" ${curSni === "empty" ? "selected" : ""}>empty</option>
+              </select>
+            </label>
+            <button class="btn btn-sm" id="btnSaveSniMode">${esc(t("proxy_sni_save"))}</button>
+          </div>
+          <div class="toolbar" style="margin-bottom:${stopLocked ? "8px" : "0"}">
+            <button class="btn btn-primary" id="pStart">${esc(t("proxy_start"))}</button>
+            <button class="btn btn-danger" id="pStop" ${stopLocked ? `disabled title="${esc(t("proxy_stop_locked_hint"))}"` : ""}>${esc(t("proxy_stop"))}</button>
+            <button class="btn" id="pRestart">${esc(t("proxy_restart"))}</button>
+          </div>
+          ${stopLocked ? `<div style="font-size:12px;color:var(--warn)" id="pStopLockedHint">${esc(t("proxy_stop_locked_hint"))}</div>` : ""}
+        </div>
+        <div class="card">
+          <h3>${esc(t("ca_title"))}</h3>
+          <p style="margin:8px 0;color:var(--muted)">Exists: <strong>${esc(ca.exists)}</strong> · Trusted: <strong>${esc(ca.systemTrusted)}</strong>${esc(caExp)}</p>
+          <p style="margin-bottom:12px;color:var(--muted);font-size:12px">${esc(ca.systemTrustDetail || ca.error || ca.certPath)}</p>
+          <div class="toolbar" style="flex-wrap:wrap;gap:8px;margin-bottom:0">
+            <button class="btn" id="caInit">${esc(t("ca_init"))}</button>
+            <button class="btn btn-primary" id="caInstall">${esc(t("ca_install"))}</button>
+            <button class="btn" id="caRotate">${esc(t("ca_rotate"))}</button>
+            <button class="btn btn-danger" id="caRemove">${esc(t("ca_remove"))}</button>
+          </div>
+        </div>
+        <div class="card">
+          <h3 id="cdnProviderHeading">${esc(t("cdn_provider_heading", { provider: activeMeta.name }))}</h3>
+          <div class="toolbar" style="gap:6px;margin:8px 0 10px" role="tablist" aria-label="${esc(t("cdn_tabs_label"))}">${cdnTabsHtml}</div>
+          <p style="margin:0 0 6px;color:var(--muted);display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span>Pool: <strong>${esc(activePoolSize)}</strong></span>
+            <span class="badge ${originCls}" id="cdnOriginBadge">${esc(activeOrigin)}</span>
+            ${isValidTimestamp(activeUpdatedAt) ? `<span style="font-size:12px" id="cdnUpdatedAt">${esc(t("cdn_updated_label"))}: ${esc(formatTimestamp(activeUpdatedAt))}</span>` : ""}
+          </p>
+          <p style="margin:0 0 8px;color:var(--muted);font-size:12px;word-break:break-all">${esc(t("cdn_source_label"))}: <code id="cdnSourceUrl">${esc(activeSource || t("cdn_origin_builtin"))}</code></p>
+          ${activeLastError ? `<p style="margin-bottom:10px;color:var(--danger);font-size:12px" id="cdnLastError">${esc(activeLastError)}</p>` : ""}
+          <label style="display:flex;flex-direction:column;gap:4px;margin-bottom:10px">
+            <span style="font-size:12px;color:var(--muted)">${esc(t("cdn_custom_ips_label", { provider: activeMeta.name }))}</span>
+            <input id="cfCustomIPs" value="${esc(activeCustomIPs.join(", "))}" placeholder="${esc(activeMeta.placeholder)}" />
+          </label>
+          <div class="toolbar" style="margin-bottom:0">
+            <button class="btn" id="cfSaveIPs">${esc(t("cf_custom_ips_save"))}</button>
+            <button class="btn" id="cfRefreshProvider">${esc(t("cdn_refresh_provider", { provider: activeMeta.name }))}</button>
+            <button class="btn btn-primary" id="cfRefresh">${esc(t("cdn_refresh_all"))}</button>
+          </div>
+        </div>
+        ${redir.supported ? `
+        <div class="card">
+          <h3>${esc(t("redirect_title"))}</h3>
+          <p style="margin:8px 0;color:var(--muted)">Installed: <strong>${esc(redir.installed)}</strong> · <code>${esc(redir.loopbackIP || "127.0.0.1")}:443 -> ${esc(redir.targetPort || 0)}</code></p>
+          <p style="margin-bottom:12px;color:var(--muted);font-size:12px">${esc(redir.detail || redir.command || "-")}</p>
+          <div class="toolbar" style="margin-bottom:0">
+            <button class="btn btn-primary" id="redirInstall">${esc(t("redirect_install"))}</button>
+            <button class="btn btn-danger" id="redirRemove">${esc(t("redirect_remove"))}</button>
+          </div>
+        </div>` : ""}
+      </div>`;
+    markDirtyOnInput(["selProxySniMode", "cfCustomIPs"]);
+    root.querySelectorAll("[data-cdn-tab]").forEach((btn) => {
+      btn.onclick = () => {
+        state.cdnProviderTab = btn.dataset.cdnTab;
+        state.viewFormDirty = false;
+        W.renderView();
+      };
+    });
+    $("btnSaveSniMode").onclick = async () => {
+      try {
+        await api("PATCH", "/api/v1/config", {
+          expectedVersion: state.snapshot?.configVersion,
+          proxySniMode: $("selProxySniMode").value,
+        });
+        state.viewFormDirty = false;
+        toast(t("toast_sni_updated"));
+        await loadSnapshot();
+      } catch (e) { toast(e.message, true); }
+    };
+    $("cfSaveIPs").onclick = async () => {
+      try {
+        const ips = $("cfCustomIPs").value.split(",").map((s) => s.trim()).filter(Boolean);
+        const nextMap = {};
+        for (const prov of CDN_PROVIDERS) {
+          const existing = providerCustomIPs(prov.id);
+          if (existing.length > 0) {
+            nextMap[prov.id] = [...existing];
+          }
+        }
+        if (ips.length > 0) {
+          nextMap[activeProviderId] = ips;
+        } else {
+          delete nextMap[activeProviderId];
+        }
+        const patch = {
+          expectedVersion: state.snapshot?.configVersion,
+          cdnCustomIPs: nextMap,
+        };
+        if (activeProviderId === "cloudflare") {
+          patch.cloudflareCustomIPs = ips;
+        }
+        await api("PATCH", "/api/v1/config", patch);
+        state.viewFormDirty = false;
+        toast(t("toast_cdn_ips_saved", { provider: activeMeta.name }));
+        await loadSnapshot();
+      } catch (e) { toast(e.message, true); }
+    };
+    $("pStart").onclick = async () => { try { await api("POST", "/api/v1/proxy/start", {}); await loadSnapshot(); toast(t("toast_proxy_started")); } catch (e) { toast(e.message, true); } };
+    $("pStop").onclick = async () => {
+      if (stopLocked) return;
+      try { await api("POST", "/api/v1/proxy/stop", {}); await loadSnapshot(); toast(t("toast_proxy_stopped")); } catch (e) { toast(e.message, true); }
+    };
+    $("pRestart").onclick = async () => { try { await api("POST", "/api/v1/proxy/restart", {}); await loadSnapshot(); toast(t("toast_proxy_restarted")); } catch (e) { toast(e.message, true); } };
+    $("caInit").onclick = async () => { try { await api("POST", "/api/v1/ca/init", {}); await loadSnapshot(); toast(t("toast_ca_init")); } catch (e) { toast(e.message, true); } };
+    $("caInstall").onclick = async () => { try { await api("POST", "/api/v1/ca/install", {}); await loadSnapshot(); toast(t("toast_ca_installed")); } catch (e) { toast(e.message, true); } };
+    $("caRotate").onclick = async () => {
+      if (!confirm(t("ca_rotate_confirm"))) return;
+      try { await api("POST", "/api/v1/ca/rotate", { reinstallTrust: true }); await loadSnapshot(); toast(t("toast_ca_rotated")); } catch (e) { toast(e.message, true); }
+    };
+    $("caRemove").onclick = async () => { try { await api("POST", "/api/v1/ca/remove", {}); await loadSnapshot(); toast(t("toast_ca_removed")); } catch (e) { toast(e.message, true); } };
+    if ($("cfRefreshProvider")) {
+      $("cfRefreshProvider").onclick = async () => {
+        try {
+          await api("POST", `/api/v1/cloudflare/refresh?provider=${encodeURIComponent(activeProviderId)}`, {});
+          await loadSnapshot();
+          toast(t("toast_cdn_provider_refreshed", { provider: activeMeta.name }));
+        } catch (e) { toast(e.message, true); }
+      };
+    }
+    if ($("cfRefresh")) {
+      $("cfRefresh").onclick = async () => { try { await api("POST", "/api/v1/cloudflare/refresh", {}); await loadSnapshot(); toast(t("toast_cf_refreshed")); } catch (e) { toast(e.message, true); } };
+    }
+    if ($("redirInstall")) {
+      $("redirInstall").onclick = async () => { try { await api("POST", "/api/v1/redirect/install", {}); await loadSnapshot(); toast(t("toast_redirect_installed")); } catch (e) { toast(e.message, true); } };
+      $("redirRemove").onclick = async () => { try { await api("POST", "/api/v1/redirect/remove", {}); await loadSnapshot(); toast(t("toast_redirect_removed")); } catch (e) { toast(e.message, true); } };
+    }
+  }
+
+  function renderSchedulerView(root) {
+    const snapshot = state.snapshot;
+    const sc = snapshot.scheduler;
+    const ipu = snapshot.ipAutoUpdate || { enabled: false, running: false, intervalSec: 3600, attemptsPerInterval: 3, attemptSpacingSec: 1200, retryBackoffSec: 30, refreshCloudflarePool: true, probeOnUpdate: true, applyOnUpdate: false, customFeedUrls: [], recentEvents: [] };
+    const st = snapshot.speedTestSchedule || { running: false, enabled: false, intervalSec: 3600, applyOnSuccess: false, runCount: 0, lastAvgKBps: 0, lastMaxKBps: 0, lastError: "", recentEvents: [] };
+    const evRows = asArray(sc.recentEvents).slice().reverse().map((e) => `<tr><td>${esc(formatTimestamp(e.timestamp) || "-")}</td><td><span class="badge">${esc(e.kind)}</span></td><td>${esc(e.message)}</td></tr>`).join("");
+    const ipRows = asArray(ipu.recentEvents).slice().reverse().map((e) => `<tr><td>${esc(formatTimestamp(e.timestamp) || "-")}</td><td><span class="badge ${e.kind === "error" ? "fail" : e.kind === "updated" ? "ok" : ""}">${esc(e.kind)}</span></td><td>${esc(e.poolSize || "-")}</td><td>${esc(e.message)}</td></tr>`).join("");
+    const stRows = asArray(st.recentEvents).slice().reverse().map((e) => `<tr><td>${esc(formatTimestamp(e.timestamp) || "-")}</td><td><span class="badge ${e.kind === "error" ? "fail" : e.kind === "completed" ? "ok" : ""}">${esc(e.kind)}</span></td><td>${esc(fmtSpeed(e.avgKBps))} / ${esc(fmtSpeed(e.maxKBps))}</td><td>${esc(e.message)}</td></tr>`).join("");
+    const stLastRun = isValidTimestamp(st.lastRunAt) ? formatTimestamp(st.lastRunAt) : "-";
+    const stNextRun = isValidTimestamp(st.nextRunAt) ? formatTimestamp(st.nextRunAt) : "-";
+    root.innerHTML = `
+      <div class="card" style="margin-bottom:14px">
+        <h3>${esc(t("ipup_title"))}</h3>
+        <p style="margin:6px 0 12px;color:var(--muted);font-size:12px">
+          <strong>${esc(ipu.running ? t("status_running") : t("status_stopped"))}</strong> · ${esc(ipu.attemptsPerInterval)}/${esc(ipu.intervalSec)}s (${esc(ipu.attemptSpacingSec)}s) · ${esc(ipu.attemptsInWindow || 0)}/${esc(ipu.totalAttempts || 0)} · Pool: ${esc(ipu.lastPoolSize || 0)}
+        </p>
+        <div class="toolbar" style="flex-wrap:wrap;gap:10px">
+          <label style="display:flex;align-items:center;gap:5px"><input id="ipEnabled" type="checkbox" ${ipu.enabled ? "checked" : ""} /> ${esc(t("ipup_enabled"))}</label>
+          <label>${esc(t("ipup_interval"))} <input id="ipInterval" type="number" min="60" max="604800" value="${esc(ipu.intervalSec)}" style="width:90px" /></label>
+          <label>${esc(t("ipup_attempts"))} <input id="ipAttempts" type="number" min="1" max="120" value="${esc(ipu.attemptsPerInterval)}" style="width:75px" /></label>
+          <label>${esc(t("ipup_backoff"))} <input id="ipBackoff" type="number" min="0" max="3600" value="${esc(ipu.retryBackoffSec)}" style="width:75px" /></label>
+          <label style="display:flex;align-items:center;gap:5px"><input id="ipRefreshCF" type="checkbox" ${ipu.refreshCloudflarePool ? "checked" : ""} /> ${esc(t("ipup_refresh_cf"))}</label>
+          <label style="display:flex;align-items:center;gap:5px"><input id="ipProbe" type="checkbox" ${ipu.probeOnUpdate ? "checked" : ""} /> ${esc(t("ipup_probe"))}</label>
+          <label style="display:flex;align-items:center;gap:5px"><input id="ipApply" type="checkbox" ${ipu.applyOnUpdate ? "checked" : ""} /> ${esc(t("ipup_apply"))}</label>
+        </div>
+        <div class="toolbar" style="margin-top:8px">
+          <input id="ipFeeds" value="${esc(asArray(ipu.customFeedUrls).join(", "))}" placeholder="${esc(t("ipup_feeds_ph"))}" style="flex:1;min-width:260px" />
+          <button class="btn btn-primary" id="ipSave">${esc(t("ipup_save"))}</button>
+          <button class="btn" id="ipRunNow">${esc(t("ipup_run_now"))}</button>
+          <button class="btn" id="ipStart">${esc(t("ipup_start"))}</button>
+          <button class="btn btn-danger" id="ipStop">${esc(t("ipup_stop"))}</button>
+        </div>
+        <table><thead><tr><th>${esc(t("th_time"))}</th><th>${esc(t("th_kind"))}</th><th>${esc(t("th_pool"))}</th><th>${esc(t("th_event"))}</th></tr></thead><tbody>${ipRows || `<tr><td colspan="4" style="color:var(--muted)">${esc(t("ipup_empty"))}</td></tr>`}</tbody></table>
+      </div>
+      <div class="card" style="margin-bottom:14px" id="speedTestCard">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;flex-wrap:wrap;gap:8px">
+          <h3>${esc(t("speedtest_title"))}</h3>
+          <span class="badge ${st.running ? "ok" : ""}" id="stStatusBadge">${esc(st.running ? t("status_running") : t("status_stopped"))}</span>
+        </div>
+        <p style="margin:0 0 12px;color:var(--muted);font-size:12px" id="stTelemetry">
+          ${esc(t("speedtest_runs"))}: <strong>${esc(st.runCount || 0)}</strong> · ${esc(t("speedtest_avg"))}: <strong>${esc(fmtSpeed(st.lastAvgKBps))}</strong> · ${esc(t("speedtest_max"))}: <strong>${esc(fmtSpeed(st.lastMaxKBps))}</strong> · ${esc(t("speedtest_last_run"))}: <strong>${esc(stLastRun)}</strong> · ${esc(t("speedtest_next_run"))}: <strong>${esc(stNextRun)}</strong>
+        </p>
+        ${st.lastError ? `<div class="badge fail inline-feedback" id="stLastError">${esc(st.lastError)}</div>` : ""}
+        <div class="toolbar" style="flex-wrap:wrap;gap:10px">
+          <label style="display:flex;align-items:center;gap:5px"><input id="stEnabled" type="checkbox" ${st.enabled ? "checked" : ""} /> ${esc(t("speedtest_enabled"))}</label>
+          <label>${esc(t("speedtest_interval"))} <input id="stInterval" type="number" min="60" max="86400" value="${esc(st.intervalSec || 3600)}" style="width:95px" /></label>
+          <label style="display:flex;align-items:center;gap:5px"><input id="stApply" type="checkbox" ${st.applyOnSuccess ? "checked" : ""} /> ${esc(t("speedtest_apply"))}</label>
+        </div>
+        <div class="toolbar">
+          <button class="btn btn-primary" id="stSave">${esc(t("speedtest_save"))}</button>
+          <button class="btn" id="stRunNow">${esc(t("speedtest_run_now"))}</button>
+          <button class="btn" id="stStart">${esc(t("ipup_start"))}</button>
+          <button class="btn btn-danger" id="stStop">${esc(t("ipup_stop"))}</button>
+        </div>
+        <table><thead><tr><th>${esc(t("th_time"))}</th><th>${esc(t("th_kind"))}</th><th>${esc(t("speedtest_avg"))} / ${esc(t("speedtest_max"))}</th><th>${esc(t("th_event"))}</th></tr></thead><tbody>${stRows || `<tr><td colspan="4" style="color:var(--muted)">${esc(t("speedtest_empty"))}</td></tr>`}</tbody></table>
+      </div>
+      <div class="card">
+        <h3>${esc(t("sched_title"))}</h3>
+        <div class="toolbar" style="margin-top:12px">
+          <label>${esc(t("sched_refresh"))} <input id="scRef" type="number" min="0" max="604800" value="${esc(sc.refreshIntervalSec)}" style="width:100px" /></label>
+          <label>${esc(t("sched_health"))} <input id="scHealth" type="number" min="0" max="604800" value="${esc(sc.healthCheckSec)}" style="width:100px" /></label>
+          <button class="btn btn-primary" id="scStart">${esc(t("ipup_start"))}</button>
+          <button class="btn btn-danger" id="scStop">${esc(t("ipup_stop"))}</button>
+        </div>
+        <table><thead><tr><th>${esc(t("th_time"))}</th><th>${esc(t("th_kind"))}</th><th>${esc(t("th_event"))}</th></tr></thead><tbody>${evRows || `<tr><td colspan="3" style="color:var(--muted)">${esc(t("sched_empty"))}</td></tr>`}</tbody></table>
+      </div>`;
+    markDirtyOnInput(["ipEnabled", "ipInterval", "ipAttempts", "ipBackoff", "ipRefreshCF", "ipProbe", "ipApply", "ipFeeds", "stEnabled", "stInterval", "stApply", "scRef", "scHealth"]);
+    const parseOptionalInt = (raw, fallback) => {
+      const s = String(raw ?? "").trim();
+      return s === "" ? fallback : Number(s);
+    };
+    $("stSave").onclick = async () => {
+      try {
+        const intervalSec = parseOptionalInt($("stInterval").value, 3600);
+        if (!Number.isInteger(intervalSec) || intervalSec < 60 || intervalSec > 86400) {
+          toast(t("err_speedtest_interval_range"), true);
+          return;
+        }
+        await api("PATCH", "/api/v1/config", {
+          expectedVersion: state.snapshot?.configVersion,
+          speedTestSchedule: {
+            enabled: $("stEnabled").checked,
+            intervalSec,
+            applyOnSuccess: $("stApply").checked,
+          },
+        });
+        state.viewFormDirty = false;
+        toast(t("toast_speedtest_saved"));
+        await loadSnapshot();
+      } catch (e) { toast(e.message, true); }
+    };
+    $("stRunNow").onclick = async () => {
+      try {
+        await api("POST", "/api/v1/speed-test/run", {});
+        toast(t("toast_speedtest_run_started"));
+        await loadSnapshot();
+      } catch (e) { toast(e.message, true); }
+    };
+    $("stStart").onclick = async () => {
+      try { await api("POST", "/api/v1/speed-test/start", {}); await loadSnapshot(); toast(t("toast_speedtest_started")); }
+      catch (e) { toast(e.message, true); }
+    };
+    $("stStop").onclick = async () => {
+      try { await api("POST", "/api/v1/speed-test/stop", {}); await loadSnapshot(); toast(t("toast_speedtest_stopped")); }
+      catch (e) { toast(e.message, true); }
+    };
+    $("ipSave").onclick = async () => {
+      try {
+        const intervalSec = parseOptionalInt($("ipInterval").value, 3600);
+        if (!Number.isInteger(intervalSec) || intervalSec < 60 || intervalSec > 604800) {
+          toast(t("err_ipup_interval_range"), true);
+          return;
+        }
+        const attemptsPerInterval = parseOptionalInt($("ipAttempts").value, 3);
+        if (!Number.isInteger(attemptsPerInterval) || attemptsPerInterval < 1 || attemptsPerInterval > 120) {
+          toast(t("err_ipup_attempts_range"), true);
+          return;
+        }
+        const retryBackoffSec = parseOptionalInt($("ipBackoff").value, 30);
+        if (!Number.isInteger(retryBackoffSec) || retryBackoffSec < 0 || retryBackoffSec > 3600) {
+          toast(t("err_ipup_backoff_range"), true);
+          return;
+        }
+        const feeds = $("ipFeeds").value.split(",").map((s) => s.trim()).filter(Boolean);
+        await api("PATCH", "/api/v1/config", {
+          expectedVersion: state.snapshot?.configVersion,
+          ipAutoUpdate: {
+            enabled: $("ipEnabled").checked,
+            intervalSec,
+            attemptsPerInterval,
+            retryBackoffSec,
+            refreshCloudflarePool: $("ipRefreshCF").checked,
+            probeOnUpdate: $("ipProbe").checked,
+            applyOnUpdate: $("ipApply").checked,
+            customFeedUrls: feeds,
+          },
+        });
+        state.viewFormDirty = false;
+        toast(t("toast_ipup_saved"));
+        await loadSnapshot();
+      } catch (e) { toast(e.message, true); }
+    };
+    $("ipRunNow").onclick = async () => {
+      try { await api("POST", "/api/v1/ip-update/run", {}); toast(t("toast_ipup_done")); await loadSnapshot(); }
+      catch (e) { toast(e.message, true); }
+    };
+    $("ipStart").onclick = async () => { try { await api("POST", "/api/v1/ip-update/start", {}); await loadSnapshot(); toast(t("toast_ipup_started")); } catch (e) { toast(e.message, true); } };
+    $("ipStop").onclick = async () => { try { await api("POST", "/api/v1/ip-update/stop", {}); await loadSnapshot(); toast(t("toast_ipup_stopped")); } catch (e) { toast(e.message, true); } };
+    $("scStart").onclick = async () => {
+      try {
+        const refreshIntervalSec = parseOptionalInt($("scRef").value, 0);
+        const healthCheckSec = parseOptionalInt($("scHealth").value, 0);
+        const validSchedInt = (v) => Number.isInteger(v) && (v === 0 || (v >= 10 && v <= 604800));
+        if (!validSchedInt(refreshIntervalSec) || !validSchedInt(healthCheckSec) || (refreshIntervalSec === 0 && healthCheckSec === 0)) {
+          toast(t("err_sched_interval_range"), true);
+          return;
+        }
+        await api("POST", "/api/v1/scheduler/start", { refreshIntervalSec, healthCheckSec });
+        await loadSnapshot(); toast(t("toast_sched_started"));
+      } catch (e) { toast(e.message, true); }
+    };
+    $("scStop").onclick = async () => {
+      try { await api("POST", "/api/v1/scheduler/stop", {}); await loadSnapshot(); toast(t("toast_sched_stopped")); }
+      catch (e) { toast(e.message, true); }
+    };
+  }
+
+  function renderDoctorView(root) {
+    const items = asArray(state.doctorReport?.items).map((it) => {
+      const cls = it.status === "ok" || it.status === "warn" || it.status === "fail" ? it.status : "";
+      return `<tr><td><span class="badge ${cls}">${esc((it.status || "").toUpperCase())}</span></td><td><strong>${esc(it.name)}</strong></td><td>${esc(it.detail)}<div style="font-size:12px;color:var(--muted)">${esc(it.hint || "")}</div></td></tr>`;
+    }).join("");
+    root.innerHTML = `
+      <div class="card">
+        <div class="toolbar">
+          <button class="btn btn-primary" id="btnDocRun">${esc(t("doctor_run"))}</button>
+          <button class="btn" id="btnDocBundle">${esc(t("doctor_bundle_btn"))}</button>
+        </div>
+        <table><thead><tr><th>${esc(t("th_status"))}</th><th>${esc(t("th_check"))}</th><th>${esc(t("th_detail_hint"))}</th></tr></thead><tbody>${items || `<tr><td colspan="3" style="color:var(--muted)">${esc(t("doctor_empty"))}</td></tr>`}</tbody></table>
+      </div>`;
+    $("btnDocRun").onclick = async () => {
+      try { state.doctorReport = await api("GET", `/api/v1/doctor?lang=${encodeURIComponent(state.lang)}`); W.renderView(); }
+      catch (e) { toast(e.message, true); }
+    };
+    $("btnDocBundle").onclick = async () => {
+      try {
+        const bundle = await api("GET", "/api/v1/support-bundle");
+        const jsonStr = JSON.stringify(bundle, null, 2);
+        if (navigator.clipboard?.writeText) {
+          await navigator.clipboard.writeText(jsonStr);
+          toast(t("toast_bundle_copied"));
+        } else {
+          downloadFile("networkhelper-support-bundle.json", jsonStr, "application/json");
+        }
+      } catch (e) { toast(e.message, true); }
+    };
+  }
+
+  function collectLogComponents(snapshot, logsList) {
+    const set = new Set();
+    asArray(snapshot?.logging?.components).forEach((c) => {
+      const s = String(c || "").trim();
+      if (s) set.add(s);
+    });
+    asArray(logsList).forEach((l) => {
+      const s = String(l?.component || "").trim();
+      if (s) set.add(s);
+    });
+    if (state.logFilterComponent) {
+      set.add(state.logFilterComponent);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }
+
+  function formatLogEntryText(l) {
+    const ts = formatTimestamp(l?.timestamp) || "-";
+    const lvl = String(l?.level || "info").toUpperCase();
+    const comp = l?.component || "core";
+    const msg = l?.message || "";
+    const fields = formatLogFields(l?.fields);
+    return fields ? `${ts} [${lvl}] ${comp}: ${msg}  ${fields}` : `${ts} [${lvl}] ${comp}: ${msg}`;
+  }
+
+  function getFilteredLogs() {
+    const lvlFilter = String(state.logFilterLevel || "").trim().toLowerCase();
+    const compFilter = String(state.logFilterComponent || "").trim().toLowerCase();
+    const q = String(state.logFilterSearch || "").trim().toLowerCase();
+    return asArray(state.logsList).filter((l) => {
+      if (!l || typeof l !== "object") return false;
+      if (lvlFilter && String(l.level || "").toLowerCase() !== lvlFilter) return false;
+      if (compFilter && String(l.component || "").toLowerCase() !== compFilter) return false;
+      if (q) {
+        const msg = String(l.message || "").toLowerCase();
+        const comp = String(l.component || "").toLowerCase();
+        const lvl = String(l.level || "").toLowerCase();
+        const fields = formatLogFields(l.fields).toLowerCase();
+        if (!msg.includes(q) && !comp.includes(q) && !lvl.includes(q) && !fields.includes(q)) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }
+
+  function renderLogEntryHTML(l) {
+    const ts = formatTimestamp(l?.timestamp) || "-";
+    const lvlRaw = String(l?.level || "info").toLowerCase();
+    const lvlCls = ["debug", "info", "warn", "error"].includes(lvlRaw) ? lvlRaw : "info";
+    const fields = formatLogFields(l?.fields);
+    return `<div class="log-line log-lvl-${lvlCls}">` +
+      `<span class="log-ts">${esc(ts)}</span> ` +
+      `<span class="log-lvl">[${esc(lvlRaw.toUpperCase())}]</span> ` +
+      `<span class="log-comp">${esc(l?.component || "core")}</span>: ` +
+      `<span class="log-msg">${esc(l?.message || "")}</span>` +
+      (fields ? ` <span class="log-fields">${esc(fields)}</span>` : "") +
+      `</div>`;
+  }
+
+  function buildLogsOutputHTML(filtered, total) {
+    if (filtered.length > 0) {
+      return filtered.map(renderLogEntryHTML).join("");
+    }
+    if (total > 0) {
+      return `<div class="log-empty">${esc(t("logs_no_match"))}</div>`;
+    }
+    return `<div class="log-empty">${esc(t("logs_empty"))}</div>`;
+  }
+
+  function updateLogsOutput() {
+    if (state.logsTab !== "live") return;
+    const box = $("logBoxOutput");
+    if (!box) return;
+    const total = asArray(state.logsList).length;
+    const filtered = getFilteredLogs();
+    box.innerHTML = buildLogsOutputHTML(filtered, total);
+    const countEl = $("logMatchCount");
+    if (countEl) {
+      countEl.textContent = t("logs_count_label", { shown: filtered.length, total });
+    }
+    const compSel = $("logFilterComponent");
+    if (compSel && compSel.options && typeof compSel.appendChild === "function") {
+      const existing = new Set(Array.from(compSel.options).map((o) => o.value));
+      collectLogComponents(state.snapshot, state.logsList).forEach((comp) => {
+        if (!existing.has(comp)) {
+          const opt = document.createElement("option");
+          opt.value = comp;
+          opt.textContent = comp;
+          compSel.appendChild(opt);
+          existing.add(comp);
+        }
+      });
+    }
+  }
+
+  function renderLogsView(root) {
+    const snapshot = state.snapshot || {};
+    const isAudit = state.logsTab === "audit";
+    const tabsHeader = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+        <h3>${esc(t("logs_title"))}</h3>
+        <div style="display:flex;gap:8px">
+          <button class="btn btn-sm ${!isAudit ? "btn-primary" : ""}" id="tabLiveLogs">${esc(t("logs_tab_live"))}</button>
+          <button class="btn btn-sm ${isAudit ? "btn-primary" : ""}" id="tabAuditLogs">${esc(t("logs_tab_audit"))}</button>
+        </div>
+      </div>`;
+
+    if (isAudit) {
+      const text = asArray(state.auditList)
+        .map((a) => `${formatTimestamp(a.timestamp) || "-"} [${a.outcome || ""}] ${a.action} (${a.actor || "api"}) ${a.detail || ""}`)
+        .join("\n");
+      root.innerHTML = `
+        <div class="card">
+          ${tabsHeader}
+          <div class="log-box">${esc(text || t("audit_empty"))}</div>
+        </div>`;
+      $("tabLiveLogs").onclick = async () => {
+        state.logsTab = "live";
+        try { await hydrateLogs(); } catch {}
+        W.renderView();
+      };
+      $("tabAuditLogs").onclick = async () => {
+        state.logsTab = "audit";
+        try { state.auditList = asArray(await api("GET", "/api/v1/audit?limit=100")); } catch {}
+        W.renderView();
+      };
+      return;
+    }
+
+    const logging = snapshot.logging || {};
+    const curLevelRaw = String(logging.level || snapshot.config?.logging?.level || "info").toLowerCase();
+    const curLevel = ["debug", "info", "warn", "error"].includes(curLevelRaw) ? curLevelRaw : "info";
+    const fileEnabled = Boolean(logging.fileEnabled);
+    const fileBadgeText = fileEnabled
+      ? `${logging.filePath || t("logs_file_on")} (${fmtBytes(logging.fileSize || 0)})`
+      : t("logs_file_off");
+    const ringBadgeText = `${t("logs_ring_label")}: ${logging.ringCount || 0}/${logging.ringCap || 0}` +
+      (logging.totalLogged ? ` · ${t("logs_total_label")}: ${logging.totalLogged}` : "");
+
+    const components = collectLogComponents(snapshot, state.logsList);
+    const compOptionsHtml = `<option value="" ${state.logFilterComponent === "" ? "selected" : ""}>${esc(t("logs_filter_all_comp"))}</option>` +
+      components.map((c) => `<option value="${esc(c)}" ${state.logFilterComponent === c ? "selected" : ""}>${esc(c)}</option>`).join("");
+
+    const totalCount = asArray(state.logsList).length;
+    const filtered = getFilteredLogs();
+    const logsHtml = buildLogsOutputHTML(filtered, totalCount);
+
+    root.innerHTML = `
+      <div class="card">
+        ${tabsHeader}
+        <div class="log-controls-bar" id="logControlsBar">
+          <label class="log-ctrl-field">
+            <span>${esc(t("logs_level_label"))}:</span>
+            <select id="selLogLevel" aria-label="${esc(t("logs_level_label"))}">
+              <option value="debug" ${curLevel === "debug" ? "selected" : ""}>debug</option>
+              <option value="info" ${curLevel === "info" ? "selected" : ""}>info</option>
+              <option value="warn" ${curLevel === "warn" ? "selected" : ""}>warn</option>
+              <option value="error" ${curLevel === "error" ? "selected" : ""}>error</option>
+            </select>
+          </label>
+          <label class="log-ctrl-field">
+            <input id="chkLogFile" type="checkbox" ${fileEnabled ? "checked" : ""} />
+            <span>${esc(t("logs_file_logging"))}</span>
+          </label>
+          <div class="log-status-meta" id="logStatusMeta">
+            <span class="badge ${fileEnabled ? "ok" : ""}" id="logFileBadge">${esc(fileBadgeText)}</span>
+            <span class="badge" id="logRingBadge">${esc(ringBadgeText)}</span>
+            ${logging.lastError ? `<span class="badge fail" id="logLastError">${esc(logging.lastError)}</span>` : ""}
+          </div>
+        </div>
+        <div class="toolbar log-filter-bar" id="logFilterBar">
+          <select id="logFilterLevel" aria-label="${esc(t("logs_level_label"))}">
+            <option value="" ${state.logFilterLevel === "" ? "selected" : ""}>${esc(t("logs_filter_all"))}</option>
+            <option value="debug" ${state.logFilterLevel === "debug" ? "selected" : ""}>${esc(t("logs_filter_debug"))}</option>
+            <option value="info" ${state.logFilterLevel === "info" ? "selected" : ""}>${esc(t("logs_filter_info"))}</option>
+            <option value="warn" ${state.logFilterLevel === "warn" ? "selected" : ""}>${esc(t("logs_filter_warn"))}</option>
+            <option value="error" ${state.logFilterLevel === "error" ? "selected" : ""}>${esc(t("logs_filter_error"))}</option>
+          </select>
+          <select id="logFilterComponent" aria-label="${esc(t("logs_filter_all_comp"))}">
+            ${compOptionsHtml}
+          </select>
+          <input id="logFilterSearch" type="search" value="${esc(state.logFilterSearch)}" placeholder="${esc(t("logs_search_ph"))}" style="flex:1;min-width:180px" />
+          <span class="badge" id="logMatchCount">${esc(t("logs_count_label", { shown: filtered.length, total: totalCount }))}</span>
+          <button class="btn btn-sm" id="btnLogsRefresh">${esc(t("logs_refresh"))}</button>
+          <button class="btn btn-sm btn-danger" id="btnLogsClear">${esc(t("logs_clear"))}</button>
+          <button class="btn btn-sm" id="btnLogsDownload">${esc(t("logs_download"))}</button>
+        </div>
+        <div class="log-box" id="logBoxOutput">${logsHtml}</div>
+      </div>`;
+
+    $("tabLiveLogs").onclick = async () => {
+      state.logsTab = "live";
+      try { await hydrateLogs(); } catch {}
+      W.renderView();
+    };
+    $("tabAuditLogs").onclick = async () => {
+      state.logsTab = "audit";
+      try { state.auditList = asArray(await api("GET", "/api/v1/audit?limit=100")); } catch {}
+      W.renderView();
+    };
+    $("selLogLevel").onchange = async (e) => {
+      const nextLevel = String(e?.target?.value ?? $("selLogLevel").value ?? "").toLowerCase();
+      try {
+        await api("PATCH", "/api/v1/config", {
+          expectedVersion: state.snapshot?.configVersion,
+          logLevel: nextLevel,
+        });
+        toast(t("toast_log_level_updated", { level: nextLevel }));
+        await loadSnapshot();
+      } catch (err) {
+        toast(err.message, true);
+        W.renderView();
+      }
+    };
+    $("chkLogFile").onchange = async (e) => {
+      const nextEnabled = e?.target ? Boolean(e.target.checked) : Boolean($("chkLogFile").checked);
+      try {
+        await api("PATCH", "/api/v1/config", {
+          expectedVersion: state.snapshot?.configVersion,
+          logFileEnabled: nextEnabled,
+        });
+        toast(t("toast_log_file_updated"));
+        await loadSnapshot();
+      } catch (err) {
+        toast(err.message, true);
+        W.renderView();
+      }
+    };
+    $("logFilterLevel").onchange = (e) => {
+      state.logFilterLevel = String(e?.target?.value ?? $("logFilterLevel").value ?? "").toLowerCase();
+      updateLogsOutput();
+    };
+    $("logFilterComponent").onchange = (e) => {
+      state.logFilterComponent = String(e?.target?.value ?? $("logFilterComponent").value ?? "");
+      updateLogsOutput();
+    };
+    $("logFilterSearch").oninput = (e) => {
+      state.logFilterSearch = String(e?.target?.value ?? $("logFilterSearch").value ?? "");
+      updateLogsOutput();
+    };
+    $("btnLogsRefresh").onclick = async () => {
+      try {
+        state.logsList = asArray(await api("GET", "/api/v1/logs?limit=500"));
+        state.logsHydrated = true;
+        updateLogsOutput();
+        await loadSnapshot();
+      } catch (err) { toast(err.message, true); }
+    };
+    $("btnLogsClear").onclick = async () => {
+      try {
+        await api("DELETE", "/api/v1/logs");
+        state.logsList = [];
+        state.logsHydrated = true;
+        updateLogsOutput();
+        toast(t("toast_logs_cleared"));
+        await loadSnapshot();
+      } catch (err) { toast(err.message, true); }
+    };
+    $("btnLogsDownload").onclick = () => {
+      const lines = getFilteredLogs().map(formatLogEntryText).join("\n");
+      downloadFile("networkhelper-core.log", lines ? lines + "\n" : "", "text/plain;charset=utf-8");
+    };
+  }
+
+  function renderSettingsView(root) {
+    const webuiCfg = state.webuiCfg;
+    if (webuiCfg.authActive && !token()) {
+      root.innerHTML = `
+        <div class="card">
+          <h3 style="margin-bottom:8px">${esc(t("auth_modal_title"))}</h3>
+          <p style="margin-bottom:14px;color:var(--muted)">${esc(t("auth_required_banner"))}</p>
+          <button class="btn btn-primary" id="btnSignInRecover">${esc(t("auth_submit"))}</button>
+        </div>`;
+      $("btnSignInRecover").onclick = W.openAuthModal;
+      return;
+    }
+    const unauthLocked = !webuiCfg.authActive;
+    const lockedAttr = unauthLocked ? "disabled" : "";
+    root.innerHTML = `
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <h3>${esc(t("settings_title"))}</h3>
+          <span class="badge ${webuiCfg.authActive ? "warn" : "ok"}">${esc(webuiCfg.authActive ? t("settings_status_auth_on") : t("settings_status_auth_off"))}</span>
+        </div>
+        <p style="margin-bottom:10px;color:var(--muted);font-size:13px">${esc(t("settings_subtitle"))}</p>
+        <p style="margin-bottom:14px;color:var(--muted);font-size:12px">${esc(unauthLocked ? t("settings_lan_step_hint") : t("settings_lan_auth_note"))}</p>
+        ${webuiCfg.restartRequired ? `<div class="badge warn" style="display:block;margin-bottom:14px;border-radius:8px;padding:10px">${esc(t("settings_restart_banner"))}</div>` : ""}
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-bottom:14px">
+          <label style="display:flex;flex-direction:column;gap:4px">
+            <span style="font-size:12px;color:var(--muted)">${esc(t("settings_listen"))}</span>
+            <input id="wListen" value="${esc(webuiCfg.listen || "127.0.0.1:35567")}" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px">
+            <span style="font-size:12px;color:var(--muted)">${esc(t("settings_token"))}</span>
+            <input id="wToken" type="password" placeholder="${esc(t("settings_token_ph"))}" ${unauthLocked && webuiCfg.tokenConfigured ? "disabled" : ""} />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px">
+            <span style="font-size:12px;color:var(--muted)">${esc(t("settings_tls_cert"))}</span>
+            <input id="wTlsCert" value="${esc(webuiCfg.tlsCertFile || "")}" ${lockedAttr} />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px">
+            <span style="font-size:12px;color:var(--muted)">${esc(t("settings_tls_key"))}</span>
+            <input id="wTlsKey" value="${esc(webuiCfg.tlsKeyFile || "")}" ${lockedAttr} />
+          </label>
+        </div>
+        <div class="toolbar">
+          <label style="display:flex;align-items:center;gap:6px"><input id="wAllowLan" type="checkbox" ${webuiCfg.allowLan ? "checked" : ""} ${lockedAttr} /> ${esc(t("settings_allow_lan"))}</label>
+          <label style="display:flex;align-items:center;gap:6px"><input id="wRequireAuth" type="checkbox" ${webuiCfg.requireAuth ? "checked" : ""} ${unauthLocked && webuiCfg.requireAuth ? "disabled" : ""} /> ${esc(t("settings_require_auth"))}</label>
+          <label style="display:flex;align-items:center;gap:6px"><input id="wClearToken" type="checkbox" ${lockedAttr} /> ${esc(t("settings_clear_token"))}</label>
+        </div>
+        <div class="toolbar" style="margin-bottom:0">
+          <button class="btn btn-primary" id="btnSaveWebUI">${esc(t("settings_save"))}</button>
+          ${webuiCfg.authActive ? `<button class="btn btn-danger" id="btnSignOut">${esc(t("auth_signout"))}</button>` : ""}
+        </div>
+      </div>`;
+    markDirtyOnInput(["wListen", "wToken", "wTlsCert", "wTlsKey", "wAllowLan", "wRequireAuth", "wClearToken"]);
+    $("wAllowLan").onchange = () => {
+      state.viewFormDirty = true;
+      if ($("wAllowLan").checked) {
+        $("wRequireAuth").checked = true;
+      }
+    };
+    $("btnSaveWebUI").onclick = async () => {
+      try {
+        const payload = {
+          listen: $("wListen").value.trim(),
+        };
+        if (!(unauthLocked && webuiCfg.requireAuth)) {
+          payload.requireAuth = $("wRequireAuth").checked;
+        }
+        if (!unauthLocked) {
+          payload.allowLan = $("wAllowLan").checked;
+          payload.clearToken = $("wClearToken").checked;
+          payload.tlsCertFile = $("wTlsCert").value.trim();
+          payload.tlsKeyFile = $("wTlsKey").value.trim();
+        }
+        const tokVal = $("wToken").value.trim();
+        if (tokVal && !payload.clearToken) {
+          payload.token = tokVal;
+        }
+        state.webuiCfg = { ...DEFAULT_WEBUI_CFG, ...(await api("PATCH", "/webui/config", payload)) };
+        state.viewFormDirty = false;
+        toast(t("toast_settings_saved"));
+        W.renderView();
+      } catch (e) { toast(e.message, true); }
+    };
+    if ($("btnSignOut")) {
+      $("btnSignOut").onclick = () => {
+        sessionStorage.removeItem("nh_webui_token");
+        clearSessionState(true);
+        W.openAuthModal();
+      };
+    }
+  }
+
+  Object.assign(W, {
+    renderProxyView,
+    renderSchedulerView,
+    renderDoctorView,
+    renderLogsView,
+    updateLogsOutput,
+    renderSettingsView,
+  });
+})();
