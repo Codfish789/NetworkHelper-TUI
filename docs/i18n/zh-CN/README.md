@@ -1,0 +1,150 @@
+# NetworkHelper-TUI (`nhctl`)
+
+[English](../../../README.md) | **简体中文** | [繁體中文](../zh-TW/README.md) | [日本語](../ja-JP/README.md)
+
+## 概述
+
+`NetworkHelper-TUI`（`nhctl`）是面向 `NetworkHelper-Core` 的跨平台命令行工具（CLI）、交互式终端界面（TUI）、内置 WebUI 以及 Core 守护进程/系统服务控制器。它编译为单个零 CGO 静态二进制文件（`CGO_ENABLED=0`），支持 Linux、macOS 与 Windows。
+
+## 工作原理
+
+- **严格的控制平面解耦**：`nhctl` 不包含任何嵌入式 DNS、hosts、代理或 CA 实现，也从不导入 `NetworkHelper-Core` 的 Go 包。所有运行状态与特权网络操作均保留在 `NetworkHelper-Core` 中，严格通过 **Control API v1** 访问（在 Linux/macOS 上优先使用带 `SO_PEERCRED` / `LOCAL_PEERCRED` 对端 UID 校验的 Unix 域套接字，在 Windows 上优先使用带服务端所有者 SID 校验的 Windows 命名管道，不可用时回退至本地回环 HTTP+SSE）。
+- **内置 WebUI 反向代理**：提供嵌入式单页控制台，并将 Control API v1 请求反向代理至 Core，同时将 Core 凭据严格保留在服务端。
+  - 默认仅绑定 `127.0.0.1:35567`，本地回环访问无需令牌登录。
+  - 支持自定义监听地址（`--webui-listen`）、可选的非回环局域网绑定（`--allow-lan`，必须配合 `--webui-auth` 使用）、Bearer 令牌鉴权（`--webui-auth`，支持长度 `>= 16` 个字符的静态令牌或临时会话令牌，并结合短时效一次性 SSE 票据）以及 TLS（`--webui-tls-cert` / `--webui-tls-key`）。
+  - 始终强制执行严格的 `Content-Security-Policy`（`script-src 'self'`）、`Host` 头 DNS 重绑定校验、精确主机 `Origin` 校验、`Sec-Fetch-Site` Fetch Metadata 校验，以及针对变更类请求的 `X-NH-Control: 1` 请求头校验。
+- **Core 生命周期管理与经校验的自更新**：通过 `core-endpoint.json` 发现正在运行的 `NetworkHelper-Core` 实例，启停后台 Core 守护进程，管理操作系统服务（`systemd`、`launchd` 及以 `SYSTEM` 身份运行的 Windows 任务计划程序）并执行强化的二进制/目录所有权与 ACL 校验，同时支持针对白名单 GitHub Release 主机的故障关闭式（fail-closed）SHA-256（`SHA256SUMS.txt`）HTTPS 自更新校验（`nhctl update`）。
+
+## 使用方法
+
+### 交互式 TUI
+
+启动菜单驱动的终端界面（无需原始 TTY 模式，可在 SSH、`tmux`、极简终端及 Windows Terminal 中直接运行）：
+
+```bash
+./nhctl
+# 或显式指定子命令：
+./nhctl tui
+```
+
+内置支持 4 种语言环境（`en-US`、`zh-CN`、`zh-TW`、`ja-JP`，以及 `auto` 自动检测），可通过 `--lang` 参数或在 TUI 内按 `g` 实时切换。
+
+### CLI 命令与自动化（`--json`）
+
+所有操作类命令均支持 `--json` 输出以便脚本自动化，且全局选项可置于子命令之前或之后。控制密钥绝不通过原始命令行参数传递；请通过 `--secret-file <path>` 或环境变量 `NETWORKHELPER_SECRET` 提供。
+
+| 分组 | 命令 |
+| :--- | :--- |
+| **状态与运行模式** | `status`, `mode`, `version` |
+| **优化与 Hosts** | `test`, `apply`, `hosts`, `restore`, `backups` |
+| **规则与订阅** | `rules`, `sub` |
+| **代理、CA 与 CDN 节点池** | `proxy`, `ca`, `cf` |
+| **自动化与定时任务** | `scheduler`, `ip-update`, `speed-test` |
+| **诊断与遥测** | `health`, `doctor`, `logs`, `support-bundle`, `audit` |
+| **运行时、WebUI 与更新** | `core`, `service`, `webui`, `update` |
+
+常用示例：
+
+```bash
+# 指定语言与密钥文件，以 JSON 格式查看 Core 状态
+./nhctl --lang en-US --secret-file /path/to/secret status --json
+
+# 切换运行模式并执行测速评估 / 应用 hosts 优化
+./nhctl mode --hosts-optimize=true --sni-guard=true
+./nhctl test --fresh
+./nhctl apply --speed
+
+# 管理系统 hosts、规则、订阅、代理、CA 及 CDN 节点池
+./nhctl hosts status
+./nhctl hosts add 104.16.0.1 example.com
+./nhctl backups list
+./nhctl restore
+./nhctl rules list
+./nhctl sub sync-all --apply
+./nhctl proxy status
+./nhctl ca status
+./nhctl cf custom --provider bunny set 185.152.64.1
+
+# 管理定时任务、下载测速、诊断检查与实时日志
+./nhctl scheduler status
+./nhctl ip-update status
+./nhctl speed-test status
+./nhctl health
+./nhctl doctor
+./nhctl logs --min-level warn -f
+./nhctl support-bundle > bundle.json
+./nhctl audit --limit 50
+
+# 管理 Core 守护进程、系统服务与经 SHA-256 校验的自更新
+./nhctl core start
+./nhctl service status
+./nhctl update check
+./nhctl update apply --yes
+```
+
+在 Windows PowerShell 中，请通过 `$env:NETWORKHELPER_SECRET` 设置 `NETWORKHELPER_SECRET`，或传入 `--secret-file`。
+
+### 内置 WebUI
+
+在默认本地回环地址（`127.0.0.1:35567`，无需令牌登录）启动内置 WebUI：
+
+```bash
+./nhctl webui
+```
+
+在回环地址启用 Bearer 令牌鉴权，或配合 TLS 绑定至局域网（`--allow-lan` 必须同时启用 `--webui-auth`）：
+
+```bash
+# 本地回环 + Bearer 令牌鉴权（使用临时令牌，或配合 --webui-token-file / NETWORKHELPER_WEBUI_TOKEN）
+./nhctl --webui-listen 127.0.0.1:35567 --webui-auth webui
+
+# 局域网访问 + Bearer 令牌鉴权 + HTTPS TLS
+./nhctl --webui-listen 0.0.0.0:35567 --allow-lan --webui-auth \
+  --webui-token-file /path/to/webui.token \
+  --webui-tls-cert /path/to/cert.pem \
+  --webui-tls-key /path/to/key.pem \
+  webui
+```
+
+对于远程 Linux/macOS 服务器，建议保持 WebUI 仅绑定在本地回环，并通过 SSH 端口转发进行访问：
+
+```bash
+ssh -L 35567:127.0.0.1:35567 user@remote-host
+```
+
+## 从源码构建
+
+### 环境要求
+
+- **Go 1.27+**（`CGO_ENABLED=0`）
+- **Node.js 22+**（可选，用于 WebUI JavaScript 语法检查、4 语言 i18n 键一致性校验与契约测试）
+
+### Linux / macOS
+
+```bash
+make build
+make vet
+make test
+make dist
+```
+
+### Windows（PowerShell）
+
+```powershell
+.\build.ps1 -Target build
+.\build.ps1 -Target vet
+.\build.ps1 -Target test
+.\build.ps1 -Target dist
+```
+
+### WebUI 静态 JS 契约测试
+
+```bash
+node --test internal/webui/webui_static_test.mjs
+```
+
+## 文档与许可证
+
+- [架构设计](ARCHITECTURE.md)
+- [安全策略](SECURITY.md)
+- 本项目采用 **GNU General Public License v3.0 only**（`GPL-3.0-only`）许可协议 — 详见 [LICENSE](../../../LICENSE)。

@@ -1,5 +1,7 @@
 # NetworkHelper-TUI Architecture
 
+**English** | [简体中文](docs/i18n/zh-CN/ARCHITECTURE.md) | [繁體中文](docs/i18n/zh-TW/ARCHITECTURE.md) | [日本語](docs/i18n/ja-JP/ARCHITECTURE.md)
+
 `NetworkHelper-TUI` (`nhctl`) strictly separates terminal/web presentation, Core lifecycle management, and self-updates from `NetworkHelper-Core`'s data plane.
 
 ## Package Layout

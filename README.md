@@ -1,5 +1,7 @@
 # NetworkHelper-TUI (`nhctl`)
 
+**English** | [简体中文](docs/i18n/zh-CN/README.md) | [繁體中文](docs/i18n/zh-TW/README.md) | [日本語](docs/i18n/ja-JP/README.md)
+
 ## Overview
 
 `NetworkHelper-TUI` (`nhctl`) is the cross-platform CLI, interactive TUI, built-in WebUI, and Core daemon/service controller for `NetworkHelper-Core`. It compiles as a single zero-CGO static binary (`CGO_ENABLED=0`) for Linux, macOS, and Windows.
