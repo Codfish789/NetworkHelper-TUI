@@ -8,10 +8,19 @@ import (
 	"path/filepath"
 )
 
-// replaceExecutable marks the verified temporary binary executable (0755) and atomically renames
-// it over targetPath on POSIX filesystems.
+func targetExecutableMode(targetPath string) os.FileMode {
+	info, err := os.Stat(targetPath)
+	if err != nil {
+		return 0o755
+	}
+	return (info.Mode().Perm() & 0o755) | 0o100
+}
+
+// replaceExecutable preserves the existing target binary's file mode (masked to <= 0755 with
+// owner execute guaranteed) and atomically renames the verified binary over targetPath on POSIX filesystems.
 func replaceExecutable(tmpPath, targetPath string) error {
-	if err := os.Chmod(tmpPath, 0o755); err != nil {
+	mode := targetExecutableMode(targetPath)
+	if err := os.Chmod(tmpPath, mode); err != nil {
 		return fmt.Errorf("chmod verified executable %s: %w", tmpPath, err)
 	}
 	if err := os.Rename(tmpPath, targetPath); err != nil {

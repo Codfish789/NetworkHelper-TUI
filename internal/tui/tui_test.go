@@ -634,8 +634,8 @@ func TestTUIClearIPAutoUpdateFeedsAndShowLogsSnapshotGuard(t *testing.T) {
 	defer mockCore1.Close()
 
 	var out1 bytes.Buffer
-	// u (IP Auto-Update) -> 1 (Configure) -> keep enabled/interval/attempts/backoff/probe/apply -> "-" (clear feeds) -> b -> q
-	input1 := strings.Join([]string{"u", "1", "", "", "", "", "", "", "-", "b", "q"}, "\n") + "\n"
+	// u (IP Auto-Update) -> 1 (Configure) -> keep enabled/interval/attempts/backoff/refreshCF/probe/apply -> "-" (clear feeds) -> b -> q
+	input1 := strings.Join([]string{"u", "1", "", "", "", "", "", "", "", "-", "b", "q"}, "\n") + "\n"
 	app1 := New(Options{
 		In:          strings.NewReader(input1),
 		Out:         &out1,
@@ -780,8 +780,8 @@ func TestTUIIntervalBoundsBackoffZeroAndStrictHostname(t *testing.T) {
 	// 4. h -> 2: invalid hostname "bad..example.com" rejected.
 	input := strings.Join([]string{
 		"u",
-		"1", "", "3600", "3", "0", "", "", "",
-		"1", "", "59", "3", "0", "", "", "",
+		"1", "", "3600", "3", "0", "false", "", "", "",
+		"1", "", "59", "3", "0", "", "", "", "",
 		"b",
 		"5",
 		"3", "true", "59", "false",
@@ -806,13 +806,79 @@ func TestTUIIntervalBoundsBackoffZeroAndStrictHostname(t *testing.T) {
 	if err := app.Run(context.Background()); err != nil {
 		t.Fatalf("TUI run failed: %v", err)
 	}
-	if len(rawPatches) != 1 || !strings.Contains(rawPatches[0], `"retryBackoffSec":0`) {
-		t.Fatalf("expected exactly 1 valid PATCH with retryBackoffSec:0, got %v", rawPatches)
+	if len(rawPatches) != 1 || !strings.Contains(rawPatches[0], `"retryBackoffSec":0`) || !strings.Contains(rawPatches[0], `"refreshCloudflarePool":false`) {
+		t.Fatalf("expected exactly 1 valid PATCH with retryBackoffSec:0 and refreshCloudflarePool:false, got %v", rawPatches)
 	}
 	if hostsWrites != 0 {
 		t.Fatalf("expected invalid hostname bad..example.com to be rejected before PUT, got %d writes", hostsWrites)
 	}
 	if subPosts != 0 {
 		t.Fatalf("expected invalid subscription interval 59 to be rejected before POST, got %d posts", subPosts)
+	}
+}
+
+func TestPass9TUIPersistedSNIModeAndPlatformGatedRedirectMenu(t *testing.T) {
+	redirectSupported := false
+	var redirectCalls int
+
+	mockCore := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/snapshot":
+			_ = json.NewEncoder(w).Encode(client.Snapshot{
+				Info:          client.CoreInfo{Version: "1.4.3", OS: "windows", Arch: "amd64", Mode: "user"},
+				ConfigVersion: 5,
+				Config:        map[string]any{"proxy": map[string]any{"sniMode": "auto"}},
+				Proxy:         client.ProxyStatus{Running: true, Listen: "127.0.0.1:443", SNIMode: "none", RestartRequired: true},
+				Redirect:      client.RedirectStatus{Supported: redirectSupported, Needed: redirectSupported, Installed: false, LoopbackIP: "127.0.0.1", TargetPort: 8443},
+			})
+		case r.Method == http.MethodPost && (r.URL.Path == "/api/v1/redirect/install" || r.URL.Path == "/api/v1/redirect/remove"):
+			redirectCalls++
+			_ = json.NewEncoder(w).Encode(client.RedirectStatus{Supported: true, Installed: true})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockCore.Close()
+
+	// 1. When Redirect.Supported == false: menuProxyAndCA hides options 7 & 8, refuses 7 cleanly, and displays persisted+active SNI mode.
+	var out1 bytes.Buffer
+	app1 := New(Options{
+		In:          strings.NewReader("9\n7\nq\n"),
+		Out:         &out1,
+		Client:      client.New(client.Config{HTTPURL: mockCore.URL}),
+		Lang:        i18n.EN,
+		WebUIListen: "127.0.0.1:0",
+	})
+	if err := app1.Run(context.Background()); err != nil {
+		t.Fatalf("TUI unsupported-redirect session failed: %v", err)
+	}
+	s1 := out1.String()
+	if !strings.Contains(s1, "SNI=auto (active: none)") {
+		t.Fatalf("expected persisted+active SNI mode in TUI output, got:\n%s", s1)
+	}
+	if strings.Contains(s1, "7) Install Linux 443 Redirect") {
+		t.Fatalf("expected Linux 443 Redirect menu items to be hidden when Redirect.Supported=false, got:\n%s", s1)
+	}
+	if !strings.Contains(s1, "not supported on this platform") || redirectCalls != 0 {
+		t.Fatalf("expected option 7 to be blocked cleanly without calling Core (calls=%d), got:\n%s", redirectCalls, s1)
+	}
+
+	// 2. When Redirect.Supported == true: menuProxyAndCA displays Redirect status & options 7/8 and allows option 7.
+	redirectSupported = true
+	var out2 bytes.Buffer
+	app2 := New(Options{
+		In:          strings.NewReader("9\n7\nq\n"),
+		Out:         &out2,
+		Client:      client.New(client.Config{HTTPURL: mockCore.URL}),
+		Lang:        i18n.EN,
+		WebUIListen: "127.0.0.1:0",
+	})
+	if err := app2.Run(context.Background()); err != nil {
+		t.Fatalf("TUI supported-redirect session failed: %v", err)
+	}
+	s2 := out2.String()
+	if !strings.Contains(s2, "7) Install Linux 443 Redirect") || !strings.Contains(s2, "127.0.0.1:8443") || redirectCalls != 1 {
+		t.Fatalf("expected Linux 443 Redirect status & action when Supported=true (calls=%d), got:\n%s", redirectCalls, s2)
 	}
 }

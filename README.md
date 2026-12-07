@@ -38,9 +38,9 @@ Every operational command supports `--json` for scripting and accepts global fla
 | **Status & Modes** | `status`, `mode`, `version` |
 | **Optimization & Hosts** | `test`, `apply`, `hosts`, `restore`, `backups` |
 | **Rules & Subscriptions** | `rules`, `sub` |
-| **Proxy, CA & CDN Pools** | `proxy`, `ca`, `cf` |
+| **Proxy, CA & CDN Pools** | `proxy`, `redirect`, `ca`, `cf` |
 | **Automation & Schedules** | `scheduler`, `ip-update`, `speed-test` |
-| **Diagnostics & Telemetry** | `health`, `doctor`, `logs`, `support-bundle`, `audit` |
+| **Diagnostics & Telemetry** | `resolvers`, `health`, `doctor`, `logs`, `support-bundle`, `audit` |
 | **Runtime, WebUI & Updates** | `core`, `service`, `webui`, `update` |
 
 Common examples:
@@ -62,6 +62,7 @@ Common examples:
 ./nhctl rules list
 ./nhctl sub sync-all --apply
 ./nhctl proxy status
+./nhctl redirect status
 ./nhctl ca status
 ./nhctl cf custom --provider bunny set 185.152.64.1
 
@@ -71,6 +72,7 @@ Common examples:
 ./nhctl speed-test status
 ./nhctl health
 ./nhctl doctor
+./nhctl resolvers bench
 ./nhctl logs --min-level warn -f
 ./nhctl support-bundle > bundle.json
 ./nhctl audit --limit 50

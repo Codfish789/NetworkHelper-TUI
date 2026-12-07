@@ -138,8 +138,8 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 		port := fs.Int("port", 0, "Optional probe port")
 		probeURL := fs.String("probe-url", "", "Optional probe URL")
 		note := fs.String("note", "", "Optional note")
-		enabledStr := fs.String("enabled", "true", "Enable rule (true|false)")
-		forceCFStr := fs.String("force-cloudflare", "false", "Force Cloudflare edge pool (true|false)")
+		enabledFlag := fs.Bool("enabled", true, "Enable rule")
+		forceCFFlag := fs.Bool("force-cloudflare", false, "Force Cloudflare edge pool")
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
@@ -152,27 +152,17 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 			fmt.Fprintln(os.Stderr, "usage: nhctl rules add --id <id> --domains <d1,d2> [--name ...] [--group Custom] [--static-ips ...]")
 			return 2
 		}
-		en, berr := parseBoolStrict("--enabled", *enabledStr)
-		if berr != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", berr)
-			return 2
-		}
-		forceCF, cerr := parseBoolStrict("--force-cloudflare", *forceCFStr)
-		if cerr != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", cerr)
-			return 2
-		}
 		rule := client.Rule{
 			ID:              strings.TrimSpace(*id),
 			Name:            strings.TrimSpace(*name),
 			Group:           strings.TrimSpace(*group),
-			Enabled:         en,
+			Enabled:         *enabledFlag,
 			Domains:         domList,
 			ResolveDomains:  splitCSV(*resolveDomains),
 			StaticIPs:       splitCSV(*staticIPs),
 			Port:            *port,
 			ProbeURL:        strings.TrimSpace(*probeURL),
-			ForceCloudflare: forceCF,
+			ForceCloudflare: *forceCFFlag,
 			Note:            strings.TrimSpace(*note),
 		}
 		resp, err := cli.UpsertRule(ctx, rule)
@@ -261,7 +251,7 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 			fmt.Fprintf(os.Stderr, "rules export error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		_, _ = os.Stdout.Write(raw)
+		writeRawOrSanitizedStdout(raw)
 		return 0
 
 	default:

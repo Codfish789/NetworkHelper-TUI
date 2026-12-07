@@ -10,10 +10,13 @@ import (
 )
 
 const (
-	defaultAuthFailureLimit  = 10
-	defaultAuthFailureWindow = 60 * time.Second
-	defaultAuthBlockDuration = 60 * time.Second
-	maxAuthLimiterKeys       = 4096
+	defaultAuthFailureLimit                = 10
+	defaultAuthFailureWindow               = 60 * time.Second
+	defaultAuthBlockDuration               = 60 * time.Second
+	defaultGlobalExternalAuthFailureLimit  = 50
+	defaultGlobalExternalAuthFailureWindow = 60 * time.Second
+	defaultGlobalExternalAuthBlockDuration = 60 * time.Second
+	maxAuthLimiterKeys                     = 4096
 )
 
 type authFailBucket struct {
@@ -23,23 +26,31 @@ type authFailBucket struct {
 	lastSeen     time.Time
 }
 
-// authRateLimiter throttles repeated failed WebUI Bearer/ticket authentication attempts per remote IP.
+// authRateLimiter throttles repeated failed WebUI Bearer/ticket authentication attempts
+// per remote IP as well as across a global bucket for external (non-loopback) clients.
 type authRateLimiter struct {
-	mu            sync.Mutex
-	limit         int
-	window        time.Duration
-	blockDuration time.Duration
-	maxKeys       int
-	buckets       map[string]*authFailBucket
+	mu                          sync.Mutex
+	limit                       int
+	window                      time.Duration
+	blockDuration               time.Duration
+	globalExternalLimit         int
+	globalExternalWindow        time.Duration
+	globalExternalBlockDuration time.Duration
+	maxKeys                     int
+	buckets                     map[string]*authFailBucket
+	globalExternal              *authFailBucket
 }
 
 func newAuthRateLimiter() *authRateLimiter {
 	return &authRateLimiter{
-		limit:         defaultAuthFailureLimit,
-		window:        defaultAuthFailureWindow,
-		blockDuration: defaultAuthBlockDuration,
-		maxKeys:       maxAuthLimiterKeys,
-		buckets:       make(map[string]*authFailBucket),
+		limit:                       defaultAuthFailureLimit,
+		window:                      defaultAuthFailureWindow,
+		blockDuration:               defaultAuthBlockDuration,
+		globalExternalLimit:         defaultGlobalExternalAuthFailureLimit,
+		globalExternalWindow:        defaultGlobalExternalAuthFailureWindow,
+		globalExternalBlockDuration: defaultGlobalExternalAuthBlockDuration,
+		maxKeys:                     maxAuthLimiterKeys,
+		buckets:                     make(map[string]*authFailBucket),
 	}
 }
 
@@ -70,27 +81,34 @@ func authRateLimitKey(remoteAddr string) (key string, isLoopbackIP bool) {
 	return prefix.String() + "/64", false
 }
 
-func (l *authRateLimiter) isBlocked(key string, now time.Time) (time.Duration, bool) {
+func (l *authRateLimiter) isBlocked(key string, isLoopbackIP bool, now time.Time) (time.Duration, bool) {
 	if l == nil {
 		return 0, false
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	b, ok := l.buckets[key]
-	if !ok {
-		return 0, false
+	if b, ok := l.buckets[key]; ok {
+		b.lastSeen = now
+		if now.Before(b.blockedUntil) {
+			return b.blockedUntil.Sub(now), true
+		}
+		if !b.blockedUntil.IsZero() {
+			delete(l.buckets, key)
+		}
 	}
-	b.lastSeen = now
-	if now.Before(b.blockedUntil) {
-		return b.blockedUntil.Sub(now), true
-	}
-	if !b.blockedUntil.IsZero() {
-		delete(l.buckets, key)
+	if !isLoopbackIP && l.globalExternal != nil {
+		l.globalExternal.lastSeen = now
+		if now.Before(l.globalExternal.blockedUntil) {
+			return l.globalExternal.blockedUntil.Sub(now), true
+		}
+		if !l.globalExternal.blockedUntil.IsZero() {
+			l.globalExternal = nil
+		}
 	}
 	return 0, false
 }
 
-func (l *authRateLimiter) recordFailure(key string, now time.Time) (time.Duration, bool) {
+func (l *authRateLimiter) recordFailure(key string, isLoopbackIP bool, now time.Time) (time.Duration, bool) {
 	if l == nil {
 		return 0, false
 	}
@@ -106,20 +124,57 @@ func (l *authRateLimiter) recordFailure(key string, now time.Time) (time.Duratio
 		l.buckets[key] = b
 	}
 	b.lastSeen = now
+	var retryAfter time.Duration
+	blocked := false
 	if now.Before(b.blockedUntil) {
-		return b.blockedUntil.Sub(now), true
+		retryAfter = b.blockedUntil.Sub(now)
+		blocked = true
+	} else {
+		if !b.blockedUntil.IsZero() || now.Sub(b.windowStart) >= l.window {
+			b.windowStart = now
+			b.failures = 0
+			b.blockedUntil = time.Time{}
+		}
+		b.failures++
+		if b.failures >= l.limit {
+			b.blockedUntil = now.Add(l.blockDuration)
+			retryAfter = l.blockDuration
+			blocked = true
+		}
 	}
-	if !b.blockedUntil.IsZero() || now.Sub(b.windowStart) >= l.window {
-		b.windowStart = now
-		b.failures = 0
-		b.blockedUntil = time.Time{}
+
+	if !isLoopbackIP && l.globalExternalLimit > 0 {
+		gb := l.globalExternal
+		if gb == nil {
+			gb = &authFailBucket{
+				windowStart: now,
+				lastSeen:    now,
+			}
+			l.globalExternal = gb
+		}
+		gb.lastSeen = now
+		if now.Before(gb.blockedUntil) {
+			if rem := gb.blockedUntil.Sub(now); rem > retryAfter {
+				retryAfter = rem
+			}
+			blocked = true
+		} else {
+			if !gb.blockedUntil.IsZero() || now.Sub(gb.windowStart) >= l.globalExternalWindow {
+				gb.windowStart = now
+				gb.failures = 0
+				gb.blockedUntil = time.Time{}
+			}
+			gb.failures++
+			if gb.failures >= l.globalExternalLimit {
+				gb.blockedUntil = now.Add(l.globalExternalBlockDuration)
+				if l.globalExternalBlockDuration > retryAfter {
+					retryAfter = l.globalExternalBlockDuration
+				}
+				blocked = true
+			}
+		}
 	}
-	b.failures++
-	if b.failures >= l.limit {
-		b.blockedUntil = now.Add(l.blockDuration)
-		return l.blockDuration, true
-	}
-	return 0, false
+	return retryAfter, blocked
 }
 
 func (l *authRateLimiter) recordSuccess(key string) {
@@ -137,6 +192,7 @@ func (l *authRateLimiter) reset() {
 	}
 	l.mu.Lock()
 	clear(l.buckets)
+	l.globalExternal = nil
 	l.mu.Unlock()
 }
 

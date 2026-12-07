@@ -587,6 +587,84 @@ func hardenWindowsTree(root string, adminSID *windows.SID, dirDACL, fileDACL *wi
 	return nil
 }
 
+func validateWindowsServiceDataDirPath(abs string) error {
+	clean := filepath.Clean(abs)
+	vol := filepath.VolumeName(clean)
+	if len(vol) != 2 || vol[1] != ':' {
+		return fmt.Errorf("refusing invalid Windows service dataDir: %s", abs)
+	}
+	root := vol + `\`
+	if strings.EqualFold(clean, root) || strings.EqualFold(clean, vol) {
+		return fmt.Errorf("refusing filesystem drive root as service dataDir: %s (use a dedicated subdirectory)", clean)
+	}
+
+	// Reject SystemRoot / Windows directory and any subpath beneath it.
+	sysRoots := []string{`C:\Windows`}
+	if sd := strings.TrimSpace(os.Getenv("SystemDrive")); len(sd) == 2 && sd[1] == ':' {
+		sysRoots = append(sysRoots, sd+`\Windows`)
+	}
+	for _, envName := range []string{"SystemRoot", "WINDIR"} {
+		if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
+			sysRoots = append(sysRoots, filepath.Clean(v))
+		}
+	}
+	for _, sr := range sysRoots {
+		if isSameOrSubpathWin(clean, sr) {
+			return fmt.Errorf("refusing Windows system directory as service dataDir: %s", clean)
+		}
+	}
+
+	// Reject exact critical shared OS / user root directories (must be a dedicated subdirectory).
+	sharedRoots := []string{
+		`C:\ProgramData`,
+		`C:\Program Files`,
+		`C:\Program Files (x86)`,
+		`C:\Users`,
+		`C:\Users\Public`,
+		`C:\PerfLogs`,
+		`C:\Recovery`,
+	}
+	if sd := strings.TrimSpace(os.Getenv("SystemDrive")); len(sd) == 2 && sd[1] == ':' {
+		sharedRoots = append(sharedRoots,
+			sd+`\ProgramData`,
+			sd+`\Program Files`,
+			sd+`\Program Files (x86)`,
+			sd+`\Users`,
+			sd+`\Users\Public`,
+			sd+`\PerfLogs`,
+			sd+`\Recovery`,
+		)
+	}
+	for _, envName := range []string{
+		"ProgramData",
+		"ProgramFiles",
+		"ProgramFiles(x86)",
+		"ProgramW6432",
+		"LOCALAPPDATA",
+		"APPDATA",
+		"TEMP",
+		"TMP",
+		"USERPROFILE",
+		"PUBLIC",
+	} {
+		if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
+			sharedRoots = append(sharedRoots, filepath.Clean(v))
+		}
+	}
+	if td := strings.TrimSpace(os.TempDir()); td != "" {
+		sharedRoots = append(sharedRoots, filepath.Clean(td))
+	}
+	for _, sr := range sharedRoots {
+		if sr == "" {
+			continue
+		}
+		if strings.EqualFold(clean, filepath.Clean(sr)) {
+			return fmt.Errorf("refusing critical shared OS/user root directory as service dataDir: %s (use a dedicated subdirectory)", clean)
+		}
+	}
+	return nil
+}
+
 // verifyAndHardenServiceDataDir verifies fixed local drive, ancestor ACLs, and reparse points BEFORE resolving paths,
 // then reclaims ownership and applies protected SYSTEM/Administrators-only DACLs on the managed
 // NetworkHelper root (including C:\ProgramData\NetworkHelper), intermediate directories, dataDir,
@@ -594,6 +672,9 @@ func hardenWindowsTree(root string, adminSID *windows.SID, dirDACL, fileDACL *wi
 func verifyAndHardenServiceDataDir(dir string) error {
 	abs, err := verifyWindowsFixedLocalPath(dir)
 	if err != nil {
+		return fmt.Errorf("validate service dataDir %s: %w", dir, err)
+	}
+	if err := validateWindowsServiceDataDirPath(abs); err != nil {
 		return fmt.Errorf("validate service dataDir %s: %w", dir, err)
 	}
 	topDown := windowsTopDownChain(abs)

@@ -22,10 +22,22 @@ try {
             go build -trimpath -ldflags $LdFlags -o "bin/nhctl.exe" ./cmd/nhctl
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         }
-        "fmt"  { gofmt -s -w . }
-        "vet"  { go vet ./... }
-        "test" { go test -count=1 ./... }
-        "race" { go test -race -count=1 ./... }
+        "fmt"  {
+            gofmt -s -w .
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+        "vet"  {
+            go vet ./...
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+        "test" {
+            go test -count=1 ./...
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
+        "race" {
+            go test -race -count=1 ./...
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        }
         "dist" {
             if (Test-Path "dist") { Remove-Item -Recurse -Force "dist" }
             New-Item -ItemType Directory -Force -Path "dist" | Out-Null

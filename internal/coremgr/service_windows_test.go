@@ -358,3 +358,44 @@ func TestWindowsProtectedDirCreationAndFileIDIdentity(t *testing.T) {
 		t.Fatalf("expected hardenWindowsFile on hardlink to return errRefusedWindowsObject, got: %v", herr)
 	}
 }
+
+func TestValidateWindowsServiceDataDirRejectsRootsAndSharedOSDirs(t *testing.T) {
+	rejected := []string{
+		`C:\`,
+		`C:\Windows`,
+		`C:\Windows\System32`,
+		`C:\ProgramData`,
+		`C:\ProgramData\`,
+		`C:\Program Files`,
+		`C:\Program Files (x86)`,
+		`C:\Users`,
+		`C:\Users\Public`,
+		`C:\PerfLogs`,
+		`C:\Recovery`,
+	}
+	for _, envName := range []string{"SystemRoot", "ProgramData", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP"} {
+		if v := strings.TrimSpace(os.Getenv(envName)); v != "" {
+			rejected = append(rejected, v)
+		}
+	}
+	for _, bad := range rejected {
+		if err := validateWindowsServiceDataDirPath(bad); err == nil {
+			t.Errorf("expected validateWindowsServiceDataDirPath(%q) to reject root/shared OS dir", bad)
+		}
+		if err := verifyAndHardenServiceDataDir(bad); err == nil {
+			t.Errorf("expected verifyAndHardenServiceDataDir(%q) to fail without mutating shared dir", bad)
+		} else if !strings.Contains(strings.ToLower(err.Error()), "refusing") {
+			t.Errorf("expected explicit refusal error for %q, got: %v", bad, err)
+		}
+	}
+
+	// Dedicated subdirectories pass path validation.
+	for _, good := range []string{
+		`C:\ProgramData\NetworkHelper\core`,
+		`C:\NetworkHelper\core-data`,
+	} {
+		if err := validateWindowsServiceDataDirPath(good); err != nil {
+			t.Errorf("expected dedicated subdirectory %q to pass validateWindowsServiceDataDirPath, got: %v", good, err)
+		}
+	}
+}

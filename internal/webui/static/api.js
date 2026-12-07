@@ -343,8 +343,8 @@
   function updateVersionBadge() {
     const verEl = $("tuiVersion");
     const ver = state.webuiCfg?.version || state.updateInfo?.currentVersion || "";
-    if (verEl && ver) {
-      verEl.textContent = ver.startsWith("v") ? ver : `v${ver}`;
+    if (verEl) {
+      verEl.textContent = ver ? (ver.startsWith("v") ? ver : `v${ver}`) : "—";
     }
     const dot = $("updateAvailableDot");
     if (dot) {
@@ -371,7 +371,8 @@
     state.updateChecking = true;
     updateVersionBadge();
     try {
-      const info = await api("GET", "/webui/update/check", undefined, { signal: opts.signal });
+      const url = opts.refresh ? "/webui/update/check?refresh=1" : "/webui/update/check";
+      const info = await api("GET", url, undefined, { signal: opts.signal });
       if (info && typeof info === "object") {
         state.updateInfo = info;
       }

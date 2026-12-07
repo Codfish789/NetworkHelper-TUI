@@ -61,3 +61,43 @@ func TestUnixOpenNonblockRejectsFIFOWithoutHangingAndClearsNonblockOnRegularFile
 		t.Fatalf("expected O_NONBLOCK to be cleared after regular-file verification, flags=0x%x", flags)
 	}
 }
+
+func TestUnixCheckAndReadPrivateFile(t *testing.T) {
+	dir := t.TempDir()
+	privPath := filepath.Join(dir, "secret.txt")
+	if err := os.WriteFile(privPath, []byte("top-secret-value-123456"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckPrivateFile(privPath); err != nil {
+		t.Fatalf("expected 0600 file to pass CheckPrivateFile, got %v", err)
+	}
+	got, err := ReadBoundedPrivateFile(privPath, 1024)
+	if err != nil || string(got) != "top-secret-value-123456" {
+		t.Fatalf("ReadBoundedPrivateFile(0600) = (%q, %v)", string(got), err)
+	}
+
+	// Group/world readable or writable permissions MUST fail closed.
+	for _, badMode := range []os.FileMode{0o640, 0o644, 0o604, 0o660, 0o666, 0o601} {
+		if err := os.Chmod(privPath, badMode); err != nil {
+			t.Fatal(err)
+		}
+		if err := CheckPrivateFile(privPath); err == nil {
+			t.Errorf("expected mode %04o to be rejected by CheckPrivateFile", badMode)
+		}
+		if _, err := ReadBoundedPrivateFile(privPath, 1024); err == nil {
+			t.Errorf("expected mode %04o to be rejected by ReadBoundedPrivateFile", badMode)
+		}
+	}
+
+	// Symlink to a 0600 file MUST fail closed.
+	if err := os.Chmod(privPath, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(dir, "secret.link")
+	if err := os.Symlink(privPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckPrivateFile(linkPath); err == nil {
+		t.Fatalf("expected symlink to be rejected by CheckPrivateFile")
+	}
+}

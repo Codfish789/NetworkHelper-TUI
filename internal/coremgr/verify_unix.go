@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -89,15 +90,82 @@ func verifyAndHardenUnixChildren(root string, depth int) error {
 	return nil
 }
 
+var forbiddenUnixServiceDataDirs = map[string]struct{}{
+	"/":                            {},
+	"/bin":                         {},
+	"/boot":                        {},
+	"/dev":                         {},
+	"/etc":                         {},
+	"/home":                        {},
+	"/lib":                         {},
+	"/lib64":                       {},
+	"/opt":                         {},
+	"/proc":                        {},
+	"/root":                        {},
+	"/run":                         {},
+	"/sbin":                        {},
+	"/srv":                         {},
+	"/sys":                         {},
+	"/tmp":                         {},
+	"/usr":                         {},
+	"/usr/local":                   {},
+	"/var":                         {},
+	"/var/lib":                     {},
+	"/var/log":                     {},
+	"/var/run":                     {},
+	"/Applications":                {},
+	"/Library":                     {},
+	"/Library/Application Support": {},
+	"/System":                      {},
+	"/Users":                       {},
+	"/Volumes":                     {},
+	"/private":                     {},
+	"/private/etc":                 {},
+	"/private/var":                 {},
+	"/private/tmp":                 {},
+}
+
+func validateUnixServiceDataDirPath(abs string) error {
+	clean := filepath.Clean(abs)
+	if clean == "" || !filepath.IsAbs(clean) {
+		return fmt.Errorf("refusing non-absolute service dataDir: %s", abs)
+	}
+	if _, bad := forbiddenUnixServiceDataDirs[clean]; bad {
+		return fmt.Errorf("refusing filesystem root or critical shared OS directory as service dataDir: %s (use a dedicated subdirectory)", clean)
+	}
+	for _, pseudo := range []string{"/proc", "/sys", "/dev"} {
+		if strings.HasPrefix(clean, pseudo+"/") {
+			return fmt.Errorf("refusing virtual/device OS path as service dataDir: %s", clean)
+		}
+	}
+	// Reject bare user/temp shared roots themselves.
+	if td := filepath.Clean(os.TempDir()); td != "" && td != "." && clean == td {
+		return fmt.Errorf("refusing shared temporary directory root as service dataDir: %s (use a dedicated subdirectory)", clean)
+	}
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" && clean == filepath.Clean(home) {
+		return fmt.Errorf("refusing user home root directory as service dataDir: %s (use a dedicated subdirectory)", clean)
+	}
+	if cfgDir, err := os.UserConfigDir(); err == nil && strings.TrimSpace(cfgDir) != "" && clean == filepath.Clean(cfgDir) {
+		return fmt.Errorf("refusing user config root directory as service dataDir: %s (use a dedicated subdirectory)", clean)
+	}
+	return nil
+}
+
 // verifyAndHardenServiceDataDir rejects symlinks and verifies root ownership + non-group/world-writable
 // permissions along the entire ancestor chain BEFORE resolving paths, creates missing directories
 // safely with 0700 root ownership, and verifies/hardens child entries inside dataDir.
 func verifyAndHardenServiceDataDir(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return fmt.Errorf("service dataDir cannot be empty")
+	}
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return fmt.Errorf("resolve service dataDir %s: %w", dir, err)
 	}
 	abs = filepath.Clean(abs)
+	if err := validateUnixServiceDataDirPath(abs); err != nil {
+		return err
+	}
 	topDown := unixTopDownChain(abs)
 	if len(topDown) == 0 {
 		return fmt.Errorf("invalid service dataDir %s", dir)

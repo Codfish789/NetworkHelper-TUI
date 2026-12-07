@@ -53,3 +53,25 @@ func OpenAppendRegularNoFollow(path string, perm os.FileMode) (*os.File, error) 
 	}
 	return f, nil
 }
+
+func checkOpenPrivateFile(f *os.File, path string) error {
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat private file %s: %w", path, err)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s must be a regular non-symlink file", path)
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("unable to verify owner of private file %s", path)
+	}
+	euid := uint32(os.Geteuid())
+	if st.Uid != 0 && st.Uid != euid {
+		return fmt.Errorf("refusing private file %s owned by uid %d (expected root or current euid %d)", path, st.Uid, euid)
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return fmt.Errorf("refusing private file %s with overly permissive mode %04o (remove group/other permissions, e.g. chmod 0600)", path, perm)
+	}
+	return nil
+}

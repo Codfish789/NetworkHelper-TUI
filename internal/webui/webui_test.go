@@ -406,7 +406,7 @@ func TestWebUICustomizableConfigGuardrailsAndPersistence(t *testing.T) {
 
 func TestWebUIDynamicClientProviderPicksUpCoreRestart(t *testing.T) {
 	var activeSecret atomic.Value
-	activeSecret.Store("secret-v1")
+	activeSecret.Store("secret-v1-0123456789abcdef")
 
 	coreMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		want := activeSecret.Load().(string)
@@ -419,7 +419,7 @@ func TestWebUIDynamicClientProviderPicksUpCoreRestart(t *testing.T) {
 	defer coreMock.Close()
 
 	var currentCli atomic.Pointer[client.Client]
-	currentCli.Store(client.New(client.Config{HTTPURL: coreMock.URL, Secret: "secret-v1"}))
+	currentCli.Store(client.New(client.Config{HTTPURL: coreMock.URL, Secret: "secret-v1-0123456789abcdef"}))
 
 	srv := NewServer(Options{
 		Listen:         "127.0.0.1:0",
@@ -438,8 +438,8 @@ func TestWebUIDynamicClientProviderPicksUpCoreRestart(t *testing.T) {
 	}
 	_ = r1.Body.Close()
 
-	activeSecret.Store("secret-v2")
-	currentCli.Store(client.New(client.Config{HTTPURL: coreMock.URL, Secret: "secret-v2"}))
+	activeSecret.Store("secret-v2-0123456789abcdef")
+	currentCli.Store(client.New(client.Config{HTTPURL: coreMock.URL, Secret: "secret-v2-0123456789abcdef"}))
 
 	r2, err := http.Get(baseURL + "/api/v1/info")
 	if err != nil || r2.StatusCode != http.StatusOK {
@@ -609,7 +609,7 @@ func TestWebUIAuth401VsCore502AndReadDeadlineClear(t *testing.T) {
 
 	srv := NewServer(Options{
 		Listen: "127.0.0.1:0",
-		Client: client.New(client.Config{HTTPURL: coreMock.URL, Secret: "old-secret"}),
+		Client: client.New(client.Config{HTTPURL: coreMock.URL, Secret: "old-secret-0123456789abcdef"}),
 		OnCoreUnauthorized: func() {
 			refreshCount.Add(1)
 		},
@@ -924,7 +924,7 @@ func TestWebUIAuthDowngradeOverrideClearRateLimitAndBadCoreClient(t *testing.T) 
 	}
 
 	// 4. proxyToCore MUST fail closed when Client.Err() != nil (cleartext non-loopback Core URL).
-	badCli := client.New(client.Config{HTTPURL: "http://192.0.2.10:35566", Secret: "top-secret"})
+	badCli := client.New(client.Config{HTTPURL: "http://192.0.2.10:35566", Secret: "top-secret-0123456789abcdef"})
 	defer badCli.Close()
 	badCoreSrv := NewServer(Options{
 		Listen: "127.0.0.1:0",

@@ -3,15 +3,23 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"net/netip"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/Codfish789/NetworkHelper-TUI/internal/client"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/safefs"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/termutil"
+)
+
+var (
+	logsFollowRetryBase = 500 * time.Millisecond
+	logsFollowRetryMax  = 10 * time.Second
 )
 
 func runStatusCommand(ctx context.Context, cli *client.Client, subArgs []string, asJSON bool) int {
@@ -43,7 +51,7 @@ func runStatusCommand(ctx context.Context, cli *client.Client, subArgs []string,
 		restartTag = " [restart required]"
 	}
 	fmt.Printf("Proxy    : running=%v listen=%s sni=%s%s\n",
-		snap.Proxy.Running, termutil.Sanitize(snap.Proxy.Listen), termutil.Sanitize(snap.Proxy.SNIMode), restartTag)
+		snap.Proxy.Running, termutil.Sanitize(snap.Proxy.Listen), termutil.Sanitize(snap.DisplayProxySNIMode()), restartTag)
 	fmt.Printf("Scheduler: running=%v runs=%d healthChecks=%d\n", snap.Scheduler.Running, snap.Scheduler.RunCount, snap.Scheduler.HealthCount)
 	fmt.Printf("IP Update: running=%v (%d attempts/%ds, spacing=%ds, total=%d)\n",
 		snap.IPAutoUpdate.Running, snap.IPAutoUpdate.AttemptsPerInterval, snap.IPAutoUpdate.IntervalSec, snap.IPAutoUpdate.AttemptSpacingSec, snap.IPAutoUpdate.TotalAttempts)
@@ -73,13 +81,13 @@ func runModeCommand(ctx context.Context, cli *client.Client, subArgs []string, a
 			printJSON(snap.Modes)
 		} else {
 			fmt.Printf("Effective Mode : %s\nHosts Optimize : %v\nSNI Guard      : %v\nProxy SNI Mode : %s\n",
-				termutil.Sanitize(snap.Modes.EffectiveMode), snap.Modes.HostsOptimize, snap.Modes.SNIGuard, termutil.Sanitize(snap.Proxy.SNIMode))
+				termutil.Sanitize(snap.Modes.EffectiveMode), snap.Modes.HostsOptimize, snap.Modes.SNIGuard, termutil.Sanitize(snap.DisplayProxySNIMode()))
 		}
 		return 0
 	}
 	mfs := flag.NewFlagSet("mode", flag.ContinueOnError)
-	hoStr := mfs.String("hosts-optimize", "", "enable/disable Hosts Optimize (true|false)")
-	sgStr := mfs.String("sni-guard", "", "enable/disable SNI Guard (true|false)")
+	hoFlag := mfs.Bool("hosts-optimize", false, "enable/disable Hosts Optimize")
+	sgFlag := mfs.Bool("sni-guard", false, "enable/disable SNI Guard")
 	sniModeStr := mfs.String("proxy-sni-mode", "", "Proxy SNI mode (auto|real|random|empty)")
 	if err := mfs.Parse(subArgs); err != nil {
 		return 2
@@ -88,22 +96,14 @@ func runModeCommand(ctx context.Context, cli *client.Client, subArgs []string, a
 		fmt.Fprintf(os.Stderr, "unexpected mode arguments: %v\n", mfs.Args())
 		return 2
 	}
+	visited := map[string]bool{}
+	mfs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 	patch := map[string]any{"expectedVersion": snap.ConfigVersion}
-	if *hoStr != "" {
-		v, berr := parseBoolStrict("--hosts-optimize", *hoStr)
-		if berr != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", berr)
-			return 2
-		}
-		patch["hostsOptimize"] = v
+	if visited["hosts-optimize"] {
+		patch["hostsOptimize"] = *hoFlag
 	}
-	if *sgStr != "" {
-		v, berr := parseBoolStrict("--sni-guard", *sgStr)
-		if berr != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", berr)
-			return 2
-		}
-		patch["sniGuard"] = v
+	if visited["sni-guard"] {
+		patch["sniGuard"] = *sgFlag
 	}
 	if *sniModeStr != "" {
 		m := strings.ToLower(strings.TrimSpace(*sniModeStr))
@@ -114,7 +114,7 @@ func runModeCommand(ctx context.Context, cli *client.Client, subArgs []string, a
 		patch["proxySniMode"] = m
 	}
 	if len(patch) == 1 {
-		fmt.Fprintln(os.Stderr, "specify --hosts-optimize=true|false, --sni-guard=true|false, and/or --proxy-sni-mode=auto|real|random|empty")
+		fmt.Fprintln(os.Stderr, "specify --hosts-optimize[=true|false], --sni-guard[=true|false], and/or --proxy-sni-mode=auto|real|random|empty")
 		return 2
 	}
 	if _, err := cli.PatchConfig(ctx, patch); err != nil {
@@ -129,12 +129,12 @@ func runModeCommand(ctx context.Context, cli *client.Client, subArgs []string, a
 	if asJSON {
 		printJSON(map[string]any{
 			"modes":           updated.Modes,
-			"proxySniMode":    updated.Proxy.SNIMode,
+			"proxySniMode":    updated.ConfiguredProxySNIMode(),
 			"restartRequired": updated.Proxy.RestartRequired,
 		})
 	} else {
 		fmt.Printf("Updated Modes -> effective=%s (hostsOptimize=%v, sniGuard=%v, proxySniMode=%s)\n",
-			termutil.Sanitize(updated.Modes.EffectiveMode), updated.Modes.HostsOptimize, updated.Modes.SNIGuard, termutil.Sanitize(updated.Proxy.SNIMode))
+			termutil.Sanitize(updated.Modes.EffectiveMode), updated.Modes.HostsOptimize, updated.Modes.SNIGuard, termutil.Sanitize(updated.DisplayProxySNIMode()))
 		if updated.Proxy.RestartRequired {
 			fmt.Println("Notice: Proxy restart required (`nhctl proxy restart`) for the new SNI mode to take effect.")
 		}
@@ -273,7 +273,30 @@ func matchesLogFilter(l client.LogEntry, exactLevel, minLevel, component, search
 	return true
 }
 
+func isPermanentLogsStreamError(err error, hasProvider bool) bool {
+	if err == nil {
+		return false
+	}
+	var apiErr *client.APIError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	if apiErr.Status == http.StatusUnauthorized && hasProvider {
+		// Core may have restarted with a rotated secret; refreshing the provider can recover.
+		return false
+	}
+	return apiErr.Status >= 400 && apiErr.Status < 500 && apiErr.Status != http.StatusTooManyRequests
+}
+
 func runLogsCommand(ctx context.Context, cli *client.Client, subArgs []string, asJSON bool) int {
+	return runLogsCommandInternal(ctx, cli, nil, subArgs, asJSON)
+}
+
+func runLogsCommandWithProvider(ctx context.Context, prov *client.Provider, subArgs []string, asJSON bool) int {
+	return runLogsCommandInternal(ctx, prov.Current(), prov, subArgs, asJSON)
+}
+
+func runLogsCommandInternal(ctx context.Context, cli *client.Client, prov *client.Provider, subArgs []string, asJSON bool) int {
 	if len(subArgs) > 0 && !strings.HasPrefix(subArgs[0], "-") {
 		action := strings.ToLower(strings.TrimSpace(subArgs[0]))
 		rest := subArgs[1:]
@@ -500,6 +523,15 @@ func runLogsCommand(ctx context.Context, cli *client.Client, subArgs []string, a
 				}
 			}
 		}
+	} else if follow && *limit == 0 {
+		// Anchor silently to current log head without emitting historic lines.
+		if head, herr := cli.LogsWithQuery(ctx, client.LogsQuery{Limit: 1}); herr == nil {
+			for _, e := range head {
+				if e.Seq > lastSeq {
+					lastSeq = e.Seq
+				}
+			}
+		}
 	}
 
 	if !follow {
@@ -520,7 +552,7 @@ func runLogsCommand(ctx context.Context, cli *client.Client, subArgs []string, a
 		return 0
 	}
 
-	// Stream mode (--follow / -f)
+	// Stream mode (--follow / -f) with automatic reconnect & exponential backoff on EOF / Core restart.
 	for _, l := range entries {
 		if asJSON {
 			_ = json.NewEncoder(os.Stdout).Encode(l)
@@ -528,21 +560,82 @@ func runLogsCommand(ctx context.Context, cli *client.Client, subArgs []string, a
 			fmt.Println(formatLogLine(l, *showFields))
 		}
 	}
-	err := cli.StreamLogEventsWithInstance(ctx, lastSeq, knownInstanceID, func(l client.LogEntry) {
-		if !matchesLogFilter(l, lvl, minLvl, comp, q) {
-			return
-		}
-		if asJSON {
-			_ = json.NewEncoder(os.Stdout).Encode(l)
-		} else {
-			fmt.Println(formatLogLine(l, *showFields))
-		}
-	})
-	if err != nil && ctx.Err() == nil {
-		fmt.Fprintf(os.Stderr, "logs follow error: %s\n", termutil.Sanitize(err.Error()))
-		return 1
+
+	curCli := cli
+	backoff := logsFollowRetryBase
+	if backoff <= 0 {
+		backoff = 500 * time.Millisecond
 	}
-	return 0
+	maxBackoff := logsFollowRetryMax
+	if maxBackoff < backoff {
+		maxBackoff = backoff
+	}
+	suppressUnanchored := *limit == 0
+
+	for {
+		if ctx.Err() != nil {
+			return 0
+		}
+		startedAt := time.Now()
+		delivered := false
+		err := curCli.StreamLogEventsWithOptions(ctx, client.StreamLogsOptions{
+			SinceSeq:           lastSeq,
+			KnownInstanceID:    knownInstanceID,
+			SuppressUnanchored: suppressUnanchored,
+			OnState: func(seq int64, instID string) {
+				lastSeq = seq
+				if instID != "" {
+					knownInstanceID = instID
+				}
+			},
+		}, func(l client.LogEntry) {
+			delivered = true
+			if !matchesLogFilter(l, lvl, minLvl, comp, q) {
+				return
+			}
+			if asJSON {
+				_ = json.NewEncoder(os.Stdout).Encode(l)
+			} else {
+				fmt.Println(formatLogLine(l, *showFields))
+			}
+		})
+		if ctx.Err() != nil {
+			return 0
+		}
+		if isPermanentLogsStreamError(err, prov != nil) {
+			fmt.Fprintf(os.Stderr, "logs follow error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if delivered || time.Since(startedAt) >= 5*time.Second {
+			backoff = logsFollowRetryBase
+			if backoff <= 0 {
+				backoff = 500 * time.Millisecond
+			}
+		}
+		reason := "stream closed"
+		if err != nil {
+			reason = termutil.Sanitize(err.Error())
+		}
+		fmt.Fprintf(os.Stderr, "logs stream disconnected (%s); reconnecting in %s...\n", reason, backoff)
+
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return 0
+		case <-timer.C:
+		}
+		if prov != nil {
+			prov.Refresh()
+			if nextCli := prov.Current(); nextCli != nil {
+				curCli = nextCli
+			}
+		}
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+	}
 }
 
 func runSupportBundleCommand(ctx context.Context, cli *client.Client, subArgs []string) int {
@@ -682,7 +775,7 @@ func runHostsCommand(ctx context.Context, cli *client.Client, args []string, asJ
 			printJSON(doc)
 			return 0
 		}
-		_, _ = os.Stdout.WriteString(doc.Content)
+		writeRawOrSanitizedStdout([]byte(doc.Content))
 		return 0
 
 	case "set-raw":

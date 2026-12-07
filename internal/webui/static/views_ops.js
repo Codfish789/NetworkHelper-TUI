@@ -686,11 +686,11 @@
         <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-bottom:14px">
           <label style="display:flex;flex-direction:column;gap:4px">
             <span style="font-size:12px;color:var(--muted)">${esc(t("settings_listen"))}</span>
-            <input id="wListen" value="${esc(webuiCfg.listen || "127.0.0.1:35567")}" />
+            <input id="wListen" value="${esc(webuiCfg.listen || "127.0.0.1:35567")}" ${unauthLocked && webuiCfg.allowLan ? "disabled" : ""} />
           </label>
           <label style="display:flex;flex-direction:column;gap:4px">
             <span style="font-size:12px;color:var(--muted)">${esc(t("settings_token"))}</span>
-            <input id="wToken" type="password" placeholder="${esc(t("settings_token_ph"))}" ${unauthLocked && webuiCfg.tokenConfigured ? "disabled" : ""} />
+            <input id="wToken" type="password" placeholder="${esc(t("settings_token_ph"))}" ${unauthLocked && (webuiCfg.requireAuth || webuiCfg.tokenConfigured) ? "disabled" : ""} />
           </label>
           <label style="display:flex;flex-direction:column;gap:4px">
             <span style="font-size:12px;color:var(--muted)">${esc(t("settings_tls_cert"))}</span>
@@ -720,9 +720,10 @@
     };
     $("btnSaveWebUI").onclick = async () => {
       try {
-        const payload = {
-          listen: $("wListen").value.trim(),
-        };
+        const payload = {};
+        if (!(unauthLocked && webuiCfg.allowLan)) {
+          payload.listen = $("wListen").value.trim();
+        }
         if (!(unauthLocked && webuiCfg.requireAuth)) {
           payload.requireAuth = $("wRequireAuth").checked;
         }
@@ -733,7 +734,7 @@
           payload.tlsKeyFile = $("wTlsKey").value.trim();
         }
         const tokVal = $("wToken").value.trim();
-        if (tokVal && !payload.clearToken) {
+        if (tokVal && !payload.clearToken && !(unauthLocked && (webuiCfg.requireAuth || webuiCfg.tokenConfigured))) {
           payload.token = tokVal;
         }
         state.webuiCfg = { ...DEFAULT_WEBUI_CFG, ...(await api("PATCH", "/webui/config", payload)) };

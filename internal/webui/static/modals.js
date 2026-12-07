@@ -184,7 +184,8 @@
 
   function openUpdateModal(info, errMsg) {
     $("modalTitle").textContent = t("update_modal_title");
-    const curVer = info?.currentVersion || state.webuiCfg?.version || "1.4.3";
+    const curVer = info?.currentVersion || state.webuiCfg?.version || "";
+    const curVerText = curVer ? (curVer.startsWith("v") ? curVer : `v${curVer}`) : "—";
     let statusBadge = "";
     let bodyExtra = "";
     if (errMsg) {
@@ -218,7 +219,7 @@
     $("modalBody").innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
         <div>
-          <span style="color:var(--muted);font-size:12px">${esc(t("update_current_ver"))}:</span> <strong>v${esc(curVer.replace(/^v/, ""))}</strong>
+          <span style="color:var(--muted);font-size:12px">${esc(t("update_current_ver"))}:</span> <strong>${esc(curVerText)}</strong>
           <span style="margin:0 8px;color:var(--muted)">·</span>
           <span style="color:var(--muted);font-size:12px">${esc(t("update_latest_ver"))}:</span> <strong>${esc(latestText)}</strong>
         </div>
@@ -240,7 +241,7 @@
         btn.textContent = t("update_checking");
       }
       try {
-        const nextInfo = await W.checkForUpdates();
+        const nextInfo = await W.checkForUpdates({ refresh: true });
         openUpdateModal(nextInfo, "");
       } catch (e) {
         openUpdateModal(state.updateInfo, e.message);

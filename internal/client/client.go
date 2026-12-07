@@ -19,8 +19,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/Codfish789/NetworkHelper-TUI/internal/safefs"
 )
 
 const (
@@ -219,7 +217,7 @@ func discoveryCandidates(dataDir string) []string {
 }
 
 func readSafeDescriptor(path string) (EndpointDescriptor, bool) {
-	raw, err := safefs.ReadBoundedRegularFile(path, maxDescriptorBytes)
+	raw, err := readVerifiedDescriptorBytes(path, maxDescriptorBytes)
 	if err != nil || len(raw) == 0 {
 		return EndpointDescriptor{}, false
 	}
@@ -930,13 +928,21 @@ func IsValidHostsHostname(h string) bool {
 	return true
 }
 
+// StreamLogsOptions configures live SSE log streaming behavior.
+type StreamLogsOptions struct {
+	SinceSeq           int64
+	KnownInstanceID    string
+	SuppressUnanchored bool // When true (e.g. --limit 0), resync_required with lastSeq==0 re-anchors without dumping historic logs.
+	OnState            func(lastSeq int64, instanceID string)
+}
+
 // StreamLogEvents connects live to GET /api/v1/events (SSE) without passing LogEntry.Seq
 // as an EventBus cursor, performs a single post-connect catch-up query via GET /api/v1/logs
 // when sinceLogSeq > 0 so no log entries are dropped across the handoff window, automatically
 // backfills on SSE resync_required events and Core instanceId restarts, and deduplicates strictly
 // by LogEntry.Seq.
 func (c *Client) StreamLogEvents(ctx context.Context, sinceLogSeq int64, onEntry func(LogEntry)) error {
-	return c.StreamLogEventsWithInstance(ctx, sinceLogSeq, "", onEntry)
+	return c.StreamLogEventsWithOptions(ctx, StreamLogsOptions{SinceSeq: sinceLogSeq}, onEntry)
 }
 
 // StreamLogEventsWithInstance behaves like StreamLogEvents while seeding lastInstanceID from a
@@ -944,6 +950,14 @@ func (c *Client) StreamLogEvents(ctx context.Context, sinceLogSeq int64, onEntry
 // between an initial LogsWithQuery call and the SSE connection immediately reset lastSeq and
 // backfill from the new Core instance.
 func (c *Client) StreamLogEventsWithInstance(ctx context.Context, sinceLogSeq int64, knownInstanceID string, onEntry func(LogEntry)) error {
+	return c.StreamLogEventsWithOptions(ctx, StreamLogsOptions{
+		SinceSeq:        sinceLogSeq,
+		KnownInstanceID: knownInstanceID,
+	}, onEntry)
+}
+
+// StreamLogEventsWithOptions connects live to GET /api/v1/events (SSE) with full cursor/resync controls.
+func (c *Client) StreamLogEventsWithOptions(ctx context.Context, opts StreamLogsOptions, onEntry func(LogEntry)) error {
 	if c.cfgErr != nil {
 		return c.cfgErr
 	}
@@ -990,21 +1004,42 @@ func (c *Client) StreamLogEventsWithInstance(ctx context.Context, sinceLogSeq in
 		eventType      string
 		dataLines      []string
 		dataBytes      int
-		lastSeq        = sinceLogSeq
-		lastInstanceID = strings.TrimSpace(knownInstanceID)
+		lastSeq        = opts.SinceSeq
+		lastInstanceID = strings.TrimSpace(opts.KnownInstanceID)
 	)
+	reportState := func() {
+		if opts.OnState != nil {
+			opts.OnState(lastSeq, lastInstanceID)
+		}
+	}
 	deliver := func(entry LogEntry) {
 		if lastSeq > 0 && entry.Seq > 0 && entry.Seq <= lastSeq {
 			return
 		}
 		if entry.Seq > lastSeq {
 			lastSeq = entry.Seq
+			reportState()
 		}
 		if onEntry != nil {
 			onEntry(entry)
 		}
 	}
-	backfill := func() error {
+	backfill := func(onRestart bool) error {
+		// When --limit 0 was requested and no anchor seq exists yet, do not dump 2000 historic lines
+		// on resync_required; simply re-anchor lastSeq to Core's current log head instead.
+		if !onRestart && opts.SuppressUnanchored && lastSeq == 0 {
+			head, berr := c.LogsWithQuery(ctx, LogsQuery{Limit: 1})
+			if berr != nil {
+				return berr
+			}
+			for _, entry := range head {
+				if entry.Seq > lastSeq {
+					lastSeq = entry.Seq
+				}
+			}
+			reportState()
+			return nil
+		}
 		entries, berr := c.LogsWithQuery(ctx, LogsQuery{
 			SinceSeq: lastSeq,
 			Limit:    logBackfillLimit,
@@ -1024,8 +1059,8 @@ func (c *Client) StreamLogEventsWithInstance(ctx context.Context, sinceLogSeq in
 	// Perform a single catch-up fetch after the SSE subscription is active on Core
 	// so entries emitted between the caller's initial logs query and SSE connect are
 	// never dropped, while overlapping SSE frames are deduplicated by LogEntry.Seq.
-	if sinceLogSeq > 0 {
-		if err := backfill(); err != nil {
+	if opts.SinceSeq > 0 {
+		if err := backfill(false); err != nil {
 			return err
 		}
 	}
@@ -1039,7 +1074,7 @@ func (c *Client) StreamLogEventsWithInstance(ctx context.Context, sinceLogSeq in
 			eventType = ""
 			dataBytes = 0
 			if evType == "resync_required" {
-				return backfill()
+				return backfill(false)
 			}
 			return nil
 		}
@@ -1056,7 +1091,7 @@ func (c *Client) StreamLogEventsWithInstance(ctx context.Context, sinceLogSeq in
 		}
 		if json.Unmarshal([]byte(rawData), &rawEnv) != nil {
 			if evType == "resync_required" {
-				return backfill()
+				return backfill(false)
 			}
 			return nil
 		}
@@ -1065,12 +1100,14 @@ func (c *Client) StreamLogEventsWithInstance(ctx context.Context, sinceLogSeq in
 			if lastInstanceID != "" && inst != lastInstanceID {
 				lastInstanceID = inst
 				lastSeq = 0
-				if err := backfill(); err != nil {
+				reportState()
+				if err := backfill(true); err != nil {
 					return err
 				}
 				didBackfill = true
-			} else {
+			} else if lastInstanceID != inst {
 				lastInstanceID = inst
+				reportState()
 			}
 		}
 		typ := strings.TrimSpace(rawEnv.Type)
@@ -1079,7 +1116,7 @@ func (c *Client) StreamLogEventsWithInstance(ctx context.Context, sinceLogSeq in
 		}
 		if typ == "resync_required" {
 			if !didBackfill {
-				return backfill()
+				return backfill(false)
 			}
 			return nil
 		}

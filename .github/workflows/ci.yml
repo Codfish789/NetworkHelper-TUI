@@ -45,6 +45,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
       - name: Syntax-check WebUI JavaScript
         run: |
           for f in internal/webui/static/*.js; do
@@ -79,11 +82,12 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.x'
-      - name: Run govulncheck (Linux + Windows build tags)
+      - name: Run govulncheck (Linux + Windows + macOS build tags)
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
           govulncheck ./...
           GOOS=windows GOARCH=amd64 govulncheck ./...
+          GOOS=darwin GOARCH=arm64 govulncheck ./...
 
   cross-compile:
     name: Cross-Compile Matrix

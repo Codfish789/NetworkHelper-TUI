@@ -49,16 +49,21 @@ var defaultAllowedHosts = map[string]bool{
 	"release-assets.githubusercontent.com": true,
 }
 
-// SemVer represents a parsed Semantic Version (major.minor.patch).
+// SemVer represents a parsed Semantic Version (major.minor.patch[-prerelease]).
 type SemVer struct {
-	Major      int
-	Minor      int
-	Patch      int
-	Prerelease bool
+	Major        int
+	Minor        int
+	Patch        int
+	Prerelease   bool
+	PrereleaseID string
 }
 
 func (v SemVer) String() string {
-	return fmt.Sprintf("%d.%d.%d", v.Major, v.Minor, v.Patch)
+	base := fmt.Sprintf("%d.%d.%d", v.Major, v.Minor, v.Patch)
+	if v.Prerelease && v.PrereleaseID != "" {
+		return base + "-" + v.PrereleaseID
+	}
+	return base
 }
 
 // CheckResult describes the outcome of checking GitHub Releases for a newer version.
@@ -128,7 +133,47 @@ func ExpectedAssetName(goos, goarch string) string {
 	return fmt.Sprintf("nhctl-%s-%s%s", strings.ToLower(strings.TrimSpace(goos)), strings.ToLower(strings.TrimSpace(goarch)), ext)
 }
 
-// ParseSemVer parses a strict major.minor.patch version string (with optional leading "v").
+func isASCIIOnlyDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func validatePrerelease(pre, raw string) error {
+	if pre == "" {
+		return fmt.Errorf("malformed prerelease suffix in version %q", raw)
+	}
+	parts := strings.Split(pre, ".")
+	for _, id := range parts {
+		if id == "" {
+			return fmt.Errorf("empty prerelease identifier in version %q", raw)
+		}
+		allDigits := true
+		for i := 0; i < len(id); i++ {
+			ch := id[i]
+			isDigit := ch >= '0' && ch <= '9'
+			isAlpha := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+			if !isDigit && !isAlpha && ch != '-' {
+				return fmt.Errorf("invalid prerelease character %q in version %q", ch, raw)
+			}
+			if !isDigit {
+				allDigits = false
+			}
+		}
+		if allDigits && len(id) > 1 && id[0] == '0' {
+			return fmt.Errorf("leading zero not allowed in numeric prerelease identifier %q of version %q", id, raw)
+		}
+	}
+	return nil
+}
+
+// ParseSemVer parses a strict major.minor.patch[-prerelease] version string (with optional leading "v").
 func ParseSemVer(raw string) (SemVer, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
@@ -141,11 +186,14 @@ func ParseSemVer(raw string) (SemVer, error) {
 		return SemVer{}, fmt.Errorf("unsupported build metadata in version %q", raw)
 	}
 	prerelease := false
+	prereleaseID := ""
 	if idx := strings.IndexByte(s, '-'); idx >= 0 {
-		if idx == len(s)-1 {
-			return SemVer{}, fmt.Errorf("malformed prerelease suffix in version %q", raw)
+		pre := s[idx+1:]
+		if err := validatePrerelease(pre, raw); err != nil {
+			return SemVer{}, err
 		}
 		prerelease = true
+		prereleaseID = pre
 		s = s[:idx]
 	}
 	parts := strings.Split(s, ".")
@@ -171,10 +219,68 @@ func ParseSemVer(raw string) (SemVer, error) {
 		}
 		nums[i] = n
 	}
-	return SemVer{Major: nums[0], Minor: nums[1], Patch: nums[2], Prerelease: prerelease}, nil
+	return SemVer{
+		Major:        nums[0],
+		Minor:        nums[1],
+		Patch:        nums[2],
+		Prerelease:   prerelease,
+		PrereleaseID: prereleaseID,
+	}, nil
 }
 
-// CompareSemVer compares two parsed versions, returning -1 if a < b, 0 if a == b, or 1 if a > b.
+func compareNumericString(a, b string) int {
+	if len(a) != len(b) {
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a, b)
+}
+
+func comparePrerelease(a, b string) int {
+	if a == b {
+		return 0
+	}
+	aParts := strings.Split(a, ".")
+	bParts := strings.Split(b, ".")
+	minLen := len(aParts)
+	if len(bParts) < minLen {
+		minLen = len(bParts)
+	}
+	for i := 0; i < minLen; i++ {
+		ap, bp := aParts[i], bParts[i]
+		if ap == bp {
+			continue
+		}
+		aNum := isASCIIOnlyDigits(ap)
+		bNum := isASCIIOnlyDigits(bp)
+		switch {
+		case aNum && bNum:
+			if cmp := compareNumericString(ap, bp); cmp != 0 {
+				return cmp
+			}
+		case aNum && !bNum:
+			return -1
+		case !aNum && bNum:
+			return 1
+		default:
+			if cmp := strings.Compare(ap, bp); cmp != 0 {
+				return cmp
+			}
+		}
+	}
+	if len(aParts) < len(bParts) {
+		return -1
+	}
+	if len(aParts) > len(bParts) {
+		return 1
+	}
+	return 0
+}
+
+// CompareSemVer compares two parsed versions according to SemVer 2.0.0 precedence,
+// returning -1 if a < b, 0 if a == b, or 1 if a > b.
 func CompareSemVer(a, b SemVer) int {
 	if a.Major != b.Major {
 		if a.Major < b.Major {
@@ -199,6 +305,9 @@ func CompareSemVer(a, b SemVer) int {
 			return -1
 		}
 		return 1
+	}
+	if a.Prerelease && b.Prerelease {
+		return comparePrerelease(a.PrereleaseID, b.PrereleaseID)
 	}
 	return 0
 }
@@ -441,6 +550,16 @@ func ApplyUpdate(ctx context.Context, opts ApplyOptions) (ApplyResult, error) {
 	return defaultClient(opts.CurrentVersion).applyUpdate(ctx, opts)
 }
 
+// ApplyChecked downloads, SHA-256-verifies, and atomically installs an already-fetched and
+// user-confirmed CheckResult without re-querying /releases/latest (eliminating the check-to-apply TOCTOU window).
+func ApplyChecked(ctx context.Context, check CheckResult, opts ApplyOptions) (ApplyResult, error) {
+	curVer := strings.TrimSpace(opts.CurrentVersion)
+	if curVer == "" {
+		curVer = strings.TrimSpace(check.CurrentVersion)
+	}
+	return defaultClient(curVer).applyChecked(ctx, check, opts)
+}
+
 func (c *client) applyUpdate(ctx context.Context, opts ApplyOptions) (ApplyResult, error) {
 	goos := strings.TrimSpace(opts.GOOS)
 	if goos == "" {
@@ -455,14 +574,35 @@ func (c *client) applyUpdate(ctx context.Context, opts ApplyOptions) (ApplyResul
 	if err != nil {
 		return ApplyResult{PreviousVersion: check.CurrentVersion}, err
 	}
+	return c.applyChecked(ctx, check, opts)
+}
+
+func (c *client) applyChecked(ctx context.Context, check CheckResult, opts ApplyOptions) (ApplyResult, error) {
+	goos := strings.TrimSpace(opts.GOOS)
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	goarch := strings.TrimSpace(opts.GOARCH)
+	if goarch == "" {
+		goarch = runtime.GOARCH
+	}
+
+	curVerRaw := strings.TrimSpace(opts.CurrentVersion)
+	if curVerRaw == "" {
+		curVerRaw = strings.TrimSpace(check.CurrentVersion)
+	}
+	curSV, err := ParseSemVer(curVerRaw)
+	if err != nil {
+		return ApplyResult{PreviousVersion: curVerRaw}, fmt.Errorf("parse current version %q: %w", curVerRaw, err)
+	}
 
 	targetPath, err := resolveTargetExecutable(opts.TargetExecutable)
 	if err != nil {
-		return ApplyResult{PreviousVersion: check.CurrentVersion, UpdatedVersion: check.LatestVersion}, err
+		return ApplyResult{PreviousVersion: curSV.String(), UpdatedVersion: check.LatestVersion}, err
 	}
 
 	res := ApplyResult{
-		PreviousVersion: check.CurrentVersion,
+		PreviousVersion: curSV.String(),
 		UpdatedVersion:  check.LatestVersion,
 		NoReleaseYet:    check.NoReleaseYet,
 		ExecutablePath:  targetPath,
@@ -477,22 +617,44 @@ func (c *client) applyUpdate(ctx context.Context, opts ApplyOptions) (ApplyResul
 		res.Message = "already up to date"
 		return res, nil
 	}
+
+	latestSV, err := ParseSemVer(check.LatestVersion)
+	if err != nil || latestSV.Prerelease {
+		return res, fmt.Errorf("invalid target release version %q", check.LatestVersion)
+	}
+	if CompareSemVer(latestSV, curSV) <= 0 {
+		res.UpdatedVersion = latestSV.String()
+		res.Message = "already up to date"
+		return res, nil
+	}
+	res.UpdatedVersion = latestSV.String()
+
+	expectedAsset := ExpectedAssetName(goos, goarch)
+	assetName := strings.TrimSpace(check.AssetName)
+	if assetName == "" {
+		assetName = expectedAsset
+	}
+	if assetName != expectedAsset {
+		return res, fmt.Errorf("confirmed release asset %q does not match expected platform asset %q", assetName, expectedAsset)
+	}
+	res.AssetName = assetName
+
 	if check.AssetURL == "" {
-		return res, fmt.Errorf("release v%s does not contain asset %s", check.LatestVersion, check.AssetName)
+		return res, fmt.Errorf("release v%s does not contain asset %s", res.UpdatedVersion, assetName)
 	}
 	if check.ChecksumsURL == "" {
-		return res, fmt.Errorf("release v%s is missing SHA256SUMS.txt (fail-closed)", check.LatestVersion)
+		return res, fmt.Errorf("release v%s is missing SHA256SUMS.txt (fail-closed)", res.UpdatedVersion)
 	}
-	if check.AssetSize > MaxBinaryBytes {
-		return res, fmt.Errorf("release asset %s exceeds maximum allowed size (%d > %d bytes)", check.AssetName, check.AssetSize, MaxBinaryBytes)
+	if check.AssetSize < 0 || check.AssetSize > MaxBinaryBytes {
+		return res, fmt.Errorf("release asset %s exceeds maximum allowed size (%d > %d bytes)", assetName, check.AssetSize, MaxBinaryBytes)
 	}
 
-	// 1. Download and parse SHA256SUMS.txt from the same allowlisted release.
+	// 1. Download and parse SHA256SUMS.txt from the confirmed release.
 	sumsBytes, err := c.fetchBytes(ctx, check.ChecksumsURL, MaxChecksumsBytes, 30*time.Second)
 	if err != nil {
 		return res, fmt.Errorf("download SHA256SUMS.txt: %w", err)
 	}
-	expectedHex, err := ParseSHA256Sums(string(sumsBytes), check.AssetName)
+	expectedHex, err := ParseSHA256Sums(string(sumsBytes), assetName)
 	if err != nil {
 		return res, err
 	}
@@ -510,7 +672,7 @@ func (c *client) applyUpdate(ctx context.Context, opts ApplyOptions) (ApplyResul
 	// 3. Constant-time SHA-256 verification (fail-closed, delete temp file immediately on mismatch).
 	if subtle.ConstantTimeCompare(actualDigest, expectedDigest) != 1 {
 		_ = os.Remove(tmpPath)
-		return res, fmt.Errorf("%w for %s (expected %s, got %s)", ErrChecksumMismatch, check.AssetName, expectedHex, hex.EncodeToString(actualDigest))
+		return res, fmt.Errorf("%w for %s (expected %s, got %s)", ErrChecksumMismatch, assetName, expectedHex, hex.EncodeToString(actualDigest))
 	}
 
 	// 4. Atomically replace the executable.

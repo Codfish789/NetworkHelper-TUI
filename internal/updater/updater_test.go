@@ -37,16 +37,42 @@ func TestParseAndCompareSemVer(t *testing.T) {
 		t.Fatalf("expected 1.10.0 > 1.9.9")
 	}
 
-	// Stable > prerelease of same version
+	// Stable > prerelease of same version, and SemVer 2.0.0 prerelease precedence ordering.
 	pre, err := ParseSemVer("1.4.3-rc.1")
-	if err != nil || !pre.Prerelease {
+	if err != nil || !pre.Prerelease || pre.PrereleaseID != "rc.1" || pre.String() != "1.4.3-rc.1" {
 		t.Fatalf("ParseSemVer(1.4.3-rc.1) = (%+v, %v)", pre, err)
 	}
 	if CompareSemVer(b, pre) <= 0 {
 		t.Fatalf("expected 1.4.3 > 1.4.3-rc.1")
 	}
+	ordered := []string{
+		"1.4.3-1",
+		"1.4.3-alpha",
+		"1.4.3-alpha.1",
+		"1.4.3-alpha.beta",
+		"1.4.3-beta",
+		"1.4.3-beta.2",
+		"1.4.3-beta.11",
+		"1.4.3-rc.1",
+		"1.4.3-rc.2",
+		"1.4.3-rc.10",
+		"1.4.3",
+	}
+	for i := 0; i < len(ordered)-1; i++ {
+		left, err := ParseSemVer(ordered[i])
+		if err != nil {
+			t.Fatalf("ParseSemVer(%q): %v", ordered[i], err)
+		}
+		right, err := ParseSemVer(ordered[i+1])
+		if err != nil {
+			t.Fatalf("ParseSemVer(%q): %v", ordered[i+1], err)
+		}
+		if CompareSemVer(left, right) >= 0 || CompareSemVer(right, left) <= 0 {
+			t.Fatalf("expected %s < %s per SemVer precedence", ordered[i], ordered[i+1])
+		}
+	}
 
-	for _, bad := range []string{"", "dev", "1.2", "1.2.3.4", "01.2.3", "1.02.3", "1.2.3+build", "1.2.3-", "1.-2.3", "v1.2.x"} {
+	for _, bad := range []string{"", "dev", "1.2", "1.2.3.4", "01.2.3", "1.02.3", "1.2.3+build", "1.2.3-", "1.2.3-rc..1", "1.2.3-rc.01", "1.2.3-rc!1", "1.-2.3", "v1.2.x"} {
 		if _, err := ParseSemVer(bad); err == nil {
 			t.Errorf("expected ParseSemVer(%q) to fail", bad)
 		}
@@ -154,6 +180,12 @@ func TestCheckLatest404DraftPrereleaseAndSemVer(t *testing.T) {
 	res, err = cli.checkLatestForPlatform(context.Background(), "1.5.0", "linux", "amd64")
 	if err != nil || res.UpdateAvailable {
 		t.Fatalf("up-to-date check = (%+v, %v), want UpdateAvailable=false", res, err)
+	}
+
+	// 5. Prerelease current version (1.5.0-rc.1) vs stable v1.5.0 -> preserves prerelease suffix & UpdateAvailable=true!
+	res, err = cli.checkLatestForPlatform(context.Background(), "1.5.0-rc.1", "linux", "amd64")
+	if err != nil || !res.UpdateAvailable || res.CurrentVersion != "1.5.0-rc.1" || res.LatestVersion != "1.5.0" {
+		t.Fatalf("prerelease->stable check = (%+v, %v), want CurrentVersion=1.5.0-rc.1 UpdateAvailable=true", res, err)
 	}
 }
 
@@ -298,5 +330,67 @@ func TestApplyUpdateSHA256VerifiedAndMismatchFailClosed(t *testing.T) {
 	})
 	if err != nil || res2.Updated {
 		t.Fatalf("expected already-up-to-date no-op, got res=%+v err=%v", res2, err)
+	}
+}
+
+func TestApplyCheckedSingleFetchNoTOCTOU(t *testing.T) {
+	v15Bin := []byte("#!/bin/sh\necho confirmed-v1.5.0\n")
+	v15Sum := sha256.Sum256(v15Bin)
+	v15Hex := hex.EncodeToString(v15Sum[:])
+
+	assetName := ExpectedAssetName(runtime.GOOS, runtime.GOARCH)
+	latestHits := 0
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/releases/latest":
+			latestHits++
+			if latestHits == 1 {
+				_ = json.NewEncoder(w).Encode(githubRelease{
+					TagName: "v1.5.0",
+					HTMLURL: srv.URL + "/releases/tag/v1.5.0",
+					Assets: []githubAsset{
+						{Name: assetName, Size: int64(len(v15Bin)), BrowserDownloadURL: srv.URL + "/v1.5.0/" + assetName},
+						{Name: "SHA256SUMS.txt", Size: 120, BrowserDownloadURL: srv.URL + "/v1.5.0/SHA256SUMS.txt"},
+					},
+				})
+				return
+			}
+			// Any second call to /releases/latest simulates a TOCTOU swap and MUST NOT happen during applyChecked!
+			t.Errorf("unexpected second request to /releases/latest during applyChecked")
+			_ = json.NewEncoder(w).Encode(githubRelease{TagName: "v9.9.9"})
+		case "/v1.5.0/SHA256SUMS.txt":
+			_, _ = fmt.Fprintf(w, "%s  %s\n", v15Hex, assetName)
+		case "/v1.5.0/" + assetName:
+			_, _ = w.Write(v15Bin)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli := newTestClient(srv, "/releases/latest")
+	check, err := cli.checkLatestForPlatform(context.Background(), "1.4.3", runtime.GOOS, runtime.GOARCH)
+	if err != nil || !check.UpdateAvailable || latestHits != 1 {
+		t.Fatalf("checkLatestForPlatform = (%+v, %v) hits=%d", check, err, latestHits)
+	}
+
+	targetBin := filepath.Join(t.TempDir(), assetName)
+	if err := os.WriteFile(targetBin, []byte("old-v1.4.3"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res, err := cli.applyChecked(context.Background(), check, ApplyOptions{
+		CurrentVersion:   "1.4.3",
+		TargetExecutable: targetBin,
+	})
+	if err != nil || !res.Updated || res.UpdatedVersion != "1.5.0" || res.SHA256 != v15Hex {
+		t.Fatalf("applyChecked failed: res=%+v err=%v", res, err)
+	}
+	if latestHits != 1 {
+		t.Fatalf("expected exactly 1 /releases/latest request total, got %d", latestHits)
+	}
+	got, err := os.ReadFile(targetBin)
+	if err != nil || string(got) != string(v15Bin) {
+		t.Fatalf("updated binary = %q, want %q (err=%v)", string(got), string(v15Bin), err)
 	}
 }

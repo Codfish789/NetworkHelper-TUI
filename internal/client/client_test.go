@@ -103,7 +103,7 @@ func TestDiscoverRejectsNonLoopbackAndAcceptsValidLoopback(t *testing.T) {
 	epPath := filepath.Join(dir, "core-endpoint.json")
 
 	// Malicious non-loopback descriptor must be rejected.
-	if err := os.WriteFile(epPath, []byte(`{"httpUrl":"http://evil.example:35566","secret":"stolen"}`), 0o600); err != nil {
+	if err := os.WriteFile(epPath, []byte(`{"httpUrl":"http://evil.example:35566","secret":"stolen-secret-0123456789"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, ok := readSafeDescriptor(epPath); ok {
@@ -113,11 +113,11 @@ func TestDiscoverRejectsNonLoopbackAndAcceptsValidLoopback(t *testing.T) {
 	// Valid loopback descriptor is accepted.
 	ipc := "/tmp/nh-test.sock"
 	if runtime.GOOS == "windows" {
-		if err := os.WriteFile(epPath, []byte(`{"httpUrl":"http://127.0.0.1:35566","ipcPath":"\\\\.\\pipe\\nh-test-pipe","secret":"abc"}`), 0o600); err != nil {
+		if err := os.WriteFile(epPath, []byte(`{"httpUrl":"http://127.0.0.1:35566","ipcPath":"\\\\.\\pipe\\nh-test-pipe","secret":"loopback-secret-0123456789"}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	} else {
-		if err := os.WriteFile(epPath, []byte(`{"httpUrl":"http://127.0.0.1:35566","ipcPath":"`+filepath.ToSlash(ipc)+`","secret":"abc"}`), 0o600); err != nil {
+		if err := os.WriteFile(epPath, []byte(`{"httpUrl":"http://127.0.0.1:35566","ipcPath":"`+filepath.ToSlash(ipc)+`","secret":"loopback-secret-0123456789"}`), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -125,7 +125,7 @@ func TestDiscoverRejectsNonLoopbackAndAcceptsValidLoopback(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected valid loopback core-endpoint.json to be accepted")
 	}
-	if desc.HTTPURL != "http://127.0.0.1:35566" || desc.Secret != "abc" {
+	if desc.HTTPURL != "http://127.0.0.1:35566" || desc.Secret != "loopback-secret-0123456789" {
 		t.Fatalf("unexpected descriptor: %+v", desc)
 	}
 }
@@ -250,7 +250,7 @@ func TestProviderConcurrentCurrentAndClose(t *testing.T) {
 }
 
 func TestNewClientFailsClosedOnCleartextRemoteURL(t *testing.T) {
-	cli := New(Config{HTTPURL: "http://192.0.2.10:35566", Secret: "top-secret"})
+	cli := New(Config{HTTPURL: "http://192.0.2.10:35566", Secret: "top-secret-0123456789abcdef"})
 	defer cli.Close()
 	if cli.Err() == nil {
 		t.Fatalf("expected cli.Err() != nil for cleartext non-loopback HTTP URL")
@@ -1016,5 +1016,93 @@ func TestPreConnectCoreRestartBackfillAndHostsHostname(t *testing.T) {
 		if IsValidHostsHostname(invalid) {
 			t.Errorf("expected IsValidHostsHostname(%q) = false", invalid)
 		}
+	}
+}
+
+func TestSnapshotDisplayProxySNIModeAndSuppressUnanchoredResync(t *testing.T) {
+	// 1. DisplayProxySNIMode prefers persisted config.proxy.sniMode and annotates divergent active mode.
+	s1 := Snapshot{
+		Config: map[string]any{"proxy": map[string]any{"sniMode": "auto"}},
+		Proxy:  ProxyStatus{Running: false, SNIMode: "none"},
+	}
+	if got := s1.ConfiguredProxySNIMode(); got != "auto" {
+		t.Fatalf("ConfiguredProxySNIMode = %q, want auto", got)
+	}
+	if got := s1.DisplayProxySNIMode(); got != "auto" {
+		t.Fatalf("stopped proxy DisplayProxySNIMode = %q, want auto", got)
+	}
+
+	s2 := Snapshot{
+		Config: map[string]any{"proxy": map[string]any{"sniMode": "auto"}},
+		Proxy:  ProxyStatus{Running: true, SNIMode: "none"},
+	}
+	if got := s2.DisplayProxySNIMode(); got != "auto (active: none)" {
+		t.Fatalf("divergent running proxy DisplayProxySNIMode = %q, want 'auto (active: none)'", got)
+	}
+
+	s3 := Snapshot{
+		Config: map[string]any{"proxy": map[string]any{"sniMode": "fake"}},
+		Proxy:  ProxyStatus{Running: true, SNIMode: "fake"},
+	}
+	if got := s3.DisplayProxySNIMode(); got != "fake" {
+		t.Fatalf("matching running proxy DisplayProxySNIMode = %q, want fake", got)
+	}
+
+	// 2. StreamLogEventsWithOptions with SuppressUnanchored=true does NOT dump historic logs on resync_required when unanchored (SinceSeq=0).
+	var logQueries []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/logs":
+			logQueries = append(logQueries, r.URL.RawQuery)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `[{"seq":40,"level":"info","component":"core","message":"old-history"}]`)
+		case "/api/v1/events":
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			fl, _ := w.(http.Flusher)
+			_, _ = io.WriteString(w, ": connected\n\n")
+			_, _ = io.WriteString(w, "id: 41\nevent: resync_required\ndata: {\"instanceId\":\"inst-Z\",\"type\":\"resync_required\",\"seq\":41}\n\n")
+			_, _ = io.WriteString(w, "id: 42\nevent: log.entry\ndata: {\"instanceId\":\"inst-Z\",\"type\":\"log.entry\",\"seq\":42,\"payload\":{\"seq\":41,\"level\":\"info\",\"component\":\"core\",\"message\":\"live-after-resync\"}}\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+			<-r.Context().Done()
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli := New(Config{HTTPURL: srv.URL})
+	defer cli.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	var got []LogEntry
+	var lastReportedSeq int64
+	var lastReportedInst string
+	err := cli.StreamLogEventsWithOptions(ctx, StreamLogsOptions{
+		SinceSeq:           0,
+		SuppressUnanchored: true,
+		OnState: func(seq int64, instanceID string) {
+			lastReportedSeq = seq
+			lastReportedInst = instanceID
+		},
+	}, func(e LogEntry) {
+		got = append(got, e)
+		if e.Seq == 41 {
+			cancel()
+		}
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if len(got) != 1 || got[0].Message != "live-after-resync" {
+		t.Fatalf("expected only live-after-resync (no historic dump), got %+v", got)
+	}
+	if len(logQueries) != 1 || !strings.Contains(logQueries[0], "limit=1") {
+		t.Fatalf("expected only anchor query with limit=1, got %v", logQueries)
+	}
+	if lastReportedSeq != 41 || lastReportedInst != "inst-Z" {
+		t.Fatalf("unexpected OnState: seq=%d inst=%q", lastReportedSeq, lastReportedInst)
 	}
 }

@@ -31,9 +31,21 @@ func main() {
 	os.Exit(run(os.Args[1:]))
 }
 
+var stdoutIsTerminalFn = func() bool {
+	return termutil.IsTerminal(os.Stdout)
+}
+
+func writeRawOrSanitizedStdout(raw []byte) {
+	if stdoutIsTerminalFn() {
+		_, _ = os.Stdout.WriteString(termutil.SanitizeMultiline(string(raw)))
+		return
+	}
+	_, _ = os.Stdout.Write(raw)
+}
+
 func readSecretFromFileOrEnv(path, envName string) (string, error) {
 	if p := strings.TrimSpace(path); p != "" {
-		raw, err := safefs.ReadBoundedRegularFile(p, maxSecretFileBytes)
+		raw, err := safefs.ReadBoundedPrivateFile(p, maxSecretFileBytes)
 		if err != nil {
 			return "", fmt.Errorf("read secret file %s: %w", p, err)
 		}
@@ -96,6 +108,11 @@ func loadWebUIConfigs(g globalOpts, seen map[string]bool) (persisted webui.Confi
 	}
 	if seen["webui-tls-key"] {
 		effective.TLSKeyFile = g.webuiTLSKey
+		if keyPath := strings.TrimSpace(g.webuiTLSKey); keyPath != "" {
+			if kerr := safefs.CheckPrivateFile(keyPath); kerr != nil {
+				return persisted, effective, cfgPath, fmt.Errorf("WebUI TLS key file %s: %w", keyPath, kerr)
+			}
+		}
 	}
 	tokenProvided := seen["webui-token-file"] || strings.TrimSpace(os.Getenv("NETWORKHELPER_WEBUI_TOKEN")) != ""
 	if tokenProvided {
@@ -131,6 +148,17 @@ func run(args []string) int {
 		return 0
 	}
 	if parsed.versionRequested || parsed.cmd == "version" {
+		if g.asJSON {
+			printJSON(map[string]any{
+				"version":         buildinfo.Version,
+				"protocolVersion": buildinfo.ExpectedProtocolVersion,
+				"commit":          buildinfo.Commit,
+				"buildDate":       buildinfo.BuildDate,
+				"os":              runtime.GOOS,
+				"arch":            runtime.GOARCH,
+			})
+			return 0
+		}
 		fmt.Printf("nhctl %s (protocol v%s, commit %s, built %s, %s/%s)\n",
 			buildinfo.Version, buildinfo.ExpectedProtocolVersion, buildinfo.Commit, buildinfo.BuildDate, runtime.GOOS, runtime.GOARCH)
 		return 0
@@ -195,6 +223,7 @@ func run(args []string) int {
 			ClientProvider:       prov,
 			Lang:                 lang,
 			CoreBinary:           g.coreBin,
+			CoreIPC:              g.coreIPC,
 			DataDir:              g.dataDir,
 			DataDirExplicit:      seen["data-dir"],
 			WebUIConfig:          &effectiveWebCfg,
@@ -223,7 +252,7 @@ func run(args []string) int {
 		return runHealthCommand(ctx, cli, subArgs, g.asJSON)
 
 	case "logs", "log":
-		return runLogsCommand(ctx, cli, subArgs, g.asJSON)
+		return runLogsCommandWithProvider(ctx, prov, subArgs, g.asJSON)
 
 	case "support-bundle":
 		return runSupportBundleCommand(ctx, cli, subArgs)
@@ -254,6 +283,12 @@ func run(args []string) int {
 
 	case "proxy":
 		return runProxyCommand(ctx, cli, subArgs, g.asJSON)
+
+	case "redirect":
+		return runRedirectCommand(ctx, cli, subArgs, g.asJSON)
+
+	case "resolvers", "resolver":
+		return runResolversCommand(ctx, cli, subArgs, g.asJSON)
 
 	case "scheduler", "sched":
 		return runSchedulerCommand(ctx, cli, subArgs, g.asJSON)

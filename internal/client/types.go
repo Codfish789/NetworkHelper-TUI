@@ -2,6 +2,7 @@ package client
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -735,4 +736,32 @@ type Snapshot struct {
 	LastJob           *JobSnapshot            `json:"lastJob,omitempty"`
 	LastResults       []RuleProbeResult       `json:"lastResults,omitempty"`
 	LastAppliedAt     time.Time               `json:"lastAppliedAt,omitzero"`
+}
+
+// ConfiguredProxySNIMode returns the persisted config.proxy.sniMode value if present,
+// falling back to the runtime Proxy.SNIMode.
+func (s Snapshot) ConfiguredProxySNIMode() string {
+	if proxyCfg, ok := s.Config["proxy"].(map[string]any); ok {
+		if v, ok := proxyCfg["sniMode"].(string); ok {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return strings.TrimSpace(s.Proxy.SNIMode)
+}
+
+// DisplayProxySNIMode returns the persisted config.proxy.sniMode, and when the running
+// proxy currently has a different active SNI mode (restart pending), formats both values
+// as "<configured> (active: <active>)".
+func (s Snapshot) DisplayProxySNIMode() string {
+	configured := s.ConfiguredProxySNIMode()
+	active := strings.TrimSpace(s.Proxy.SNIMode)
+	if configured == "" {
+		return active
+	}
+	if s.Proxy.Running && active != "" && !strings.EqualFold(active, configured) {
+		return fmt.Sprintf("%s (active: %s)", configured, active)
+	}
+	return configured
 }

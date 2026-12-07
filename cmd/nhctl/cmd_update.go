@@ -15,7 +15,7 @@ import (
 
 var (
 	updaterCheckFn = updater.CheckLatest
-	updaterApplyFn = updater.ApplyUpdate
+	updaterApplyFn = updater.ApplyChecked
 )
 
 func runUpdateCommand(ctx context.Context, args []string, asJSON bool) int {
@@ -132,7 +132,7 @@ func runUpdateCommand(ctx context.Context, args []string, asJSON bool) int {
 			}
 		}
 
-		res, err := updaterApplyFn(ctx, updater.ApplyOptions{
+		res, err := updaterApplyFn(ctx, check, updater.ApplyOptions{
 			CurrentVersion: buildinfo.Version,
 		})
 		if err != nil {

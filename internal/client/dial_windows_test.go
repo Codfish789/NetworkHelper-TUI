@@ -364,7 +364,7 @@ func TestWinPipeHTTPClientOverIPC(t *testing.T) {
 	ln := &testPipeListener{pipePath: pipePath, closed: make(chan struct{})}
 	srv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Authorization") != "Bearer pipe-secret-123" {
+			if r.Header.Get("Authorization") != "Bearer pipe-secret-0123456789abcdef" {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
@@ -379,7 +379,7 @@ func TestWinPipeHTTPClientOverIPC(t *testing.T) {
 	}()
 
 	// Wait briefly until first CreateNamedPipe is ready.
-	cli := New(Config{IPCPath: pipePath, Secret: "pipe-secret-123", Timeout: 5 * time.Second})
+	cli := New(Config{IPCPath: pipePath, Secret: "pipe-secret-0123456789abcdef", Timeout: 5 * time.Second})
 	defer cli.Close()
 
 	var snap Snapshot

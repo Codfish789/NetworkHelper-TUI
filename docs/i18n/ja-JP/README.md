@@ -38,9 +38,9 @@
 | **ステータスとモード** | `status`, `mode`, `version` |
 | **最適化と Hosts** | `test`, `apply`, `hosts`, `restore`, `backups` |
 | **ルールと購読** | `rules`, `sub` |
-| **プロキシ・CA・CDN プール** | `proxy`, `ca`, `cf` |
+| **プロキシ・CA・CDN プール** | `proxy`, `redirect`, `ca`, `cf` |
 | **自動化とスケジュール** | `scheduler`, `ip-update`, `speed-test` |
-| **診断とテレメトリ** | `health`, `doctor`, `logs`, `support-bundle`, `audit` |
+| **診断とテレメトリ** | `resolvers`, `health`, `doctor`, `logs`, `support-bundle`, `audit` |
 | **ランタイム・WebUI・更新** | `core`, `service`, `webui`, `update` |
 
 主な実行例：
@@ -62,6 +62,7 @@
 ./nhctl rules list
 ./nhctl sub sync-all --apply
 ./nhctl proxy status
+./nhctl redirect status
 ./nhctl ca status
 ./nhctl cf custom --provider bunny set 185.152.64.1
 
@@ -71,6 +72,7 @@
 ./nhctl speed-test status
 ./nhctl health
 ./nhctl doctor
+./nhctl resolvers bench
 ./nhctl logs --min-level warn -f
 ./nhctl support-bundle > bundle.json
 ./nhctl audit --limit 50

@@ -1115,3 +1115,56 @@ test("Scheduler, Hosts read-only guard, Logs resync replacement, and Update UI: 
   W.openUpdateModal(upToDate, "");
   assert.ok(!elements.get("modalFoot").innerHTML.includes("evil.example"), "non-GitHub releaseUrl must be stripped");
 });
+
+test("Pass-9 WebUI static checks: neutral version placeholder, removed legacy cf_* keys, refresh=1 recheck, and settings lock under unauth", async () => {
+  // 1. index.html must use neutral placeholder "—" instead of hardcoded version "v1.4.3".
+  const indexHTML = fs.readFileSync(path.join(staticDir, "index.html"), "utf8");
+  assert.ok(!indexHTML.includes("v1.4.3"), "index.html must not hardcode v1.4.3");
+  assert.ok(indexHTML.includes('id="tuiVersion">—</span>'), "index.html must render neutral — placeholder");
+
+  // 2. Unused legacy cf_* keys are completely removed across all 4 locales.
+  const fetchedUrls = [];
+  const { window, elements } = createMockEnv({
+    fetchImpl: async (url) => {
+      fetchedUrls.push(url);
+      if (url.startsWith("/webui/update/check")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ currentVersion: "1.5.0", latestVersion: "1.5.0", updateAvailable: false }) };
+      }
+      return { ok: true, status: 200, text: async () => "{}" };
+    },
+  });
+  const removedKeys = ["cf_pool_title", "cf_pool_refresh", "cf_custom_ips_label", "cf_custom_ips_ph", "toast_cf_ips_saved"];
+  for (const loc of ["en-US", "zh-CN", "zh-TW", "ja-JP"]) {
+    for (const k of removedKeys) {
+      assert.equal(Object.prototype.hasOwnProperty.call(window.NH_I18N.MESSAGES[loc], k), false, `legacy key ${k} must be removed from ${loc}`);
+    }
+  }
+
+  // 3. Version badge and update modal render "—" (never "1.4.3") when backend version is absent.
+  const W = window.NH_WEBUI;
+  W.state.webuiCfg = { ...W.state.webuiCfg, version: "" };
+  W.state.updateInfo = null;
+  W.updateVersionBadge();
+  assert.equal(elements.get("tuiVersion").textContent, "—");
+  W.openUpdateModal({}, "");
+  assert.ok(!elements.get("modalBody").innerHTML.includes("1.4.3"), "update modal must not hardcode fallback 1.4.3");
+  assert.ok(elements.get("modalBody").innerHTML.includes("<strong>—</strong>"));
+
+  // 4. Recheck button passes refresh=1 to bypass backend cache.
+  await elements.get("btnUpdateRecheck").onclick();
+  assert.ok(fetchedUrls.includes("/webui/update/check?refresh=1"), `expected /webui/update/check?refresh=1, got ${JSON.stringify(fetchedUrls)}`);
+
+  // 5. Settings UI disables wToken when unauthLocked && requireAuth (ephemeral auth) and wListen when unauthLocked && allowLan.
+  W.state.webuiCfg = {
+    listen: "0.0.0.0:35567",
+    allowLan: true,
+    requireAuth: true,
+    authActive: false,
+    tokenConfigured: false,
+    persistable: true,
+    restartRequired: false,
+  };
+  W.renderSettingsView(elements.get("viewContainer"));
+  assert.equal(elements.get("wToken").disabled, true, "wToken must be disabled under unauthLocked when requireAuth=true");
+  assert.equal(elements.get("wListen").disabled, true, "wListen must be disabled under unauthLocked when allowLan=true");
+});

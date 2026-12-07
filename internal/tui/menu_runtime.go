@@ -177,7 +177,7 @@ func (a *App) menuProxyAndCA(ctx context.Context) {
 		return
 	}
 	stopLocked := snap.Modes.SNIGuard && snap.Proxy.Running
-	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "proxy_header", snap.Proxy.Running, sanitizeTerminalText(snap.Proxy.Listen), sanitizeTerminalText(snap.Proxy.SNIMode)))
+	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "proxy_header", snap.Proxy.Running, sanitizeTerminalText(snap.Proxy.Listen), sanitizeTerminalText(snap.DisplayProxySNIMode())))
 	if snap.Proxy.RestartRequired {
 		fmt.Fprintln(a.out, "  [!] "+i18n.T(a.lang, "proxy_restart_notice"))
 	}
@@ -185,13 +185,22 @@ func (a *App) menuProxyAndCA(ctx context.Context) {
 		fmt.Fprintln(a.out, "  [!] "+i18n.T(a.lang, "proxy_stop_locked_notice"))
 	}
 	fmt.Fprintln(a.out, i18n.T(a.lang, "ca_header", snap.CA.Exists, snap.CA.SystemTrusted, sanitizeTerminalText(snap.CA.CertPath)))
+	if snap.Redirect.Supported {
+		fmt.Fprintln(a.out, i18n.T(a.lang, "redirect_header", snap.Redirect.Installed, snap.Redirect.Needed, sanitizeTerminalText(snap.Redirect.LoopbackIP), snap.Redirect.TargetPort))
+	} else {
+		fmt.Fprintln(a.out, i18n.T(a.lang, "redirect_unsupported"))
+	}
 	if stopLocked {
 		fmt.Fprintln(a.out, i18n.T(a.lang, "proxy_menu_1_locked"))
 	} else {
 		fmt.Fprintln(a.out, i18n.T(a.lang, "proxy_menu_1"))
 	}
 	fmt.Fprintln(a.out, i18n.T(a.lang, "proxy_menu_2"))
-	fmt.Fprintln(a.out, i18n.T(a.lang, "proxy_menu_3"))
+	if snap.Redirect.Supported {
+		fmt.Fprintln(a.out, i18n.T(a.lang, "proxy_menu_3"))
+	} else {
+		fmt.Fprintln(a.out, i18n.T(a.lang, "proxy_menu_3_no_redirect"))
+	}
 	fmt.Fprintln(a.out, i18n.T(a.lang, "proxy_menu_4"))
 	c, ok := a.prompt(ctx, "proxy> ")
 	if !ok {
@@ -215,8 +224,16 @@ func (a *App) menuProxyAndCA(ctx context.Context) {
 	case "6":
 		_, err = a.currentClient().CARemove(ctx)
 	case "7":
+		if !snap.Redirect.Supported {
+			fmt.Fprintln(a.out, "  [!] "+i18n.T(a.lang, "redirect_unsupported_notice"))
+			return
+		}
 		_, err = a.currentClient().RedirectInstall(ctx)
 	case "8":
+		if !snap.Redirect.Supported {
+			fmt.Fprintln(a.out, "  [!] "+i18n.T(a.lang, "redirect_unsupported_notice"))
+			return
+		}
 		_, err = a.currentClient().RedirectRemove(ctx)
 	case "9":
 		_, err = a.currentClient().CARotate(ctx, true)
@@ -266,7 +283,7 @@ func (a *App) menuCoreAndService(ctx context.Context) {
 	}
 	switch c {
 	case "1":
-		pid, err := coremgr.StartDetached(coremgr.LaunchOptions{CoreBinary: a.coreBin, DataDir: a.dataDir})
+		pid, err := coremgr.StartDetached(coremgr.LaunchOptions{CoreBinary: a.coreBin, DataDir: a.dataDir, ControlIPC: a.coreIPC})
 		if err != nil {
 			a.printOpFailed(err)
 		} else {
@@ -284,7 +301,7 @@ func (a *App) menuCoreAndService(ctx context.Context) {
 		if a.dataDirExplicit {
 			svcDataDir = a.dataDir
 		}
-		st, err := coremgr.InstallService(ctx, coremgr.LaunchOptions{CoreBinary: a.coreBin, DataDir: svcDataDir})
+		st, err := coremgr.InstallService(ctx, coremgr.LaunchOptions{CoreBinary: a.coreBin, DataDir: svcDataDir, ControlIPC: a.coreIPC})
 		if err != nil {
 			a.printOpFailed(err)
 		} else {
@@ -420,6 +437,10 @@ func (a *App) menuIPAutoUpdate(ctx context.Context) {
 			if !ok {
 				return
 			}
+			refreshCFStr, ok := a.prompt(ctx, fmt.Sprintf("Refresh CDN/CF pool [%v] (true/false): ", st.RefreshCloudflarePool))
+			if !ok {
+				return
+			}
 			probeStr, ok := a.prompt(ctx, fmt.Sprintf("Probe on update [%v] (true/false): ", st.ProbeOnUpdate))
 			if !ok {
 				return
@@ -480,6 +501,14 @@ func (a *App) menuIPAutoUpdate(ctx context.Context) {
 					continue
 				}
 				backoffVal = v
+			}
+			if refreshCFStr != "" {
+				v, valid := parseBoolInput(refreshCFStr)
+				if !valid {
+					fmt.Fprintf(a.out, "Invalid boolean for Refresh CDN/CF pool: %q\n", sanitizeTerminalText(refreshCFStr))
+					continue
+				}
+				refreshCFVal = v
 			}
 			if probeStr != "" {
 				v, valid := parseBoolInput(probeStr)

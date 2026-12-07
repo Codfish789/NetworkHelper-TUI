@@ -38,9 +38,9 @@
 | **狀態與運作模式** | `status`, `mode`, `version` |
 | **最佳化與 Hosts** | `test`, `apply`, `hosts`, `restore`, `backups` |
 | **規則與訂閱** | `rules`, `sub` |
-| **代理、CA 與 CDN 節點池** | `proxy`, `ca`, `cf` |
+| **代理、CA 與 CDN 節點池** | `proxy`, `redirect`, `ca`, `cf` |
 | **自動化與排程** | `scheduler`, `ip-update`, `speed-test` |
-| **診斷與遙測** | `health`, `doctor`, `logs`, `support-bundle`, `audit` |
+| **診斷與遙測** | `resolvers`, `health`, `doctor`, `logs`, `support-bundle`, `audit` |
 | **執行期、WebUI 與更新** | `core`, `service`, `webui`, `update` |
 
 常用範例：
@@ -62,6 +62,7 @@
 ./nhctl rules list
 ./nhctl sub sync-all --apply
 ./nhctl proxy status
+./nhctl redirect status
 ./nhctl ca status
 ./nhctl cf custom --provider bunny set 185.152.64.1
 
@@ -71,6 +72,7 @@
 ./nhctl speed-test status
 ./nhctl health
 ./nhctl doctor
+./nhctl resolvers bench
 ./nhctl logs --min-level warn -f
 ./nhctl support-bundle > bundle.json
 ./nhctl audit --limit 50

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -199,13 +200,20 @@ func TestScopedSubcommandFlagsApplyAndJSON(t *testing.T) {
 		t.Fatalf("expected --json to be parsed globally after boolean --enabled on sub add")
 	}
 
-	// Meanwhile `nhctl ip-update config --apply true --json` DOES consume `true` as value of --apply and still extracts --json!
-	p3, err := parseCLIArgs([]string{"ip-update", "config", "--apply", "true", "--json"})
+	// Standardized boolean flags work cleanly as bare `--apply` or `--apply=true`/`--apply=false` alongside `--json`.
+	p3, err := parseCLIArgs([]string{"ip-update", "config", "--apply", "--json"})
 	if err != nil {
-		t.Fatalf("parseCLIArgs ip-update config failed: %v", err)
+		t.Fatalf("parseCLIArgs ip-update config --apply --json failed: %v", err)
 	}
-	if !p3.g.asJSON || len(p3.subArgs) != 3 || p3.subArgs[1] != "--apply" || p3.subArgs[2] != "true" {
+	if !p3.g.asJSON || len(p3.subArgs) != 2 || p3.subArgs[1] != "--apply" {
 		t.Fatalf("unexpected ip-update config parse result: asJSON=%v subArgs=%v", p3.g.asJSON, p3.subArgs)
+	}
+	p4, err := parseCLIArgs([]string{"ip-update", "config", "--apply=false", "--json"})
+	if err != nil {
+		t.Fatalf("parseCLIArgs ip-update config --apply=false --json failed: %v", err)
+	}
+	if !p4.g.asJSON || len(p4.subArgs) != 2 || p4.subArgs[1] != "--apply=false" {
+		t.Fatalf("unexpected ip-update config =false parse result: asJSON=%v subArgs=%v", p4.g.asJSON, p4.subArgs)
 	}
 }
 
@@ -485,7 +493,9 @@ func TestCLIHostsRawBunnyCDNRefreshAndSpeedTest(t *testing.T) {
 	}{
 		{[]string{"hosts", "set-raw", "--file", "hosts.txt", "--json"}, "hosts"},
 		{[]string{"cf", "refresh", "--provider", "bunny", "--json"}, "cf"},
-		{[]string{"speed-test", "set", "--enabled", "true", "--interval", "1800", "--apply", "false", "--json"}, "speed-test"},
+		{[]string{"speed-test", "set", "--enabled", "--interval", "1800", "--apply=false", "--json"}, "speed-test"},
+		{[]string{"resolvers", "bench", "--domain", "example.com", "--json"}, "resolvers"},
+		{[]string{"redirect", "status", "--json"}, "redirect"},
 	} {
 		p, err := parseCLIArgs(tc.args)
 		if err != nil {
@@ -979,22 +989,28 @@ func TestCLIIntervalBoundsSchedulerZeroHostnameAndUpdate(t *testing.T) {
 		updaterCheckFn = origCheck
 		updaterApplyFn = origApply
 	}()
+	checkCalls := 0
 	updaterCheckFn = func(_ context.Context, cur string) (updater.CheckResult, error) {
+		checkCalls++
 		return updater.CheckResult{
 			CurrentVersion:  cur,
 			LatestVersion:   "1.5.0",
 			UpdateAvailable: true,
 			ReleaseURL:      "https://github.com/Codfish789/NetworkHelper-TUI/releases/tag/v1.5.0",
 			AssetName:       "nhctl-linux-amd64",
+			AssetURL:        "https://github.com/Codfish789/NetworkHelper-TUI/releases/download/v1.5.0/nhctl-linux-amd64",
+			ChecksumsURL:    "https://github.com/Codfish789/NetworkHelper-TUI/releases/download/v1.5.0/SHA256SUMS.txt",
 			SHA256Available: true,
 		}, nil
 	}
 	applyCalled := false
-	updaterApplyFn = func(_ context.Context, opts updater.ApplyOptions) (updater.ApplyResult, error) {
+	var appliedCheck updater.CheckResult
+	updaterApplyFn = func(_ context.Context, checked updater.CheckResult, opts updater.ApplyOptions) (updater.ApplyResult, error) {
 		applyCalled = true
+		appliedCheck = checked
 		return updater.ApplyResult{
 			PreviousVersion: opts.CurrentVersion,
-			UpdatedVersion:  "1.5.0",
+			UpdatedVersion:  checked.LatestVersion,
 			Updated:         true,
 			ExecutablePath:  "/usr/local/bin/nhctl",
 			SHA256:          strings.Repeat("b", 64),
@@ -1007,10 +1023,333 @@ func TestCLIIntervalBoundsSchedulerZeroHostnameAndUpdate(t *testing.T) {
 	if code := run([]string{"update", "apply", "--json"}); code != 2 {
 		t.Fatalf("expected update apply --json without --yes to exit 2, got %d", code)
 	}
+	checkCalls = 0
 	if code := run([]string{"update", "apply", "--yes", "--json"}); code != 0 || !applyCalled {
 		t.Fatalf("update apply --yes --json exited %d (applyCalled=%v)", code, applyCalled)
 	}
+	if checkCalls != 1 || appliedCheck.LatestVersion != "1.5.0" || !strings.HasSuffix(appliedCheck.AssetURL, "nhctl-linux-amd64") {
+		t.Fatalf("expected single fetch passing confirmed CheckResult to ApplyChecked, got checkCalls=%d appliedCheck=%+v", checkCalls, appliedCheck)
+	}
 	if code := run([]string{"update", "bogus"}); code != 2 {
 		t.Fatalf("expected exit 2 for unknown update subcommand, got %d", code)
+	}
+}
+
+func captureStdout(t *testing.T, fn func()) string {
+	t.Helper()
+	orig := os.Stdout
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = w
+	done := make(chan string, 1)
+	go func() {
+		var buf bytes.Buffer
+		_, _ = io.Copy(&buf, r)
+		done <- buf.String()
+	}()
+	defer func() {
+		os.Stdout = orig
+	}()
+	fn()
+	_ = w.Close()
+	os.Stdout = orig
+	out := <-done
+	_ = r.Close()
+	return out
+}
+
+func TestPass9CLIHardeningCommandsAndLogsFollow(t *testing.T) {
+	// 1. TUI-M2: --secret-file, --webui-token-file, and --webui-tls-key reject world-readable files.
+	secDir := t.TempDir()
+	secFile := filepath.Join(secDir, "core.secret")
+	if err := os.WriteFile(secFile, []byte("super-secret-token-0123456789\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setCLITestFileWorldReadable(t, secFile)
+	if _, err := readSecretFromFileOrEnv(secFile, "UNUSED_ENV"); err == nil {
+		t.Fatalf("expected world-readable secret file to be rejected")
+	}
+	if code := run([]string{"--secret-file", secFile, "status"}); code != 2 {
+		t.Fatalf("expected exit 2 for world-readable --secret-file, got %d", code)
+	}
+	if code := run([]string{"webui", "--data-dir", secDir, "--webui-auth", "--webui-token-file", secFile}); code != 2 {
+		t.Fatalf("expected exit 2 for world-readable --webui-token-file, got %d", code)
+	}
+	if code := run([]string{"webui", "--data-dir", secDir, "--webui-tls-cert", secFile, "--webui-tls-key", secFile}); code != 2 {
+		t.Fatalf("expected exit 2 for world-readable --webui-tls-key, got %d", code)
+	}
+	setCLITestFilePrivate(t, secFile)
+	if got, err := readSecretFromFileOrEnv(secFile, "UNUSED_ENV"); err != nil || got != "super-secret-token-0123456789" {
+		t.Fatalf("expected owner-private secret file to succeed, got %q err=%v", got, err)
+	}
+
+	// 2. TUI-L1: nhctl version --json and nhctl core status/stop/path --json emit valid JSON.
+	verOut := captureStdout(t, func() {
+		if code := run([]string{"version", "--json"}); code != 0 {
+			t.Errorf("version --json exited %d", code)
+		}
+	})
+	var verObj map[string]any
+	if err := json.Unmarshal([]byte(verOut), &verObj); err != nil || verObj["version"] == "" || verObj["protocolVersion"] == "" {
+		t.Fatalf("expected valid JSON from `version --json`, got %q (err=%v)", verOut, err)
+	}
+
+	fakeCoreBin := filepath.Join(secDir, "networkhelper-core")
+	if err := os.WriteFile(fakeCoreBin, []byte("fake"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	pathOut := captureStdout(t, func() {
+		if code := run([]string{"core", "path", "--core-bin", fakeCoreBin, "--json"}); code != 0 {
+			t.Errorf("core path --json exited %d", code)
+		}
+	})
+	var pathObj map[string]any
+	if err := json.Unmarshal([]byte(pathOut), &pathObj); err != nil || pathObj["path"] == "" {
+		t.Fatalf("expected valid JSON from `core path --json`, got %q (err=%v)", pathOut, err)
+	}
+
+	// 3. Mock Core for TUI-M3 (persisted vs active SNI mode), TUI-M4 (redirect & resolvers),
+	//    TUI-L1 (core status/stop --json), TUI-L2 (fs.Bool flags), TUI-L3 (TTY sanitization).
+	var redirectInstalls, redirectRemoves, coreShutdowns int
+	var lastResolverDomain string
+	var lastRule client.Rule
+	var lastModePatch map[string]any
+	rawHostsWithANSI := "127.0.0.1 localhost\n# \x1b[31mEVIL\x1b[0m\n"
+	rawRulesWithANSI := "rules:\n  - id: r1\n    note: \"\x1b]0;pwn\x07ok\"\n"
+
+	mockCore := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/snapshot":
+			_ = json.NewEncoder(w).Encode(client.Snapshot{
+				Info:          client.CoreInfo{Version: "1.4.3", OS: "linux", Arch: "amd64", PID: 4242, Mode: "service", ProtocolVersion: "1.0"},
+				ConfigVersion: 7,
+				Config:        map[string]any{"proxy": map[string]any{"sniMode": "auto"}},
+				Modes:         client.ModeStatus{HostsOptimize: true, SNIGuard: true, EffectiveMode: "combined"},
+				Proxy:         client.ProxyStatus{Running: true, Listen: "127.0.0.1:443", SNIMode: "none", RestartRequired: true},
+				Redirect:      client.RedirectStatus{Supported: true, Needed: true, Installed: false, LoopbackIP: "127.0.0.1", TargetPort: 8443},
+			})
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/config":
+			_ = json.NewDecoder(r.Body).Decode(&lastModePatch)
+			_ = json.NewEncoder(w).Encode(map[string]any{"version": 8})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/redirect/install":
+			redirectInstalls++
+			_ = json.NewEncoder(w).Encode(client.RedirectStatus{Supported: true, Needed: true, Installed: true, LoopbackIP: "127.0.0.1", TargetPort: 8443})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/redirect/remove":
+			redirectRemoves++
+			_ = json.NewEncoder(w).Encode(client.RedirectStatus{Supported: true, Needed: true, Installed: false, LoopbackIP: "127.0.0.1", TargetPort: 8443})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/jobs/resolvers":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			lastResolverDomain, _ = body["domain"].(string)
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(client.JobSnapshot{JobID: "res-1", Kind: "resolvers", Status: "running"})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/jobs/res-1":
+			_ = json.NewEncoder(w).Encode(client.JobSnapshot{
+				JobID:  "res-1",
+				Kind:   "resolvers",
+				Status: "completed",
+				Report: []client.ResolverNodeResult{
+					{Name: "Cloudflare DoH", Type: "doh", Address: "https://1.1.1.1/dns-query", Success: true, LatencyMs: 12.3, IPs: []string{"104.16.0.1"}},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/shutdown":
+			coreShutdowns++
+			_ = json.NewEncoder(w).Encode(map[string]any{"shuttingDown": true})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/hosts/raw":
+			_ = json.NewEncoder(w).Encode(client.HostsRawDocument{Path: "/etc/hosts", Writable: true, Digest: "d1", Content: rawHostsWithANSI})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/rules/export":
+			w.Header().Set("Content-Type", "application/yaml")
+			_, _ = io.WriteString(w, rawRulesWithANSI)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/rules":
+			_ = json.NewDecoder(r.Body).Decode(&lastRule)
+			_ = json.NewEncoder(w).Encode(client.RulesResponse{Version: 2, Rules: []client.Rule{lastRule}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockCore.Close()
+
+	// TUI-M3: status and proxy status display "auto (active: none)" when persisted config differs from running proxy.
+	statusOut := captureStdout(t, func() {
+		if code := run([]string{"status", "--core-url", mockCore.URL}); code != 0 {
+			t.Errorf("status exited %d", code)
+		}
+	})
+	if !strings.Contains(statusOut, "sni=auto (active: none)") {
+		t.Fatalf("expected status to show persisted+active SNI mode, got:\n%s", statusOut)
+	}
+	proxyOut := captureStdout(t, func() {
+		if code := run([]string{"proxy", "status", "--core-url", mockCore.URL}); code != 0 {
+			t.Errorf("proxy status exited %d", code)
+		}
+	})
+	if !strings.Contains(proxyOut, "SNI Mode        : auto (active: none)") {
+		t.Fatalf("expected proxy status to show persisted+active SNI mode, got:\n%s", proxyOut)
+	}
+
+	// TUI-M4: redirect status/install/remove & resolvers bench (text + --json).
+	redirOut := captureStdout(t, func() {
+		if code := run([]string{"redirect", "status", "--json", "--core-url", mockCore.URL}); code != 0 {
+			t.Errorf("redirect status --json exited %d", code)
+		}
+	})
+	var redirSt client.RedirectStatus
+	if err := json.Unmarshal([]byte(redirOut), &redirSt); err != nil || !redirSt.Supported || redirSt.TargetPort != 8443 {
+		t.Fatalf("unexpected redirect status JSON: %q err=%v", redirOut, err)
+	}
+	if code := run([]string{"redirect", "install", "--json", "--core-url", mockCore.URL}); code != 0 || redirectInstalls != 1 {
+		t.Fatalf("redirect install failed: code=%d installs=%d", code, redirectInstalls)
+	}
+	if code := run([]string{"redirect", "remove", "--core-url", mockCore.URL}); code != 0 || redirectRemoves != 1 {
+		t.Fatalf("redirect remove failed: code=%d removes=%d", code, redirectRemoves)
+	}
+
+	resOut := captureStdout(t, func() {
+		if code := run([]string{"resolvers", "bench", "--domain", "github.com", "--json", "--core-url", mockCore.URL}); code != 0 {
+			t.Errorf("resolvers bench --json exited %d", code)
+		}
+	})
+	if lastResolverDomain != "github.com" || !strings.Contains(resOut, "Cloudflare DoH") {
+		t.Fatalf("unexpected resolvers bench result: domain=%q out=%q", lastResolverDomain, resOut)
+	}
+
+	// TUI-L1: core status --json & core stop --json.
+	coreStOut := captureStdout(t, func() {
+		if code := run([]string{"core", "status", "--json", "--core-url", mockCore.URL}); code != 0 {
+			t.Errorf("core status --json exited %d", code)
+		}
+	})
+	var coreStObj map[string]any
+	if err := json.Unmarshal([]byte(coreStOut), &coreStObj); err != nil || coreStObj["running"] != true {
+		t.Fatalf("unexpected core status JSON: %q err=%v", coreStOut, err)
+	}
+	coreStopOut := captureStdout(t, func() {
+		if code := run([]string{"core", "stop", "--json", "--core-url", mockCore.URL}); code != 0 {
+			t.Errorf("core stop --json exited %d", code)
+		}
+	})
+	if coreShutdowns != 1 || !strings.Contains(coreStopOut, `"stopped": true`) {
+		t.Fatalf("unexpected core stop --json: shutdowns=%d out=%q", coreShutdowns, coreStopOut)
+	}
+
+	// TUI-L2: standardized fs.Bool flags work both bare (--flag) and explicit (--flag=false).
+	if code := run([]string{"mode", "--hosts-optimize", "--sni-guard=false", "--core-url", mockCore.URL}); code != 0 {
+		t.Fatalf("mode bool flags exited %d", code)
+	}
+	if lastModePatch["hostsOptimize"] != true || lastModePatch["sniGuard"] != false {
+		t.Fatalf("unexpected mode patch: %+v", lastModePatch)
+	}
+	if code := run([]string{"rules", "add", "--id", "bool-rule", "--domains", "example.com", "--enabled=false", "--force-cloudflare", "--core-url", mockCore.URL}); code != 0 {
+		t.Fatalf("rules add bool flags exited %d", code)
+	}
+	if lastRule.ID != "bool-rule" || lastRule.Enabled || !lastRule.ForceCloudflare {
+		t.Fatalf("unexpected rules add bool result: %+v", lastRule)
+	}
+
+	// TUI-L3: hosts raw & rules export sanitize ANSI escapes on TTY, preserve raw bytes when piped.
+	origIsTTY := stdoutIsTerminalFn
+	defer func() { stdoutIsTerminalFn = origIsTTY }()
+
+	stdoutIsTerminalFn = func() bool { return true }
+	ttyHosts := captureStdout(t, func() {
+		if code := run([]string{"hosts", "raw", "--core-url", mockCore.URL}); code != 0 {
+			t.Errorf("hosts raw TTY exited %d", code)
+		}
+	})
+	if strings.Contains(ttyHosts, "\x1b") || !strings.Contains(ttyHosts, "127.0.0.1 localhost") {
+		t.Fatalf("expected hosts raw on TTY to strip ANSI escapes while preserving newlines, got %q", ttyHosts)
+	}
+	ttyRules := captureStdout(t, func() {
+		if code := run([]string{"rules", "export", "--core-url", mockCore.URL}); code != 0 {
+			t.Errorf("rules export TTY exited %d", code)
+		}
+	})
+	if strings.Contains(ttyRules, "\x1b") || strings.Contains(ttyRules, "\x07") || !strings.Contains(ttyRules, "id: r1") {
+		t.Fatalf("expected rules export on TTY to strip OSC/control bytes, got %q", ttyRules)
+	}
+
+	stdoutIsTerminalFn = func() bool { return false }
+	pipedHosts := captureStdout(t, func() {
+		if code := run([]string{"hosts", "raw", "--core-url", mockCore.URL}); code != 0 {
+			t.Errorf("hosts raw piped exited %d", code)
+		}
+	})
+	if pipedHosts != rawHostsWithANSI {
+		t.Fatalf("expected piped hosts raw to be lossless, got %q want %q", pipedHosts, rawHostsWithANSI)
+	}
+	pipedRules := captureStdout(t, func() {
+		if code := run([]string{"rules", "export", "--core-url", mockCore.URL}); code != 0 {
+			t.Errorf("rules export piped exited %d", code)
+		}
+	})
+	if pipedRules != rawRulesWithANSI {
+		t.Fatalf("expected piped rules export to be lossless, got %q want %q", pipedRules, rawRulesWithANSI)
+	}
+
+	// TUI-L4: logs -f --limit 0 suppresses historic dump on resync_required AND auto-reconnects on SSE EOF!
+	origRetryBase := logsFollowRetryBase
+	origRetryMax := logsFollowRetryMax
+	logsFollowRetryBase = 10 * time.Millisecond
+	logsFollowRetryMax = 30 * time.Millisecond
+	defer func() {
+		logsFollowRetryBase = origRetryBase
+		logsFollowRetryMax = origRetryMax
+	}()
+
+	var sseConnects int
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	sseSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/snapshot":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"info":{"instanceId":"inst-sse-1"}}`)
+		case "/api/v1/logs":
+			w.Header().Set("Content-Type", "application/json")
+			// Empty initially so lastSeq stays 0 (testing SuppressUnanchored on resync_required).
+			_, _ = io.WriteString(w, `[]`)
+		case "/api/v1/events":
+			sseConnects++
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			fl, _ := w.(http.Flusher)
+			_, _ = io.WriteString(w, ": connected\n\n")
+			if sseConnects == 1 {
+				// First stream sends resync_required + entry seq=1 then closes cleanly (EOF) to trigger reconnect!
+				_, _ = io.WriteString(w, "id: 1\nevent: resync_required\ndata: {\"instanceId\":\"inst-sse-1\",\"type\":\"resync_required\",\"seq\":1}\n\n")
+				_, _ = io.WriteString(w, "id: 2\nevent: log.entry\ndata: {\"instanceId\":\"inst-sse-1\",\"type\":\"log.entry\",\"seq\":2,\"payload\":{\"seq\":1,\"level\":\"info\",\"component\":\"core\",\"message\":\"before-eof\"}}\n\n")
+				if fl != nil {
+					fl.Flush()
+				}
+				return
+			}
+			// Second stream (after auto-reconnect) delivers seq=2 and cancels ctx cleanly!
+			_, _ = io.WriteString(w, "id: 3\nevent: log.entry\ndata: {\"instanceId\":\"inst-sse-1\",\"type\":\"log.entry\",\"seq\":3,\"payload\":{\"seq\":2,\"level\":\"warn\",\"component\":\"proxy\",\"message\":\"after-reconnect\"}}\n\n")
+			if fl != nil {
+				fl.Flush()
+			}
+			go func() {
+				time.Sleep(25 * time.Millisecond)
+				cancel()
+			}()
+			<-r.Context().Done()
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer sseSrv.Close()
+
+	sseCli := client.New(client.Config{HTTPURL: sseSrv.URL})
+	defer sseCli.Close()
+	followOut := captureStdout(t, func() {
+		if code := runLogsCommand(ctx, sseCli, []string{"-f", "--limit", "0"}, false); code != 0 {
+			t.Errorf("logs -f --limit 0 exited %d", code)
+		}
+	})
+	if sseConnects < 2 || !strings.Contains(followOut, "before-eof") || !strings.Contains(followOut, "after-reconnect") {
+		t.Fatalf("expected logs -f to reconnect across EOF (connects=%d) and print both entries, got:\n%s", sseConnects, followOut)
 	}
 }

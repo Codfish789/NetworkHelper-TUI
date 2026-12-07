@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"path"
 	"strconv"
 	"strings"
@@ -36,17 +37,18 @@ var embeddedStatic embed.FS
 const (
 	webUICSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
 
-	sseTicketTTL        = 30 * time.Second
-	maxSSETickets       = 64
-	maxTotalSSEStreams  = 16
-	maxPerIPSSEStreams  = 4
-	sseWriteDeadline    = 10 * time.Second
-	maxProxyBodyBytes   = 8 << 20
-	maxConfigBytes      = 64 * 1024
-	maxTLSPEMBytes      = 1 * 1024 * 1024
-	patchDeadline       = 15 * time.Second
-	defaultBodyDeadline = 30 * time.Second
-	idleHTTPTimeout     = 60 * time.Second
+	sseTicketTTL               = 30 * time.Second
+	maxSSETickets              = 64
+	maxTotalSSEStreams         = 16
+	maxPerIPSSEStreams         = 4
+	sseWriteDeadline           = 10 * time.Second
+	maxProxyBodyBytes          = 8 << 20
+	maxConfigBytes             = 64 * 1024
+	maxTLSPEMBytes             = 1 * 1024 * 1024
+	patchDeadline              = 15 * time.Second
+	defaultBodyDeadline        = 30 * time.Second
+	idleHTTPTimeout            = 60 * time.Second
+	defaultUpdateCheckCacheTTL = 60 * time.Second
 )
 
 var errSSETicketLimit = errors.New("too many pending SSE tickets")
@@ -128,6 +130,12 @@ type Server struct {
 	ticketMu    sync.Mutex
 	tickets     map[string]time.Time
 	authLimiter *authRateLimiter
+
+	warnOut        io.Writer
+	updateMu       sync.Mutex
+	updateCacheRes *updater.CheckResult
+	updateCacheAt  time.Time
+	updateCacheTTL time.Duration
 }
 
 // NewServer creates a stopped built-in WebUI server.
@@ -163,7 +171,22 @@ func NewServer(opts Options) *Server {
 		ssePerIP:             make(map[string]int),
 		tickets:              make(map[string]time.Time),
 		authLimiter:          newAuthRateLimiter(),
+		updateCacheTTL:       defaultUpdateCheckCacheTTL,
 	}
+}
+
+func (s *Server) warnWriter() io.Writer {
+	if s.warnOut != nil {
+		return s.warnOut
+	}
+	return os.Stderr
+}
+
+func (s *Server) clearUpdateCache() {
+	s.updateMu.Lock()
+	s.updateCacheRes = nil
+	s.updateCacheAt = time.Time{}
+	s.updateMu.Unlock()
 }
 
 // Config returns a copy of the saved WebUI configuration.
@@ -303,7 +326,7 @@ func (s *Server) Start() (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("read WebUI TLS cert file: %w", err)
 		}
-		keyPEM, err := safefs.ReadBoundedRegularFile(cfg.TLSKeyFile, maxTLSPEMBytes)
+		keyPEM, err := safefs.ReadBoundedPrivateFile(cfg.TLSKeyFile, maxTLSPEMBytes)
 		if err != nil {
 			return "", fmt.Errorf("read WebUI TLS key file: %w", err)
 		}
@@ -335,6 +358,16 @@ func (s *Server) Start() (string, error) {
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return "", fmt.Errorf("listen WebUI on %s: %w", cfg.Listen, err)
+	}
+
+	if cfg.AllowLAN && !tlsEnabled {
+		if listenHost, _, herr := net.SplitHostPort(cfg.Listen); herr != nil || !isLoopback(listenHost) {
+			_, _ = fmt.Fprintf(
+				s.warnWriter(),
+				"WARNING: WebUI is listening on non-loopback address %s without TLS; authentication tokens and control traffic are sent in cleartext. Configure --webui-tls-cert and --webui-tls-key or bind to loopback.\n",
+				cfg.Listen,
+			)
+		}
 	}
 
 	handler, err := s.buildHandler(cfg, token)
@@ -428,6 +461,7 @@ func (s *Server) Stop() error {
 	clear(s.tickets)
 	s.ticketMu.Unlock()
 	s.authLimiter.reset()
+	s.clearUpdateCache()
 
 	if cancelBase != nil {
 		cancelBase()
@@ -794,7 +828,7 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 			}
 			key, isLoopbackIP := authRateLimitKey(r.RemoteAddr)
 			if !isLoopbackIP {
-				if retryAfter, blocked := s.authLimiter.isBlocked(key, time.Now()); blocked {
+				if retryAfter, blocked := s.authLimiter.isBlocked(key, false, time.Now()); blocked {
 					writeRateLimited(w, retryAfter)
 					return
 				}
@@ -802,12 +836,12 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 			if !validBearerToken(r, sessionToken) {
 				now := time.Now()
 				if isLoopbackIP {
-					if retryAfter, blocked := s.authLimiter.isBlocked(key, now); blocked {
+					if retryAfter, blocked := s.authLimiter.isBlocked(key, true, now); blocked {
 						writeRateLimited(w, retryAfter)
 						return
 					}
 				}
-				if retryAfter, blocked := s.authLimiter.recordFailure(key, now); blocked {
+				if retryAfter, blocked := s.authLimiter.recordFailure(key, isLoopbackIP, now); blocked {
 					writeRateLimited(w, retryAfter)
 					return
 				}
@@ -858,11 +892,16 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 		s.mu.Unlock()
 
 		// When running in default local unauthenticated mode (or under a temporary CLI no-auth override),
-		// prevent unauthenticated HTTP callers from enabling LAN exposure, downgrading persisted requireAuth,
-		// setting/modifying TLS paths, or clearing/overwriting/probing an already-saved static token.
+		// prevent unauthenticated HTTP callers from enabling LAN exposure, rebinding a LAN-configured listener,
+		// downgrading persisted requireAuth, setting/modifying TLS paths, or injecting/clearing/probing tokens
+		// when authentication is already enabled or a static token is persisted.
 		if !requireAuth {
 			if patch.AllowLAN != nil && *patch.AllowLAN {
 				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "enabling LAN binding requires enabling token authentication first or configuring via CLI/TUI/webui.json")
+				return
+			}
+			if patch.Listen != nil && strings.TrimSpace(*patch.Listen) != next.Listen && next.AllowLAN {
+				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "changing listen address while LAN binding is enabled requires token authentication or configuring via CLI/TUI/webui.json")
 				return
 			}
 			if next.RequireAuth && patch.RequireAuth != nil && !*patch.RequireAuth {
@@ -874,16 +913,16 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "modifying TLS file paths requires token authentication or configuring via CLI/TUI/webui.json")
 				return
 			}
-			if next.Token != "" {
+			if next.RequireAuth || next.Token != "" {
 				if patch.ClearToken {
-					writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "clearing an existing static token requires token authentication or configuring via CLI/TUI/webui.json")
+					writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "clearing authentication token requires token authentication or configuring via CLI/TUI/webui.json")
 					return
 				}
 				if patch.Token != nil {
-					// Reject unconditionally (using constant-time check only if needed) so an unauthenticated
-					// caller cannot use 403-vs-200 status responses as a static-token oracle.
+					// Reject unconditionally (using constant-time check) so an unauthenticated caller
+					// cannot inject a static token into an ephemeral-auth config or probe an existing token.
 					_ = subtle.ConstantTimeCompare([]byte(strings.TrimSpace(*patch.Token)), []byte(next.Token))
-					writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "replacing an existing static token requires token authentication or configuring via CLI/TUI/webui.json")
+					writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "setting or replacing authentication token requires token authentication or configuring via CLI/TUI/webui.json")
 					return
 				}
 			}
@@ -970,6 +1009,24 @@ func (s *Server) handleWebUIUpdateCheck(w http.ResponseWriter, r *http.Request, 
 	if requireAuth && !s.authorizeProtectedRequest(w, r, sessionToken, false) {
 		return
 	}
+
+	refreshParam := strings.TrimSpace(r.URL.Query().Get("refresh"))
+	forceRefresh := refreshParam == "1" || strings.EqualFold(refreshParam, "true")
+	ttl := s.updateCacheTTL
+	if ttl <= 0 {
+		ttl = defaultUpdateCheckCacheTTL
+	}
+	if !forceRefresh {
+		s.updateMu.Lock()
+		if s.updateCacheRes != nil && time.Since(s.updateCacheAt) < ttl {
+			cached := *s.updateCacheRes
+			s.updateMu.Unlock()
+			writeJSON(w, http.StatusOK, cached)
+			return
+		}
+		s.updateMu.Unlock()
+	}
+
 	checkCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 
@@ -981,16 +1038,27 @@ func (s *Server) handleWebUIUpdateCheck(w http.ResponseWriter, r *http.Request, 
 	}
 	res, err := fn(checkCtx)
 	if err != nil {
-		writeJSONError(w, http.StatusBadGateway, "UPDATE_CHECK_FAILED", err.Error())
+		msg := "failed to check for updates; verify network connectivity and retry later"
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			msg = "update check timed out; retry later"
+		}
+		writeJSONError(w, http.StatusBadGateway, "UPDATE_CHECK_FAILED", msg)
 		return
 	}
+
+	resCopy := res
+	s.updateMu.Lock()
+	s.updateCacheRes = &resCopy
+	s.updateCacheAt = time.Now()
+	s.updateMu.Unlock()
+
 	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) authorizeProtectedRequest(w http.ResponseWriter, r *http.Request, expected string, allowSSETicket bool) bool {
 	key, isLoopbackIP := authRateLimitKey(r.RemoteAddr)
 	if !isLoopbackIP {
-		if retryAfter, blocked := s.authLimiter.isBlocked(key, time.Now()); blocked {
+		if retryAfter, blocked := s.authLimiter.isBlocked(key, false, time.Now()); blocked {
 			writeRateLimited(w, retryAfter)
 			return false
 		}
@@ -1007,12 +1075,12 @@ func (s *Server) authorizeProtectedRequest(w http.ResponseWriter, r *http.Reques
 	}
 	now := time.Now()
 	if isLoopbackIP {
-		if retryAfter, blocked := s.authLimiter.isBlocked(key, now); blocked {
+		if retryAfter, blocked := s.authLimiter.isBlocked(key, true, now); blocked {
 			writeRateLimited(w, retryAfter)
 			return false
 		}
 	}
-	if retryAfter, blocked := s.authLimiter.recordFailure(key, now); blocked {
+	if retryAfter, blocked := s.authLimiter.recordFailure(key, isLoopbackIP, now); blocked {
 		writeRateLimited(w, retryAfter)
 		return false
 	}

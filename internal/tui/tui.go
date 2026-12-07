@@ -36,6 +36,7 @@ type App struct {
 	web             *webui.Server
 	lang            i18n.Lang
 	coreBin         string
+	coreIPC         string
 	dataDir         string
 	dataDirExplicit bool
 
@@ -53,6 +54,7 @@ type Options struct {
 	ClientProvider       *client.Provider
 	Lang                 i18n.Lang
 	CoreBinary           string
+	CoreIPC              string
 	DataDir              string
 	DataDirExplicit      bool
 	WebUIListen          string
@@ -101,6 +103,7 @@ func New(opts Options) *App {
 		ownsProvider:    ownsProv,
 		lang:            opts.Lang,
 		coreBin:         opts.CoreBinary,
+		coreIPC:         opts.CoreIPC,
 		dataDir:         opts.DataDir,
 		dataDirExplicit: opts.DataDirExplicit,
 	}
@@ -326,7 +329,9 @@ func (a *App) renderDashboard(snap client.Snapshot, err error) {
 		}
 		proxyState := i18n.T(a.lang, "stopped")
 		if snap.Proxy.Running {
-			proxyState = fmt.Sprintf("%s (%s, SNI=%s)", i18n.T(a.lang, "running"), sanitizeTerminalText(snap.Proxy.Listen), sanitizeTerminalText(snap.Proxy.SNIMode))
+			proxyState = fmt.Sprintf("%s (%s, SNI=%s)", i18n.T(a.lang, "running"), sanitizeTerminalText(snap.Proxy.Listen), sanitizeTerminalText(snap.DisplayProxySNIMode()))
+		} else if sni := snap.ConfiguredProxySNIMode(); sni != "" {
+			proxyState = fmt.Sprintf("%s (SNI=%s)", i18n.T(a.lang, "stopped"), sanitizeTerminalText(sni))
 		}
 		if snap.Proxy.RestartRequired {
 			proxyState += " [restart required]"

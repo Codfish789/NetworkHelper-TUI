@@ -91,6 +91,8 @@ func canonicalCommandName(raw string) string {
 		return "tui"
 	case "updates":
 		return "update"
+	case "resolver":
+		return "resolvers"
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}
@@ -101,8 +103,6 @@ func canonicalCommandName(raw string) string {
 // are omitted so subsequent global flags like --json are never swallowed.
 var subcommandValueFlagsByScope = map[[2]string]map[string]bool{
 	{"mode", ""}: {
-		"hosts-optimize": true,
-		"sni-guard":      true,
 		"proxy-sni-mode": true,
 	},
 	{"audit", ""}: {
@@ -114,6 +114,12 @@ var subcommandValueFlagsByScope = map[[2]string]map[string]bool{
 		"component": true,
 		"search":    true,
 		"limit":     true,
+	},
+	{"resolvers", ""}: {
+		"domain": true,
+	},
+	{"resolvers", "bench"}: {
+		"domain": true,
 	},
 	{"sub", "add"}: {
 		"id":             true,
@@ -136,40 +142,32 @@ var subcommandValueFlagsByScope = map[[2]string]map[string]bool{
 		"signature":      true,
 	},
 	{"ip-update", "config"}: {
-		"enabled":       true,
 		"interval":      true,
 		"attempts":      true,
 		"retry-backoff": true,
-		"refresh-cf":    true,
-		"probe":         true,
-		"apply":         true,
 		"feeds":         true,
 	},
 	{"rules", "add"}: {
-		"id":               true,
-		"name":             true,
-		"group":            true,
-		"domains":          true,
-		"resolve-domains":  true,
-		"static-ips":       true,
-		"port":             true,
-		"probe-url":        true,
-		"note":             true,
-		"enabled":          true,
-		"force-cloudflare": true,
+		"id":              true,
+		"name":            true,
+		"group":           true,
+		"domains":         true,
+		"resolve-domains": true,
+		"static-ips":      true,
+		"port":            true,
+		"probe-url":       true,
+		"note":            true,
 	},
 	{"rules", "upsert"}: {
-		"id":               true,
-		"name":             true,
-		"group":            true,
-		"domains":          true,
-		"resolve-domains":  true,
-		"static-ips":       true,
-		"port":             true,
-		"probe-url":        true,
-		"note":             true,
-		"enabled":          true,
-		"force-cloudflare": true,
+		"id":              true,
+		"name":            true,
+		"group":           true,
+		"domains":         true,
+		"resolve-domains": true,
+		"static-ips":      true,
+		"port":            true,
+		"probe-url":       true,
+		"note":            true,
 	},
 	{"rules", "import"}: {
 		"file":           true,
@@ -202,14 +200,10 @@ var subcommandValueFlagsByScope = map[[2]string]map[string]bool{
 		"expected-digest": true,
 	},
 	{"speed-test", "set"}: {
-		"enabled":  true,
 		"interval": true,
-		"apply":    true,
 	},
 	{"speed-test", "config"}: {
-		"enabled":  true,
 		"interval": true,
-		"apply":    true,
 	},
 }
 
