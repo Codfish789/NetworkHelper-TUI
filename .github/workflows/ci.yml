@@ -28,6 +28,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.x'
+          check-latest: true
       - name: Check formatting
         shell: bash
         run: |
@@ -88,6 +89,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.x'
+          check-latest: true
       - name: Run govulncheck (Linux + Windows + macOS build tags)
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@v1.10.0
@@ -105,6 +107,7 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.x'
+          check-latest: true
       - name: Cross-OS go vet
         run: |
           GOOS=linux   GOARCH=amd64 go vet ./...
