@@ -1,6 +1,6 @@
 (() => {
   const W = window.NH_WEBUI;
-  const { state, $, t, esc, isValidTimestamp, formatTimestamp, isValidHostsIP, isValidHostsDomain, downloadFile, asArray, fmtMs, toast, api, isUserEditingForm, loadHostsRaw, loadSnapshot, markDirtyOnInput } = W;
+  const { state, $, t, esc, isValidTimestamp, formatTimestamp, isValidHostsIP, isValidHostsDomain, downloadFile, asArray, fmtMs, toast, api, loadHostsRaw, applyHostsRawFeedbackDOM, handleHostsApplyOutcome, loadSnapshot, markDirtyOnInput } = W;
 
   function renderOverviewView(root) {
     const snapshot = state.snapshot;
@@ -14,9 +14,11 @@
     const rawDoc = state.hostsRaw;
     const rawDigestShort = rawDoc?.digest ? String(rawDoc.digest).slice(0, 12) : "";
     const rawWritable = rawDoc ? Boolean(rawDoc.writable) : Boolean(snapshot.hosts?.writable);
-    const canEditRaw = Boolean(rawDoc && rawWritable);
+    const rawStale = Boolean(state.hostsRawStale);
+    const canEditRaw = Boolean(rawDoc && rawWritable && !rawStale);
     const rawEditDisabled = canEditRaw ? "" : "disabled";
     const rawFeedback = state.hostsRawFeedback;
+    const rawFeedbackClass = rawFeedback ? (rawFeedback.level || (rawFeedback.isErr ? "fail" : "ok")) : "hidden";
     const entryRows = asArray(snapshot.hosts?.entries).map((e) => `<tr><td>${esc(e.domain)}</td><td><code>${esc(e.ip)}</code></td><td>${esc(e.ruleId || "-")}</td></tr>`).join("");
     const backupRows = asArray(state.backupsList).map((b) => `
       <tr>
@@ -65,7 +67,7 @@
           <button class="btn" id="btnHostsQuickAdd" ${rawEditDisabled}>${esc(t("hosts_raw_quick_add"))}</button>
         </div>
         <textarea id="hostsRawContent" class="hosts-editor" rows="12" spellcheck="false" placeholder="${esc(t("hosts_raw_ph_content"))}" ${canEditRaw ? "" : "readonly"}></textarea>
-        <div id="hostsRawFeedback" class="badge inline-feedback ${rawFeedback ? (rawFeedback.isErr ? "fail" : "ok") : "hidden"}">${rawFeedback ? esc(rawFeedback.msg) : ""}</div>
+        <div id="hostsRawFeedback" class="badge inline-feedback ${rawFeedbackClass}">${rawFeedback ? esc(rawFeedback.msg) : ""}</div>
         <div class="toolbar" style="margin-bottom:0">
           <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--muted)"><input id="chkHostsRawBackup" type="checkbox" checked /> ${esc(t("hosts_raw_backup_opt"))}</label>
           <label style="display:flex;align-items:center;gap:5px;font-size:12px;color:var(--muted)"><input id="chkHostsRawFlush" type="checkbox" checked /> ${esc(t("hosts_raw_flush_opt"))}</label>
@@ -77,34 +79,37 @@
         <table><thead><tr><th>${esc(t("th_backup_id"))}</th><th>${esc(t("th_time"))}</th><th>${esc(t("th_size"))}</th><th>${esc(t("th_actions"))}</th></tr></thead><tbody>${backupRows || `<tr><td colspan="4" style="color:var(--muted)">${esc(t("backups_empty"))}</td></tr>`}</tbody></table>
       </div>`;
     if ($("hostsRawContent")) {
-      $("hostsRawContent").value = rawDoc?.content || "";
+      $("hostsRawContent").value = state.hostsRawDraft !== null ? state.hostsRawDraft : (rawDoc?.content || "");
     }
     markDirtyOnInput(["hostsQuickIp", "hostsQuickDomain", "hostsRawContent"]);
-    const setHostsRawFeedback = (msg, isErr) => {
-      state.hostsRawFeedback = msg ? { msg, isErr: Boolean(isErr) } : null;
-      const fb = $("hostsRawFeedback");
-      if (!fb) return;
+    const setHostsRawFeedback = (msg, levelOrErr) => {
       if (!msg) {
-        fb.textContent = "";
-        fb.className = "badge inline-feedback hidden";
+        applyHostsRawFeedbackDOM(null);
         return;
       }
-      fb.textContent = msg;
-      fb.className = "badge inline-feedback " + (isErr ? "fail" : "ok");
+      const level = levelOrErr === true || levelOrErr === "fail" || levelOrErr === "err"
+        ? "fail"
+        : (levelOrErr === "warn" ? "warn" : "ok");
+      applyHostsRawFeedbackDOM({ msg, level, isErr: level === "fail" });
     };
-    const saveModes = async () => {
+    const saveModes = async (field) => {
       try {
-        await api("PATCH", "/api/v1/config", {
-          expectedVersion: state.snapshot?.configVersion,
-          hostsOptimize: $("chkHostsOpt").checked,
-          sniGuard: $("chkSniGuard").checked,
-        });
+        const patch = { expectedVersion: state.snapshot?.configVersion };
+        if (field === "hostsOptimize") {
+          patch.hostsOptimize = $("chkHostsOpt").checked;
+        } else if (field === "sniGuard") {
+          patch.sniGuard = $("chkSniGuard").checked;
+        } else {
+          patch.hostsOptimize = $("chkHostsOpt").checked;
+          patch.sniGuard = $("chkSniGuard").checked;
+        }
+        await api("PATCH", "/api/v1/config", patch);
         await loadSnapshot();
         toast(t("toast_modes_updated"));
       } catch (e) { toast(e.message, true); }
     };
-    $("chkHostsOpt").onchange = saveModes;
-    $("chkSniGuard").onchange = saveModes;
+    $("chkHostsOpt").onchange = () => saveModes("hostsOptimize");
+    $("chkSniGuard").onchange = () => saveModes("sniGuard");
     $("btnHostsRawLoad").onclick = async () => {
       try {
         const doc = await loadHostsRaw();
@@ -121,6 +126,12 @@
     $("btnHostsQuickAdd").onclick = () => {
       if (!state.hostsRaw) {
         const msg = t("hosts_raw_reload_required");
+        setHostsRawFeedback(msg, true);
+        toast(msg, true);
+        return;
+      }
+      if (state.hostsRawStale) {
+        const msg = t("hosts_raw_stale_reload_required");
         setHostsRawFeedback(msg, true);
         toast(msg, true);
         return;
@@ -156,6 +167,12 @@
         toast(msg, true);
         return;
       }
+      if (state.hostsRawStale) {
+        const msg = t("hosts_raw_stale_reload_required");
+        setHostsRawFeedback(msg, true);
+        toast(msg, true);
+        return;
+      }
       if (!state.hostsRaw.writable) {
         const msg = t("hosts_raw_readonly_error");
         setHostsRawFeedback(msg, true);
@@ -177,13 +194,11 @@
           createBackup: $("chkHostsRawBackup") ? Boolean($("chkHostsRawBackup").checked) : true,
           flushDns: $("chkHostsRawFlush") ? Boolean($("chkHostsRawFlush").checked) : true,
         };
-        await api("PUT", "/api/v1/hosts/raw", payload);
-        state.viewFormDirty = false;
-        state.hostsRaw = null;
-        try { await loadHostsRaw(); } catch {}
-        setHostsRawFeedback(t("toast_hosts_raw_saved"), false);
-        toast(t("toast_hosts_raw_saved"));
-        await loadSnapshot();
+        const out = await api("PUT", "/api/v1/hosts/raw", payload);
+        const handled = await handleHostsApplyOutcome(out, { action: "manual", editorContent: content });
+        if (handled.outcome.committed) {
+          await loadSnapshot(Boolean(handled.reloadError));
+        }
       } catch (e) {
         setHostsRawFeedback(e.message, true);
         toast(e.message, true);
@@ -194,10 +209,11 @@
         const id = b.dataset.restoreBackup;
         if (!confirm(t("backups_restore_confirm", { id }))) return;
         try {
-          await api("POST", `/api/v1/hosts/restore/${encodeURIComponent(id)}`, {});
-          toast(t("toast_backup_restored"));
-          if (!isUserEditingForm()) state.hostsRaw = null;
-          await loadSnapshot();
+          const out = await api("POST", `/api/v1/hosts/restore/${encodeURIComponent(id)}`, {});
+          const handled = await handleHostsApplyOutcome(out, { action: "backup_restore" });
+          if (handled.outcome.committed) {
+            await loadSnapshot(Boolean(handled.reloadError));
+          }
         } catch (e) { toast(e.message, true); }
       };
     });

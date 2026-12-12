@@ -36,10 +36,14 @@
     webuiCfg: { ...DEFAULT_WEBUI_CFG },
     backupsList: [],
     hostsRaw: null,
+    hostsRawStale: false,
+    hostsRawDraft: null,
     hostsRawFeedback: null,
     doctorReport: null,
     logsList: [],
     logsHydrated: false,
+    logsReqSeq: 0,
+    logsClearSeq: 0,
     logFilterLevel: "",
     logFilterComponent: "",
     logFilterSearch: "",
@@ -47,6 +51,18 @@
     resolverBench: [],
     lastEventCursor: null,
     lastInstanceId: "",
+    sessionEpoch: 0,
+    snapshotReqSeq: 0,
+    snapshotAppliedSeq: 0,
+    backupsReqSeq: 0,
+    previewReqSeq: 0,
+    ownedPreviewRequestIds: new Set(),
+    ownedPreviewJobIds: new Set(),
+    openedPreviewJobIds: new Set(),
+    pendingLocalPreviewStarts: 0,
+    earlyCompletedPreviewJobs: new Map(),
+    handledApplyJobIds: new Set(),
+    formDrafts: {},
     refreshTimer: null,
     sse: null,
     sseReconnectTimer: null,
@@ -215,12 +231,100 @@
     }
   }
 
-  function toast(msg, isErr = false) {
+  function toast(msg, level = false) {
     const el = document.createElement("div");
-    el.className = "toast" + (isErr ? " err" : "");
+    let cls = "toast";
+    if (level === true || level === "err" || level === "error") {
+      cls += " err";
+    } else if (level === "warn") {
+      cls += " warn";
+    }
+    el.className = cls;
     el.textContent = msg;
     $("toastStack").appendChild(el);
     setTimeout(() => el.remove(), 3800);
+  }
+
+  function cloneValues(obj) {
+    if (Array.isArray(obj)) return obj.map((v) => cloneValues(v));
+    if (obj && typeof obj === "object") {
+      const out = {};
+      for (const [k, v] of Object.entries(obj)) {
+        out[k] = cloneValues(v);
+      }
+      return out;
+    }
+    return obj;
+  }
+
+  function valuesEqual(a, b) {
+    if (a === b) return true;
+    if (Array.isArray(a) && Array.isArray(b)) {
+      if (a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) {
+        if (!valuesEqual(a[i], b[i])) return false;
+      }
+      return true;
+    }
+    if (a && b && typeof a === "object" && typeof b === "object") {
+      const ka = Object.keys(a);
+      const kb = Object.keys(b);
+      if (ka.length !== kb.length) return false;
+      for (const k of ka) {
+        if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+        if (!valuesEqual(a[k], b[k])) return false;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  function diffFields(baseValues, nextValues) {
+    const changed = {};
+    const keys = new Set([
+      ...Object.keys(baseValues || {}),
+      ...Object.keys(nextValues || {}),
+    ]);
+    for (const k of keys) {
+      if (!valuesEqual(baseValues?.[k], nextValues?.[k])) {
+        changed[k] = cloneValues(nextValues?.[k]);
+      }
+    }
+    return changed;
+  }
+
+  function isVersionConflictError(err) {
+    if (!err) return false;
+    if (err.code === "VERSION_CONFLICT") return true;
+    if (err.status === 409 && (!err.code || err.code === "CONFLICT")) return true;
+    return false;
+  }
+
+  function hasAnyDirtyForm() {
+    return Object.values(state.formDrafts || {}).some((d) => Boolean(d && d.dirty));
+  }
+
+  function resetPreviewOwnership() {
+    state.ownedPreviewRequestIds = new Set();
+    state.ownedPreviewJobIds = new Set();
+    state.openedPreviewJobIds = new Set();
+    state.pendingLocalPreviewStarts = 0;
+    state.earlyCompletedPreviewJobs = new Map();
+    state.handledApplyJobIds = new Set();
+  }
+
+  function invalidateLogQueries() {
+    state.logsReqSeq++;
+  }
+
+  function handleInstanceChange(nextInstanceId, nextCursor) {
+    if (nextInstanceId) state.lastInstanceId = nextInstanceId;
+    state.lastEventCursor = typeof nextCursor === "number" ? nextCursor : 0;
+    state.logsReqSeq++;
+    state.logsList = [];
+    state.logsHydrated = false;
+    resetPreviewOwnership();
+    state.formDrafts = {};
   }
 
   function markDirtyOnInput(ids) {
@@ -233,7 +337,7 @@
   }
 
   function isUserEditingForm() {
-    if (state.viewFormDirty) return true;
+    if (state.viewFormDirty || state.hostsRawStale || hasAnyDirtyForm()) return true;
     const active = document.activeElement;
     const root = $("viewContainer");
     if (!active || !root || !root.contains(active)) return false;
@@ -258,9 +362,16 @@
       clearTimeout(state.refreshTimer);
       state.refreshTimer = null;
     }
+    state.sessionEpoch++;
+    state.snapshotReqSeq++;
+    state.snapshotAppliedSeq = state.snapshotReqSeq;
+    state.logsReqSeq++;
+    state.backupsReqSeq++;
     state.snapshot = null;
     state.backupsList = [];
     state.hostsRaw = null;
+    state.hostsRawStale = false;
+    state.hostsRawDraft = null;
     state.hostsRawFeedback = null;
     state.doctorReport = null;
     state.logsList = [];
@@ -273,6 +384,8 @@
     state.lastEventCursor = null;
     state.lastInstanceId = "";
     state.viewFormDirty = false;
+    state.formDrafts = {};
+    resetPreviewOwnership();
     state.updateInfo = null;
     state.updateChecking = false;
     state.webuiCfg = {
@@ -330,12 +443,24 @@
       if (W.openAuthModal) W.openAuthModal();
     }
     if (opts.rawText) {
-      if (!res.ok) throw new Error(parsed?.error?.message || text || `HTTP ${res.status}`);
+      if (!res.ok) {
+        const err = new Error(parsed?.error?.message || text || `HTTP ${res.status}`);
+        err.status = res.status;
+        err.code = parsed?.error?.code || "";
+        err.details = parsed?.error?.details || null;
+        err.retryable = Boolean(parsed?.error?.retryable);
+        throw err;
+      }
       return text;
     }
     if (!res.ok) {
       const msg = parsed?.error?.message || text || `HTTP ${res.status}`;
-      throw new Error(msg);
+      const err = new Error(msg);
+      err.status = res.status;
+      err.code = parsed?.error?.code || "";
+      err.details = parsed?.error?.details || null;
+      err.retryable = Boolean(parsed?.error?.retryable);
+      throw err;
     }
     return parsed;
   }
@@ -397,8 +522,11 @@
   }
 
   async function loadBackups(signal) {
+    const reqSeq = ++state.backupsReqSeq;
+    const reqEpoch = state.sessionEpoch;
     try {
       const list = await api("GET", "/api/v1/hosts/backups", undefined, { signal });
+      if (reqEpoch !== state.sessionEpoch || reqSeq !== state.backupsReqSeq) return;
       state.backupsList = asArray(list);
     } catch {}
   }
@@ -407,18 +535,213 @@
     const doc = await api("GET", "/api/v1/hosts/raw", undefined, { signal });
     if (doc && typeof doc === "object") {
       state.hostsRaw = doc;
+      state.hostsRawStale = false;
+      state.hostsRawDraft = null;
     }
     return state.hostsRaw;
   }
 
-  async function hydrateLogs(signal, opts = {}) {
-    if (signal && typeof signal === "object" && "replace" in signal && !("aborted" in signal)) {
+  function collectApplyOutcomeDetails(out) {
+    const details = [];
+    asArray(out?.warnings).forEach((w) => {
+      const s = String(w || "").trim();
+      if (s && !details.includes(s)) details.push(s);
+    });
+    if (out?.flush && out.flush.status === "failed") {
+      const errText = String(out.flush.error || "").trim();
+      const flushDetail = errText ? `DNS flush failed: ${errText}` : "DNS flush failed";
+      if (!details.some((d) => (errText ? d.includes(errText) : d.toLowerCase().includes("dns")))) {
+        details.push(flushDetail);
+      }
+    }
+    if (out?.stateError) {
+      const s = String(out.stateError).trim();
+      if (s && !details.some((d) => d.includes(s))) {
+        details.push(`state error: ${s}`);
+      }
+    }
+    return details;
+  }
+
+  function classifyApplyOutcome(out) {
+    if (!out || typeof out !== "object") {
+      return { status: "failed", committed: false, partial: false, details: [] };
+    }
+    const details = collectApplyOutcomeDetails(out);
+    const hasExplicitCommitted = typeof out.hostsCommitted === "boolean";
+    const hasExplicitSuccess = typeof out.success === "boolean";
+    const hasExplicitPartial = typeof out.partialSuccess === "boolean";
+
+    let committed;
+    if (hasExplicitCommitted) {
+      committed = out.hostsCommitted;
+    } else if (hasExplicitPartial && out.partialSuccess) {
+      committed = true;
+    } else if (hasExplicitSuccess) {
+      committed = out.success;
+    } else {
+      committed = true;
+    }
+
+    if (!committed) {
+      return { status: "failed", committed: false, partial: false, details };
+    }
+
+    const partial = Boolean(
+      out.partialSuccess ||
+      (hasExplicitSuccess && !out.success) ||
+      details.length > 0 ||
+      out.flush?.status === "failed" ||
+      out.stateError
+    );
+    return {
+      status: partial ? "partial" : "success",
+      committed: true,
+      partial,
+      details,
+    };
+  }
+
+  function applyHostsRawFeedbackDOM(feedback) {
+    state.hostsRawFeedback = feedback || null;
+    const fb = $("hostsRawFeedback");
+    if (!fb) return;
+    if (!feedback || !feedback.msg) {
+      fb.textContent = "";
+      fb.className = "badge inline-feedback hidden";
+      return;
+    }
+    const lvl = feedback.level || (feedback.isErr ? "fail" : "ok");
+    fb.textContent = feedback.msg;
+    fb.className = "badge inline-feedback " + lvl;
+  }
+
+  async function handleHostsApplyOutcome(out, opts = {}) {
+    const action = opts.action || out?.action || "apply";
+    const outcome = classifyApplyOutcome(out);
+    const detailText = outcome.details.join("; ");
+
+    if (!outcome.committed) {
+      const failMsg = detailText
+        ? t("hosts_write_failed_detail", { detail: detailText })
+        : t("hosts_write_failed");
+      if (action === "manual") {
+        applyHostsRawFeedbackDOM({ msg: failMsg, level: "fail", isErr: true });
+      }
+      toast(failMsg, true);
+      return { outcome, reloadError: null };
+    }
+
+    const shouldReloadRaw = action === "manual" || state.activeView === "overview" || state.hostsRaw !== null;
+    const preservedText = opts.editorContent !== undefined
+      ? String(opts.editorContent)
+      : ($("hostsRawContent")
+        ? String($("hostsRawContent").value || "")
+        : (state.hostsRawDraft !== null ? state.hostsRawDraft : (state.hostsRaw?.content ?? "")));
+    const hasUnsavedManualDraft = action !== "manual" && state.hostsRaw !== null && Boolean(state.viewFormDirty);
+
+    let reloadError = null;
+    if (shouldReloadRaw) {
+      if (hasUnsavedManualDraft) {
+        state.hostsRawStale = true;
+        state.hostsRawDraft = preservedText;
+      } else {
+        try {
+          await loadHostsRaw();
+          if (action === "manual") {
+            state.viewFormDirty = false;
+          }
+          if ($("hostsRawContent") && state.hostsRaw) {
+            $("hostsRawContent").value = state.hostsRaw.content || "";
+          }
+        } catch (err) {
+          reloadError = err;
+          state.hostsRawStale = true;
+          state.hostsRawDraft = preservedText;
+          state.viewFormDirty = true;
+        }
+      }
+    }
+
+    if (reloadError) {
+      const reloadMsg = outcome.partial
+        ? t("hosts_committed_warn_reload_failed", { detail: detailText || t("hosts_partial_generic"), error: reloadError.message })
+        : t("hosts_committed_reload_failed", { error: reloadError.message });
+      applyHostsRawFeedbackDOM({ msg: reloadMsg, level: "fail", isErr: true });
+      toast(reloadMsg, true);
+      if (state.activeView === "overview" && W.renderView) {
+        W.renderView();
+      }
+      return { outcome, reloadError };
+    }
+
+    if (hasUnsavedManualDraft) {
+      applyHostsRawFeedbackDOM({ msg: t("hosts_raw_stale_reload_required"), level: "warn", isErr: false });
+      if (state.activeView === "overview" && W.renderView) {
+        W.renderView();
+      }
+    }
+
+    if (outcome.partial) {
+      const detail = detailText || t("hosts_partial_generic");
+      let warnMsg;
+      if (action === "manual") {
+        warnMsg = t("toast_hosts_raw_saved_warn", { detail });
+      } else if (action === "restore" || action === "backup_restore") {
+        warnMsg = t("toast_hosts_restored_warn", { detail });
+      } else {
+        warnMsg = t("toast_hosts_committed_warn", { detail });
+      }
+      if (shouldReloadRaw && !hasUnsavedManualDraft) {
+        applyHostsRawFeedbackDOM({ msg: warnMsg, level: "warn", isErr: false });
+      }
+      toast(warnMsg, "warn");
+      return { outcome, reloadError: null };
+    }
+
+    const flushStatus = out?.flush?.status || "ok";
+    let okMsg;
+    if (action === "manual") {
+      okMsg = t("toast_hosts_raw_saved");
+    } else if (action === "backup_restore") {
+      okMsg = t("toast_backup_restored");
+    } else if (action === "restore") {
+      okMsg = t("toast_hosts_restored_ok", { flush: flushStatus });
+    } else {
+      okMsg = t("toast_hosts_committed_ok", { count: out?.entryCount ?? 0, flush: flushStatus });
+    }
+    if (action === "manual") {
+      applyHostsRawFeedbackDOM({ msg: okMsg, level: "ok", isErr: false });
+    } else if (shouldReloadRaw && !hasUnsavedManualDraft) {
+      applyHostsRawFeedbackDOM(null);
+    }
+    toast(okMsg);
+    return { outcome, reloadError: null };
+  }
+
+  async function fetchLogs(signal, opts = {}) {
+    if (signal && typeof signal === "object" && !("aborted" in signal)) {
       opts = signal;
       signal = undefined;
     }
     const replace = Boolean(opts && opts.replace);
-    const limit = replace ? 1000 : 500;
-    const fetched = asArray(await api("GET", `/api/v1/logs?limit=${limit}`, undefined, { signal }));
+    const afterSeq = typeof opts?.afterSeq === "number" && opts.afterSeq > 0
+      ? opts.afterSeq
+      : (typeof opts?.sinceSeq === "number" && opts.sinceSeq > 0 ? opts.sinceSeq : 0);
+    const limit = typeof opts?.limit === "number" && opts.limit > 0
+      ? opts.limit
+      : (replace ? 1000 : 500);
+    const params = new URLSearchParams();
+    params.set("limit", String(limit));
+    if (afterSeq > 0) {
+      params.set("sinceSeq", String(afterSeq));
+    }
+    const reqSeq = ++state.logsReqSeq;
+    const reqEpoch = state.sessionEpoch;
+    const fetched = asArray(await api("GET", `/api/v1/logs?${params.toString()}`, undefined, { signal }));
+    if (reqEpoch !== state.sessionEpoch || reqSeq !== state.logsReqSeq) {
+      return state.logsList;
+    }
     if (replace) {
       state.logsList = fetched.length > 1000 ? fetched.slice(fetched.length - 1000) : fetched;
     } else {
@@ -426,6 +749,88 @@
     }
     state.logsHydrated = true;
     return state.logsList;
+  }
+
+  async function hydrateLogs(signal, opts = {}) {
+    return fetchLogs(signal, opts);
+  }
+
+  function extractJobId(env, payload) {
+    return String(payload?.jobId || env?.jobId || payload?.id || "").trim();
+  }
+
+  function generatePreviewRequestId() {
+    state.previewReqSeq = (state.previewReqSeq || 0) + 1;
+    let rand = "";
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+      rand = crypto.randomUUID();
+    } else {
+      rand = Math.random().toString(36).slice(2, 10);
+    }
+    return `webui-preview-${Date.now()}-${state.previewReqSeq}-${rand}`;
+  }
+
+  function openOwnedPreviewOnce(jobId, requestId, report) {
+    if (!report || !report.planId) return false;
+    const dedupKey = jobId || requestId || report.planId;
+    if ((jobId && state.openedPreviewJobIds.has(jobId)) ||
+        (requestId && state.openedPreviewJobIds.has(requestId)) ||
+        (dedupKey && state.openedPreviewJobIds.has(dedupKey))) {
+      return false;
+    }
+    if (jobId) {
+      state.ownedPreviewJobIds.delete(jobId);
+      state.openedPreviewJobIds.add(jobId);
+    }
+    if (requestId) {
+      state.ownedPreviewRequestIds.delete(requestId);
+      state.openedPreviewJobIds.add(requestId);
+    }
+    if (dedupKey) {
+      state.openedPreviewJobIds.add(dedupKey);
+    }
+    if (W.openPreviewModal) {
+      W.openPreviewModal(report);
+      return true;
+    }
+    return false;
+  }
+
+  async function startPreviewJob(opts = {}) {
+    const requestId = generatePreviewRequestId();
+    const startEpoch = state.sessionEpoch;
+    const startInstance = state.lastInstanceId;
+    state.ownedPreviewRequestIds.add(requestId);
+    state.pendingLocalPreviewStarts++;
+    try {
+      const job = await api("POST", "/api/v1/apply/previews", {
+        source: "webui",
+        requestId,
+        fresh: Boolean(opts.fresh),
+        withSpeed: Boolean(opts.withSpeed),
+      });
+      if (startEpoch !== state.sessionEpoch || (startInstance && state.lastInstanceId && startInstance !== state.lastInstanceId)) {
+        return job;
+      }
+      const jobId = String(job?.jobId || job?.id || "").trim();
+      if (jobId && !state.openedPreviewJobIds.has(jobId)) {
+        state.ownedPreviewJobIds.add(jobId);
+        const early = state.earlyCompletedPreviewJobs.get(jobId);
+        if (early) {
+          state.earlyCompletedPreviewJobs.delete(jobId);
+          openOwnedPreviewOnce(jobId, early.requestId || requestId, early.report);
+        }
+      }
+      return job;
+    } catch (e) {
+      state.ownedPreviewRequestIds.delete(requestId);
+      throw e;
+    } finally {
+      state.pendingLocalPreviewStarts = Math.max(0, state.pendingLocalPreviewStarts - 1);
+      if (state.pendingLocalPreviewStarts === 0 && state.earlyCompletedPreviewJobs.size > 0) {
+        state.earlyCompletedPreviewJobs.clear();
+      }
+    }
   }
 
   function updateChrome() {
@@ -465,46 +870,71 @@
     }, 250);
   }
 
+  function normalizeSnapshot(next) {
+    next.rules = asArray(next.rules);
+    next.groups = asArray(next.groups);
+    next.subscriptions = asArray(next.subscriptions);
+    next.lastResults = asArray(next.lastResults);
+    if (next.hosts) next.hosts.entries = asArray(next.hosts.entries);
+    if (next.cloudflare) {
+      next.cloudflare.customIps = asArray(next.cloudflare.customIps);
+      next.cloudflare.providers = asArray(next.cloudflare.providers);
+    }
+    if (next.speedTestSchedule) {
+      next.speedTestSchedule.recentEvents = asArray(next.speedTestSchedule.recentEvents);
+    }
+    if (next.logging) {
+      next.logging.components = asArray(next.logging.components);
+    }
+    return next;
+  }
+
   async function loadSnapshot(fromBackground = false) {
+    const reqSeq = ++state.snapshotReqSeq;
+    const reqEpoch = state.sessionEpoch;
     try {
       const next = await api("GET", "/api/v1/snapshot");
       if (!next) return false;
-      next.rules = asArray(next.rules);
-      next.groups = asArray(next.groups);
-      next.subscriptions = asArray(next.subscriptions);
-      next.lastResults = asArray(next.lastResults);
-      if (next.hosts) next.hosts.entries = asArray(next.hosts.entries);
-      if (next.cloudflare) {
-        next.cloudflare.customIps = asArray(next.cloudflare.customIps);
-        next.cloudflare.providers = asArray(next.cloudflare.providers);
+      if (reqEpoch !== state.sessionEpoch || reqSeq < state.snapshotAppliedSeq) {
+        return false;
       }
-      if (next.speedTestSchedule) {
-        next.speedTestSchedule.recentEvents = asArray(next.speedTestSchedule.recentEvents);
-      }
-      if (next.logging) {
-        next.logging.components = asArray(next.logging.components);
-      }
+      state.snapshotAppliedSeq = reqSeq;
+      normalizeSnapshot(next);
+
       const nextInstance = next.info?.instanceId || "";
       const instanceChanged = Boolean(state.lastInstanceId && nextInstance && nextInstance !== state.lastInstanceId);
+      if (!instanceChanged && W.captureMountedFormDrafts) {
+        W.captureMountedFormDrafts();
+      }
       if (nextInstance) state.lastInstanceId = nextInstance;
       state.snapshot = next;
       if (instanceChanged) {
-        state.lastEventCursor = typeof next.eventCursor === "number" ? next.eventCursor : 0;
-        state.logsList = [];
-        state.logsHydrated = false;
+        handleInstanceChange(nextInstance, typeof next.eventCursor === "number" ? next.eventCursor : 0);
         connectSSE();
       } else if (typeof next.eventCursor === "number" && (state.lastEventCursor === null || next.eventCursor > state.lastEventCursor)) {
         state.lastEventCursor = next.eventCursor;
       }
+      if (!instanceChanged && W.syncSettingsFormDrafts) {
+        W.syncSettingsFormDrafts(next);
+      }
       if (state.activeView === "overview") {
         await loadBackups();
+        if (reqEpoch !== state.sessionEpoch || reqSeq < state.snapshotAppliedSeq) {
+          return false;
+        }
         const hostsDigestChanged = Boolean(next.hosts?.digest && state.hostsRaw?.digest !== next.hosts.digest);
-        if (!isUserEditingForm() && (!state.hostsRaw || hostsDigestChanged)) {
+        if (!isUserEditingForm() && !state.hostsRawStale && (!state.hostsRaw || hostsDigestChanged)) {
           try { await loadHostsRaw(); } catch {}
+        }
+        if (reqEpoch !== state.sessionEpoch || reqSeq < state.snapshotAppliedSeq) {
+          return false;
         }
       }
       if (state.activeView === "logs" && state.logsTab === "live" && !state.logsHydrated) {
         try { await hydrateLogs(); } catch {}
+        if (reqEpoch !== state.sessionEpoch || reqSeq < state.snapshotAppliedSeq) {
+          return false;
+        }
       }
       updateChrome();
       if (!(fromBackground && isUserEditingForm()) && W.renderView) {
@@ -512,6 +942,9 @@
       }
       return true;
     } catch (e) {
+      if (reqEpoch !== state.sessionEpoch || reqSeq < state.snapshotAppliedSeq) {
+        return false;
+      }
       if (!fromBackground) {
         toast("Snapshot failed: " + e.message, true);
       }
@@ -562,10 +995,7 @@
       try {
         const env = JSON.parse(ev.data);
         if (env.instanceId && state.lastInstanceId && env.instanceId !== state.lastInstanceId) {
-          state.lastInstanceId = env.instanceId;
-          state.lastEventCursor = typeof env.seq === "number" ? env.seq : 0;
-          state.logsList = [];
-          state.logsHydrated = false;
+          handleInstanceChange(env.instanceId, typeof env.seq === "number" ? env.seq : 0);
           await loadSnapshot(true);
           if (seq !== state.sseConnSeq) return;
           connectSSE();
@@ -580,6 +1010,7 @@
               else if (W.renderView) W.renderView();
             }).catch(() => {});
           } else {
+            state.logsReqSeq++;
             state.logsList = [];
           }
           loadSnapshot(true);
@@ -588,8 +1019,42 @@
         if (typeof env.seq === "number" && (state.lastEventCursor === null || env.seq > state.lastEventCursor)) {
           state.lastEventCursor = env.seq;
         }
+        if (env.type === "job.started" && env.payload && state.snapshot) {
+          state.snapshot.activeJob = env.payload;
+          updateChrome();
+        }
+        if ((env.type === "job.completed" || env.type === "job.failed" || env.type === "job.canceled") && env.payload && state.snapshot) {
+          const finishedId = extractJobId(env, env.payload);
+          if (!state.snapshot.activeJob || !finishedId || state.snapshot.activeJob.jobId === finishedId) {
+            state.snapshot.activeJob = null;
+          }
+          state.snapshot.lastJob = env.payload;
+          updateChrome();
+        }
         if (env.type === "job.completed" && env.payload?.kind === "preview" && env.payload?.report?.planId) {
-          if (W.openPreviewModal) W.openPreviewModal(env.payload.report);
+          const jobId = extractJobId(env, env.payload);
+          const requestId = String(env.payload?.requestId || "").trim();
+          const alreadyOpened = (jobId && state.openedPreviewJobIds.has(jobId)) || (requestId && state.openedPreviewJobIds.has(requestId));
+          if (!alreadyOpened) {
+            const ownedByJobId = Boolean(jobId && state.ownedPreviewJobIds.has(jobId));
+            const ownedByReqId = Boolean(requestId && state.ownedPreviewRequestIds.has(requestId));
+            if (ownedByJobId || ownedByReqId) {
+              openOwnedPreviewOnce(jobId, requestId, env.payload.report);
+            } else if (state.pendingLocalPreviewStarts > 0 && env.payload?.source === "webui" && jobId) {
+              state.earlyCompletedPreviewJobs.set(jobId, {
+                jobId,
+                requestId,
+                report: env.payload.report,
+              });
+            }
+          }
+        }
+        if (env.type === "job.completed" && env.payload?.kind === "apply" && env.payload?.report) {
+          const applyJobId = extractJobId(env, env.payload);
+          if (!applyJobId || !state.handledApplyJobIds.has(applyJobId)) {
+            if (applyJobId) state.handledApplyJobIds.add(applyJobId);
+            await handleHostsApplyOutcome(env.payload.report, { action: "apply" });
+          }
         }
         if (env.type === "job.completed" && env.payload?.kind === "health" && env.payload?.source === "webui" && env.payload?.report) {
           if (W.openHealthModal) W.openHealthModal(env.payload.report);
@@ -620,6 +1085,8 @@
           return;
         }
         if (env.type === "logs.cleared") {
+          state.logsReqSeq++;
+          state.logsClearSeq++;
           state.logsList = [];
           state.logsHydrated = true;
           if (state.activeView === "logs" && state.logsTab === "live") {
@@ -665,6 +1132,12 @@
     mergeLogsEntries,
     downloadFile,
     toast,
+    cloneValues,
+    valuesEqual,
+    diffFields,
+    isVersionConflictError,
+    hasAnyDirtyForm,
+    invalidateLogQueries,
     markDirtyOnInput,
     isUserEditingForm,
     closeSSE,
@@ -675,7 +1148,13 @@
     checkForUpdates,
     loadBackups,
     loadHostsRaw,
+    classifyApplyOutcome,
+    applyHostsRawFeedbackDOM,
+    handleHostsApplyOutcome,
+    fetchLogs,
     hydrateLogs,
+    startPreviewJob,
+    normalizeSnapshot,
     loadSnapshot,
     updateChrome,
     connectSSE,

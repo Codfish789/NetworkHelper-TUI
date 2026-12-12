@@ -1436,3 +1436,198 @@ func TestHardeningCLIDefaultWebUIAuthIPCGatingAndJSONControlEscaping(t *testing.
 		}
 	}
 }
+
+func captureStdoutAndStderr(t *testing.T, fn func()) (string, string) {
+	t.Helper()
+	origOut := os.Stdout
+	origErr := os.Stderr
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("stdout pipe: %v", err)
+	}
+	errR, errW, err := os.Pipe()
+	if err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		t.Fatalf("stderr pipe: %v", err)
+	}
+	os.Stdout = outW
+	os.Stderr = errW
+
+	var outBuf, errBuf bytes.Buffer
+	outDone := make(chan struct{})
+	errDone := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(&outBuf, outR)
+		close(outDone)
+	}()
+	go func() {
+		_, _ = io.Copy(&errBuf, errR)
+		close(errDone)
+	}()
+
+	func() {
+		defer func() {
+			_ = outW.Close()
+			_ = errW.Close()
+			os.Stdout = origOut
+			os.Stderr = origErr
+		}()
+		fn()
+	}()
+	<-outDone
+	<-errDone
+	_ = outR.Close()
+	_ = errR.Close()
+	return outBuf.String(), errBuf.String()
+}
+
+func TestIPUpdateRunAndStatusExitCodes(t *testing.T) {
+	var runStatus int
+	var runResp client.IPAutoUpdateStatus
+	var runErrEnvelope *client.ErrorEnvelope
+	statusResp := client.IPAutoUpdateStatus{
+		Running:       false,
+		Enabled:       true,
+		IntervalSec:   3600,
+		TotalAttempts: 5,
+		LastPoolSize:  42,
+		LastError:     "historical fetch timeout",
+	}
+
+	mockCore := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/ip-update/run":
+			if runErrEnvelope != nil {
+				w.WriteHeader(runStatus)
+				_ = json.NewEncoder(w).Encode(runErrEnvelope)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(runResp)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/ip-update/status":
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(statusResp)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockCore.Close()
+
+	// 1. Successful ip-update run returns exit 0 with JSON on stdout and empty stderr.
+	runErrEnvelope = nil
+	runResp = client.IPAutoUpdateStatus{
+		Running:       true,
+		Enabled:       true,
+		IntervalSec:   3600,
+		TotalAttempts: 6,
+		LastPoolSize:  64,
+		LastError:     "",
+	}
+	var code int
+	stdout, stderr := captureStdoutAndStderr(t, func() {
+		code = run([]string{"ip-update", "run", "--json", "--core-url", mockCore.URL})
+	})
+	if code != 0 {
+		t.Fatalf("expected exit 0 on successful ip-update run, got %d (stderr=%q)", code, stderr)
+	}
+	if strings.TrimSpace(stderr) != "" {
+		t.Fatalf("expected empty stderr on successful ip-update run, got %q", stderr)
+	}
+	var decoded client.IPAutoUpdateStatus
+	if err := json.Unmarshal([]byte(stdout), &decoded); err != nil {
+		t.Fatalf("expected valid JSON stdout on success, got err=%v stdout=%q", err, stdout)
+	}
+	if decoded.LastPoolSize != 64 || decoded.LastError != "" {
+		t.Fatalf("unexpected decoded success status: %+v", decoded)
+	}
+
+	// 2. Failed ip-update attempt with HTTP 200 and non-empty lastError keeps pure JSON on stdout,
+	//    writes an explanatory error to stderr, and returns non-zero exit code.
+	runResp = client.IPAutoUpdateStatus{
+		Running:       false,
+		Enabled:       true,
+		IntervalSec:   3600,
+		TotalAttempts: 7,
+		LastPoolSize:  0,
+		LastError:     "refresh failed",
+	}
+	stdout, stderr = captureStdoutAndStderr(t, func() {
+		code = run([]string{"ip-update", "run", "--json", "--core-url", mockCore.URL})
+	})
+	if code == 0 {
+		t.Fatalf("expected non-zero exit code when ip-update run returns lastError, got 0")
+	}
+	if !strings.Contains(stderr, "refresh failed") {
+		t.Fatalf("expected stderr to explain lastError, got %q", stderr)
+	}
+	var failedDecoded client.IPAutoUpdateStatus
+	if err := json.Unmarshal([]byte(stdout), &failedDecoded); err != nil {
+		t.Fatalf("expected stdout to remain valid JSON on failed attempt, got err=%v stdout=%q", err, stdout)
+	}
+	if failedDecoded.LastError != "refresh failed" {
+		t.Fatalf("expected JSON lastError=%q, got %q", "refresh failed", failedDecoded.LastError)
+	}
+
+	// 3. Busy job conflict (HTTP 409) returns non-zero exit code with stderr message.
+	runStatus = http.StatusConflict
+	runErrEnvelope = &client.ErrorEnvelope{
+		Error: client.APIError{
+			Code:      "JOB_BUSY",
+			Message:   "another job is already running",
+			Retryable: true,
+		},
+	}
+	stdout, stderr = captureStdoutAndStderr(t, func() {
+		code = run([]string{"ip-update", "run", "--json", "--core-url", mockCore.URL})
+	})
+	if code == 0 {
+		t.Fatalf("expected non-zero exit code on 409 JOB_BUSY, got 0")
+	}
+	if strings.TrimSpace(stdout) != "" {
+		t.Fatalf("expected empty stdout on 409 JOB_BUSY, got %q", stdout)
+	}
+	if !strings.Contains(stderr, "JOB_BUSY") {
+		t.Fatalf("expected stderr to mention JOB_BUSY, got %q", stderr)
+	}
+
+	// 4. Read-only ip-update status still exits 0 even when historical lastError is non-empty.
+	stdout, stderr = captureStdoutAndStderr(t, func() {
+		code = run([]string{"ip-update", "status", "--json", "--core-url", mockCore.URL})
+	})
+	if code != 0 {
+		t.Fatalf("expected ip-update status --json to exit 0 with historical lastError, got %d (stderr=%q)", code, stderr)
+	}
+	if strings.TrimSpace(stderr) != "" {
+		t.Fatalf("expected empty stderr on ip-update status, got %q", stderr)
+	}
+	var stDecoded client.IPAutoUpdateStatus
+	if err := json.Unmarshal([]byte(stdout), &stDecoded); err != nil || stDecoded.LastError != "historical fetch timeout" {
+		t.Fatalf("unexpected ip-update status --json output: err=%v decoded=%+v", err, stDecoded)
+	}
+
+	stdout, stderr = captureStdoutAndStderr(t, func() {
+		code = run([]string{"ip-update", "status", "--core-url", mockCore.URL})
+	})
+	if code != 0 {
+		t.Fatalf("expected text ip-update status to exit 0 with historical lastError, got %d (stderr=%q)", code, stderr)
+	}
+	if !strings.Contains(stdout, "historical fetch timeout") {
+		t.Fatalf("expected text ip-update status to include Last Error, got %q", stdout)
+	}
+
+	// 5. Connection error returns non-zero exit code and writes to stderr.
+	closedSrv := httptest.NewServer(http.NotFoundHandler())
+	closedURL := closedSrv.URL
+	closedSrv.Close()
+	_, stderr = captureStdoutAndStderr(t, func() {
+		code = run([]string{"ip-update", "run", "--json", "--core-url", closedURL})
+	})
+	if code == 0 {
+		t.Fatalf("expected non-zero exit code on connection error, got 0")
+	}
+	if strings.TrimSpace(stderr) == "" {
+		t.Fatalf("expected stderr error message on connection error")
+	}
+}

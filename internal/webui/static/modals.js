@@ -1,6 +1,6 @@
 (() => {
   const W = window.NH_WEBUI;
-  const { state, $, t, esc, asArray, fmtMs, toast, api, isUserEditingForm, loadWebUIConfig, loadSnapshot, connectSSE } = W;
+  const { state, $, t, esc, asArray, fmtMs, toast, api, loadWebUIConfig, handleHostsApplyOutcome, loadSnapshot, connectSSE } = W;
 
   function closeModal() {
     $("modalBackdrop").classList.add("hidden");
@@ -61,10 +61,11 @@
     $("btnConfirmCommit").onclick = async () => {
       try {
         const out = await api("POST", `/api/v1/apply/previews/${encodeURIComponent(plan.planId)}/commit`, {});
-        toast(`Applied ${out.entryCount} (DNS flush: ${out.flush?.status || "ok"})`);
-        closeModal();
-        if (!isUserEditingForm()) state.hostsRaw = null;
-        await loadSnapshot();
+        const handled = await handleHostsApplyOutcome(out, { action: "commit" });
+        if (handled.outcome.committed) {
+          closeModal();
+          await loadSnapshot(Boolean(handled.reloadError));
+        }
       } catch (e) {
         toast(e.message, true);
       }

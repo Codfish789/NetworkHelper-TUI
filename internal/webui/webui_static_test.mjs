@@ -43,13 +43,20 @@ function createMockEnv({ fetchImpl } = {}) {
       this._innerHTML = "";
       this.style = {};
       this.dataset = {};
-      this.className = "";
+      this._className = "";
       this.classList = new FakeClassList(this);
       this.listeners = {};
       this.clicked = false;
       this.removed = false;
       this.children = [];
       this.subElements = [];
+    }
+    set className(v) {
+      this._className = String(v ?? "");
+      this.classList.set = new Set(this._className.split(/\s+/).filter(Boolean));
+    }
+    get className() {
+      return this._className;
     }
     set innerHTML(html) {
       for (const prev of this.subElements) {
@@ -69,6 +76,11 @@ function createMockEnv({ fetchImpl } = {}) {
         const el = new FakeElement(tag, idMatch ? idMatch[1] : "");
         const valMatch = attrs.match(/\bvalue="([^"]*)"/);
         if (valMatch) el.value = valMatch[1];
+        const clsMatch = attrs.match(/\bclass="([^"]*)"/);
+        if (clsMatch) {
+          el.className = clsMatch[1];
+          clsMatch[1].split(/\s+/).filter(Boolean).forEach((c) => el.classList.add(c));
+        }
         if (/\bchecked\b/.test(attrs)) el.checked = true;
         if (/\bdisabled\b/.test(attrs)) el.disabled = true;
         const dataRe = /\bdata-([a-z0-9-]+)="([^"]*)"/gi;
@@ -107,6 +119,12 @@ function createMockEnv({ fetchImpl } = {}) {
     focus() {}
     addEventListener(ev, fn) {
       (this.listeners[ev] ||= []).push(fn);
+    }
+    dispatchEvent(ev) {
+      const name = typeof ev === "string" ? ev : ev?.type;
+      for (const fn of (this.listeners[name] || [])) {
+        fn(typeof ev === "string" ? { type: ev, target: this } : ev);
+      }
     }
     querySelectorAll(sel) {
       const m = sel.match(/^\[data-([a-z0-9-]+)\]$/);
@@ -154,10 +172,12 @@ function createMockEnv({ fetchImpl } = {}) {
 
   const sseEvents = [];
   const sseListeners = new Map();
+  const eventSources = [];
   class FakeEventSource {
     constructor(url) {
       this.url = url;
       this.closed = false;
+      eventSources.push(this);
     }
     addEventListener(evType, fn) {
       sseEvents.push(evType);
@@ -200,7 +220,7 @@ function createMockEnv({ fetchImpl } = {}) {
   loadStaticScript(ctx, "modals.js");
   loadStaticScript(ctx, "views_core.js");
   loadStaticScript(ctx, "views_ops.js");
-  return { ctx, window: ctxObj, elements, appendedLog, removedLog, revokedUrls, storage, sseEvents, sseListeners };
+  return { ctx, window: ctxObj, elements, appendedLog, removedLog, revokedUrls, storage, sseEvents, sseListeners, eventSources };
 }
 
 test("all WebUI static JS files pass node --check syntax validation", () => {
@@ -518,7 +538,7 @@ test("views_ops & api: Scheduled Speed Test card guards zero timestamps, saves c
   assert.ok(root.innerHTML.includes("1024.0 KB/s"));
   assert.ok(root.innerHTML.includes("2026-12-05 14:00:00"));
 
-  // Save schedule -> PATCH /api/v1/config with speedTestSchedule
+  // Save schedule -> PATCH /api/v1/config with minimal modified speedTestSchedule fields
   elements.get("stEnabled").checked = true;
   elements.get("stInterval").value = "900";
   elements.get("stApply").checked = false;
@@ -526,7 +546,7 @@ test("views_ops & api: Scheduled Speed Test card guards zero timestamps, saves c
   const patchCall = calls.find((c) => c.method === "PATCH" && c.url === "/api/v1/config");
   assert.deepEqual(patchCall.body, {
     expectedVersion: 12,
-    speedTestSchedule: { enabled: true, intervalSec: 900, applyOnSuccess: false },
+    speedTestSchedule: { intervalSec: 900, applyOnSuccess: false },
   });
 
   // Run now, Start, Stop
@@ -1188,4 +1208,864 @@ test("Pass-9 WebUI static checks: neutral version placeholder, removed legacy cf
   assert.ok(!elements.get("modalFoot").innerHTML.includes("/issues/1"), "non-releases GitHub URL must be stripped");
   W.openUpdateModal({ currentVersion: "1.4.3", latestVersion: "1.5.0", updateAvailable: true, releaseUrl: "https://github.com/Codfish789/NetworkHelper-TUI/releases/tag/v1.5.0" }, "");
   assert.ok(elements.get("modalFoot").innerHTML.includes("https://github.com/Codfish789/NetworkHelper-TUI/releases/tag/v1.5.0"), "official repo release URL must be rendered");
+});
+
+test("Settings draft concurrency: disjoint edits auto-rebase across background refresh, same-field edits prompt conflict without overwriting, and Scheduler reads config when stopped and preserves zero intervals", async () => {
+  // Simulate live Core state with optimistic configVersion concurrency control.
+  let serverState = {
+    configVersion: 12,
+    eventCursor: 120,
+    speedTestSchedule: { enabled: false, intervalSec: 3600, applyOnSuccess: false },
+    ipAutoUpdate: {
+      enabled: false,
+      intervalSec: 3600,
+      attemptsPerInterval: 3,
+      retryBackoffSec: 30,
+      refreshCloudflarePool: true,
+      probeOnUpdate: true,
+      applyOnUpdate: false,
+      customFeedUrls: [],
+    },
+    schedulerRunning: false,
+    schedulerRuntime: { refreshIntervalSec: 123, healthCheckSec: 456 },
+    schedulerConfig: { refreshIntervalSec: 0, healthCheckSec: 600, autoStart: true, refreshOnStartup: false },
+    logging: { level: "info", fileEnabled: false },
+  };
+  const patchLog = [];
+
+  const makeSnap = () => ({
+    configVersion: serverState.configVersion,
+    eventCursor: serverState.eventCursor,
+    info: { version: "1.5.0", os: "linux", arch: "amd64", instanceId: "inst-cfg-1" },
+    modes: { hostsOptimize: true, sniGuard: false, effectiveMode: "hosts_optimize" },
+    hosts: { path: "/etc/hosts", mode: "ip", entryCount: 0, writable: true, entries: [] },
+    proxy: { running: false, listen: "127.0.0.1:443", sniMode: "auto" },
+    config: {
+      scheduler: { ...serverState.schedulerConfig },
+      speedTestSchedule: { ...serverState.speedTestSchedule },
+      ipAutoUpdate: { ...serverState.ipAutoUpdate, customFeedUrls: [...serverState.ipAutoUpdate.customFeedUrls] },
+      logging: { ...serverState.logging },
+    },
+    scheduler: {
+      running: serverState.schedulerRunning,
+      refreshIntervalSec: serverState.schedulerRuntime.refreshIntervalSec,
+      healthCheckSec: serverState.schedulerRuntime.healthCheckSec,
+      autoStart: serverState.schedulerConfig.autoStart,
+      refreshOnStartup: serverState.schedulerConfig.refreshOnStartup,
+      runCount: 0,
+      healthCount: 0,
+      recentEvents: [],
+    },
+    ipAutoUpdate: {
+      running: false,
+      attemptSpacingSec: 1200,
+      recentEvents: [],
+      ...serverState.ipAutoUpdate,
+      customFeedUrls: [...serverState.ipAutoUpdate.customFeedUrls],
+    },
+    speedTestSchedule: {
+      running: false,
+      runCount: 0,
+      lastAvgKBps: 0,
+      lastMaxKBps: 0,
+      recentEvents: [],
+      ...serverState.speedTestSchedule,
+    },
+    logging: {
+      ...serverState.logging,
+      ringCount: 0,
+      ringCap: 2000,
+      components: [],
+    },
+    rules: [],
+    groups: [],
+  });
+
+  const { window, elements } = createMockEnv({
+    fetchImpl: async (url, init = {}) => {
+      const method = init.method || "GET";
+      if (url === "/api/v1/snapshot") {
+        return { ok: true, status: 200, text: async () => JSON.stringify(makeSnap()) };
+      }
+      if (url === "/api/v1/config" && method === "PATCH") {
+        const body = JSON.parse(init.body);
+        patchLog.push(body);
+        if (body.expectedVersion !== serverState.configVersion) {
+          return {
+            ok: false,
+            status: 409,
+            text: async () => JSON.stringify({
+              error: {
+                code: "VERSION_CONFLICT",
+                message: `expected version ${body.expectedVersion}, actual ${serverState.configVersion}`,
+                retryable: true,
+              },
+            }),
+          };
+        }
+        if (body.speedTestSchedule) {
+          serverState.speedTestSchedule = { ...serverState.speedTestSchedule, ...body.speedTestSchedule };
+        }
+        if (body.ipAutoUpdate) {
+          serverState.ipAutoUpdate = { ...serverState.ipAutoUpdate, ...body.ipAutoUpdate };
+        }
+        if (body.refreshIntervalSec !== undefined) serverState.schedulerConfig.refreshIntervalSec = body.refreshIntervalSec;
+        if (body.healthCheckSec !== undefined) serverState.schedulerConfig.healthCheckSec = body.healthCheckSec;
+        if (body.autoStart !== undefined) serverState.schedulerConfig.autoStart = body.autoStart;
+        if (body.refreshOnStartup !== undefined) serverState.schedulerConfig.refreshOnStartup = body.refreshOnStartup;
+        if (body.logLevel !== undefined) serverState.logging.level = body.logLevel;
+        if (body.logFileEnabled !== undefined) serverState.logging.fileEnabled = body.logFileEnabled;
+        serverState.configVersion++;
+        serverState.eventCursor += 10;
+        return { ok: true, status: 200, text: async () => JSON.stringify({ version: serverState.configVersion }) };
+      }
+      return { ok: true, status: 200, text: async () => "{}" };
+    },
+  });
+
+  const W = window.NH_WEBUI;
+  const root = elements.get("viewContainer");
+  W.state.activeView = "scheduler";
+  W.renderView = () => {
+    if (W.state.activeView === "logs") W.renderLogsView(root);
+    else W.renderSchedulerView(root);
+  };
+
+  await W.loadSnapshot();
+
+  // Scheduler stopped -> reads persisted config.scheduler (0/600), NOT stale runtime override (123/456), and never rewrites 0.
+  assert.equal(elements.get("scRef").value, "0");
+  assert.equal(elements.get("scHealth").value, "600");
+  assert.equal(elements.get("scAutoStart").checked, true);
+
+  // 1. Disjoint edits across v12 -> v13 with background refresh in between:
+  //    Client A edits ONLY intervalSec (3600 -> 1800) while Client B sets applyOnSuccess=true in v13.
+  elements.get("stInterval").value = "1800";
+  elements.get("stInterval").dispatchEvent("input");
+  assert.equal(W.state.formDrafts.speedTestSchedule.baseVersion, 12);
+  assert.equal(W.state.formDrafts.speedTestSchedule.dirty, true);
+
+  // Client B commits v13 concurrently.
+  serverState.speedTestSchedule.applyOnSuccess = true;
+  serverState.configVersion = 13;
+  serverState.eventCursor = 130;
+
+  // Background snapshot refresh MUST preserve dirty draft's baseVersion (12) and input value ("1800")!
+  await W.loadSnapshot(true);
+  assert.equal(W.state.formDrafts.speedTestSchedule.baseVersion, 12, "background refresh must not advance dirty draft baseVersion");
+  assert.equal(elements.get("stInterval").value, "1800", "background refresh must preserve user draft value");
+
+  // Saving submits ONLY { intervalSec: 1800 } against v12 -> 409 VERSION_CONFLICT -> auto-rebases to v13 and retries!
+  await elements.get("stSave").onclick();
+  assert.equal(patchLog.length, 2);
+  assert.deepEqual(patchLog[0], { expectedVersion: 12, speedTestSchedule: { intervalSec: 1800 } });
+  assert.deepEqual(patchLog[1], { expectedVersion: 13, speedTestSchedule: { intervalSec: 1800 } });
+  assert.equal(serverState.configVersion, 14);
+  assert.equal(serverState.speedTestSchedule.intervalSec, 1800, "local intervalSec edit preserved");
+  assert.equal(serverState.speedTestSchedule.applyOnSuccess, true, "remote applyOnSuccess edit preserved");
+  assert.equal(elements.get("stApply").checked, true);
+
+  // 2. True conflict (both clients edit intervalSec on speedTestSchedule):
+  //    v14 has intervalSec=1800. Local edits to 2400; remote changes to 900 in v15.
+  patchLog.length = 0;
+  elements.get("stInterval").value = "2400";
+  elements.get("stInterval").dispatchEvent("input");
+  serverState.speedTestSchedule.intervalSec = 900;
+  serverState.configVersion = 15;
+  serverState.eventCursor = 150;
+
+  await elements.get("stSave").onclick();
+  assert.equal(patchLog.length, 1, "conflicting edit must NOT auto-retry and overwrite remote value");
+  assert.deepEqual(patchLog[0], { expectedVersion: 14, speedTestSchedule: { intervalSec: 2400 } });
+  assert.equal(serverState.speedTestSchedule.intervalSec, 900, "remote value must remain untouched on conflict");
+  assert.equal(elements.get("stInterval").value, "2400", "user draft value must be preserved for review");
+  assert.equal(W.state.formDrafts.speedTestSchedule.baseVersion, 15, "baseVersion updated to latest for explicit re-save");
+  assert.ok(!elements.get("stConflictBanner").classList.contains("hidden") && elements.get("stConflictBanner").textContent.includes("Interval"), "conflict banner must name conflicting field");
+
+  // Explicit second Save after reviewing conflict submits against v15 and succeeds.
+  await elements.get("stSave").onclick();
+  assert.equal(patchLog.length, 2);
+  assert.deepEqual(patchLog[1], { expectedVersion: 15, speedTestSchedule: { intervalSec: 2400 } });
+  assert.equal(serverState.speedTestSchedule.intervalSec, 2400);
+
+  // 3. Scheduler validation & minimal patch: 600/0 with autoStart=true allowed, 0/0 with autoStart=true rejected, 0/0 with autoStart=false allowed.
+  patchLog.length = 0;
+  elements.get("scRef").value = "0";
+  elements.get("scHealth").value = "0";
+  elements.get("scAutoStart").checked = true;
+  await elements.get("scSave").onclick();
+  assert.equal(patchLog.length, 0, "0/0 with autoStart=true must be rejected client-side");
+
+  elements.get("scRef").value = "600";
+  elements.get("scHealth").value = "0";
+  elements.get("scAutoStart").checked = true;
+  await elements.get("scSave").onclick();
+  assert.equal(patchLog.length, 1);
+  assert.deepEqual(patchLog[0], { expectedVersion: 16, refreshIntervalSec: 600, healthCheckSec: 0 });
+  assert.equal(serverState.schedulerConfig.refreshIntervalSec, 600);
+  assert.equal(serverState.schedulerConfig.healthCheckSec, 0);
+
+  // 4. IP Auto-Update disjoint edit auto-rebases across concurrent update.
+  patchLog.length = 0;
+  elements.get("ipBackoff").value = "0";
+  elements.get("ipBackoff").dispatchEvent("input");
+  serverState.ipAutoUpdate.probeOnUpdate = false;
+  serverState.configVersion = 18;
+  await elements.get("ipSave").onclick();
+  assert.equal(patchLog.length, 2);
+  assert.deepEqual(patchLog[0], { expectedVersion: 17, ipAutoUpdate: { retryBackoffSec: 0 } });
+  assert.deepEqual(patchLog[1], { expectedVersion: 18, ipAutoUpdate: { retryBackoffSec: 0 } });
+  assert.equal(serverState.ipAutoUpdate.retryBackoffSec, 0);
+  assert.equal(serverState.ipAutoUpdate.probeOnUpdate, false);
+
+  // 5. Logging settings disjoint auto-rebase vs same-field conflict.
+  patchLog.length = 0;
+  W.state.activeView = "logs";
+  W.state.logsTab = "live";
+  W.state.logsHydrated = true;
+  W.renderLogsView(root);
+  // Remote flips logFileEnabled=true while local changes logLevel="debug" -> disjoint, auto-rebases!
+  serverState.logging.fileEnabled = true;
+  serverState.configVersion = 20;
+  elements.get("selLogLevel").value = "debug";
+  await elements.get("selLogLevel").onchange();
+  assert.equal(patchLog.length, 2);
+  assert.deepEqual(patchLog[0], { expectedVersion: 19, logLevel: "debug" });
+  assert.deepEqual(patchLog[1], { expectedVersion: 20, logLevel: "debug" });
+  assert.equal(serverState.logging.level, "debug");
+  assert.equal(serverState.logging.fileEnabled, true);
+
+  // Remote changes logLevel="error" while local picks "warn" -> true conflict, preserves selection & warns!
+  patchLog.length = 0;
+  serverState.logging.level = "error";
+  serverState.configVersion = 22;
+  elements.get("selLogLevel").value = "warn";
+  await elements.get("selLogLevel").onchange();
+  assert.equal(patchLog.length, 1);
+  assert.equal(serverState.logging.level, "error", "remote logLevel must not be silently overwritten on conflict");
+  assert.equal(elements.get("selLogLevel").value, "warn");
+  assert.ok(elements.get("logConflictBanner").textContent.includes("Log Level"));
+});
+
+test("Hosts ApplyOutcome handling: distinguishes write failure, partial success, full success, and post-commit reload failure across manual save, restore, preview commit, and async apply", async () => {
+  let rawDigest = "digest-1";
+  let rawContent = "127.0.0.1 localhost # 1\n";
+  let failRawGet = false;
+  let nextOutcome = { hostsCommitted: true, partialSuccess: false, success: true, entryCount: 1, flush: { status: "ok" } };
+  let rawGetCount = 0;
+
+  const { window, elements, sseListeners } = createMockEnv({
+    fetchImpl: async (url, init = {}) => {
+      const method = init.method || "GET";
+      if (url === "/api/v1/hosts/raw" && method === "GET") {
+        rawGetCount++;
+        if (failRawGet) {
+          return { ok: false, status: 500, text: async () => JSON.stringify({ error: { code: "INTERNAL_ERROR", message: "hosts read I/O error" } }) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            path: "/etc/hosts",
+            writable: true,
+            digest: rawDigest,
+            sizeBytes: rawContent.length,
+            content: rawContent,
+          }),
+        };
+      }
+      if ((url === "/api/v1/hosts/raw" && method === "PUT") ||
+          (url === "/api/v1/hosts/restore" && method === "POST") ||
+          (url.startsWith("/api/v1/hosts/restore/") && method === "POST") ||
+          (url.startsWith("/api/v1/apply/previews/") && url.endsWith("/commit") && method === "POST")) {
+        if (nextOutcome.hostsCommitted) {
+          rawDigest = `digest-next-${rawGetCount + 1}`;
+          rawContent = `127.0.0.1 localhost # ${rawDigest}\n`;
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify(nextOutcome) };
+      }
+      if (url === "/api/v1/hosts/backups") {
+        return { ok: true, status: 200, text: async () => JSON.stringify([{ id: "bk-9", createdAt: "2026-12-12T10:00:00Z", sizeBytes: 24 }]) };
+      }
+      if (url === "/api/v1/snapshot") {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            configVersion: 1,
+            eventCursor: 10,
+            info: { version: "1.5.0", os: "linux", arch: "amd64", instanceId: "inst-hosts" },
+            modes: { hostsOptimize: true, sniGuard: false, effectiveMode: "hosts_optimize" },
+            hosts: { path: "/etc/hosts", mode: "ip", entryCount: 1, writable: true, digest: rawDigest, entries: [] },
+            proxy: { running: false, listen: "127.0.0.1:443", sniMode: "auto" },
+            scheduler: { running: false, runCount: 0, healthCount: 0 },
+            rules: [],
+            groups: [],
+          }),
+        };
+      }
+      return { ok: true, status: 200, text: async () => "{}" };
+    },
+  });
+
+  const W = window.NH_WEBUI;
+  const root = elements.get("viewContainer");
+  W.renderView = () => W.renderOverviewView(root);
+  W.state.activeView = "overview";
+  await W.loadSnapshot();
+  await W.connectSSE();
+
+  const lastToast = () => {
+    const list = elements.get("toastStack").children;
+    return list[list.length - 1];
+  };
+
+  // --- 1. Manual hosts save ---
+  // 1a. Write failed (hostsCommitted=false) -> error shown, editor text & old digest kept.
+  const digestBeforeFail = W.state.hostsRaw.digest;
+  const rawGetsBefore = rawGetCount;
+  nextOutcome = { hostsCommitted: false, partialSuccess: false, success: false, warnings: ["permission denied"] };
+  elements.get("hostsRawContent").value = "127.0.0.1 localhost\n9.9.9.9 keep.me\n";
+  await elements.get("btnHostsRawSave").onclick();
+  assert.equal(W.state.hostsRaw.digest, digestBeforeFail, "write failure must retain old digest");
+  assert.equal(rawGetCount, rawGetsBefore, "write failure must not reload raw hosts");
+  assert.equal(elements.get("hostsRawContent").value, "127.0.0.1 localhost\n9.9.9.9 keep.me\n");
+  assert.ok(lastToast().className.includes("err"));
+  assert.ok(elements.get("hostsRawFeedback").textContent.includes("permission denied"));
+
+  // 1b. Partial success (hostsCommitted=true, partialSuccess=true, success=false) -> warning toast/notice AND reloads digest!
+  nextOutcome = {
+    hostsCommitted: true,
+    partialSuccess: true,
+    success: false,
+    entryCount: 2,
+    flush: { status: "failed", error: "dns service offline" },
+    stateError: "state.json read-only",
+    warnings: ["state.json update failed: state.json read-only"],
+  };
+  await elements.get("btnHostsRawSave").onclick();
+  assert.notEqual(W.state.hostsRaw.digest, digestBeforeFail, "partial success MUST reload raw hosts digest");
+  assert.ok(lastToast().className.includes("warn"), "partial success should show warning toast");
+  assert.ok(lastToast().textContent.includes("state.json read-only"));
+  assert.ok(elements.get("hostsRawFeedback").className.includes("warn"));
+
+  // 1c. Full success -> success toast & refreshed digest.
+  const digestBeforeOk = W.state.hostsRaw.digest;
+  nextOutcome = { hostsCommitted: true, partialSuccess: false, success: true, entryCount: 2, flush: { status: "ok" } };
+  await elements.get("btnHostsRawSave").onclick();
+  assert.notEqual(W.state.hostsRaw.digest, digestBeforeOk);
+  assert.equal(lastToast().className, "toast");
+
+  // 1d. Post-commit reload failure -> preserves editor text, marks digest stale, disables Save until clean reload!
+  failRawGet = true;
+  nextOutcome = { hostsCommitted: true, partialSuccess: false, success: true, entryCount: 2, flush: { status: "ok" } };
+  elements.get("hostsRawContent").value = "127.0.0.1 localhost\n10.0.0.1 preserve-on-reload-fail\n";
+  await elements.get("btnHostsRawSave").onclick();
+  assert.equal(W.state.hostsRawStale, true);
+  assert.equal(elements.get("btnHostsRawSave").disabled, true, "Save must be disabled when post-commit reload fails");
+  assert.equal(elements.get("hostsRawContent").value, "127.0.0.1 localhost\n10.0.0.1 preserve-on-reload-fail\n", "editor text must be preserved on reload failure");
+  assert.ok(lastToast().className.includes("err"));
+  assert.ok(lastToast().textContent.includes("hosts read I/O error"));
+
+  // Recover via Load / Reload -> re-enables Save with fresh digest.
+  failRawGet = false;
+  await elements.get("btnHostsRawLoad").onclick();
+  assert.equal(W.state.hostsRawStale, false);
+  assert.equal(elements.get("btnHostsRawSave").disabled, false);
+
+  // --- 2. Backup restore ---
+  const digestBeforeRestoreFail = W.state.hostsRaw.digest;
+  nextOutcome = { hostsCommitted: false, partialSuccess: false, success: false, warnings: ["backup corrupt"] };
+  await root.querySelectorAll("[data-restore-backup]")[0].onclick();
+  assert.equal(W.state.hostsRaw.digest, digestBeforeRestoreFail);
+  assert.ok(lastToast().className.includes("err"));
+
+  nextOutcome = { hostsCommitted: true, partialSuccess: true, success: false, flush: { status: "failed", error: "flush err" } };
+  await root.querySelectorAll("[data-restore-backup]")[0].onclick();
+  assert.notEqual(W.state.hostsRaw.digest, digestBeforeRestoreFail);
+  assert.ok(lastToast().className.includes("warn"));
+
+  failRawGet = true;
+  elements.get("hostsRawContent").value = "keep-across-restore-reload-fail\n";
+  W.state.viewFormDirty = false;
+  nextOutcome = { hostsCommitted: true, partialSuccess: false, success: true, flush: { status: "ok" } };
+  await root.querySelectorAll("[data-restore-backup]")[0].onclick();
+  assert.equal(W.state.hostsRawStale, true);
+  assert.equal(elements.get("btnHostsRawSave").disabled, true);
+  assert.equal(elements.get("hostsRawContent").value, "keep-across-restore-reload-fail\n");
+  failRawGet = false;
+  await elements.get("btnHostsRawLoad").onclick();
+
+  // --- 3. Preview commit ---
+  W.openPreviewModal({ planId: "plan-commit-1", summary: { added: 1, replaced: 0, removed: 0, unchanged: 0 }, changes: [] });
+  const digestBeforeCommitFail = W.state.hostsRaw.digest;
+  nextOutcome = { hostsCommitted: false, partialSuccess: false, success: false, warnings: ["lock busy"] };
+  await elements.get("btnConfirmCommit").onclick();
+  assert.equal(elements.get("modalBackdrop").classList.contains("hidden"), false, "modal stays open on uncommitted write failure");
+  assert.equal(W.state.hostsRaw.digest, digestBeforeCommitFail);
+
+  nextOutcome = { hostsCommitted: true, partialSuccess: true, success: false, entryCount: 3, stateError: "state write failed" };
+  await elements.get("btnConfirmCommit").onclick();
+  assert.equal(elements.get("modalBackdrop").classList.contains("hidden"), true, "modal closes once hosts are committed");
+  assert.notEqual(W.state.hostsRaw.digest, digestBeforeCommitFail);
+  assert.ok(lastToast().className.includes("warn"));
+  assert.ok(lastToast().textContent.includes("state write failed"));
+
+  failRawGet = true;
+  elements.get("hostsRawContent").value = "keep-across-commit-reload-fail\n";
+  W.state.viewFormDirty = false;
+  W.openPreviewModal({ planId: "plan-commit-2", summary: { added: 1, replaced: 0, removed: 0, unchanged: 0 }, changes: [] });
+  nextOutcome = { hostsCommitted: true, partialSuccess: false, success: true, entryCount: 3, flush: { status: "ok" } };
+  await elements.get("btnConfirmCommit").onclick();
+  assert.equal(W.state.hostsRawStale, true);
+  assert.equal(elements.get("btnHostsRawSave").disabled, true);
+  assert.equal(elements.get("hostsRawContent").value, "keep-across-commit-reload-fail\n");
+  failRawGet = false;
+  await elements.get("btnHostsRawLoad").onclick();
+
+  // --- 3b. Topbar hosts restore outcome handling ---
+  const digestBeforeTopRestore = W.state.hostsRaw.digest;
+  const restoreFail = await W.handleHostsApplyOutcome(
+    { hostsCommitted: false, partialSuccess: false, success: false, warnings: ["restore blocked"] },
+    { action: "restore" },
+  );
+  assert.equal(restoreFail.outcome.committed, false);
+  assert.equal(W.state.hostsRaw.digest, digestBeforeTopRestore);
+  assert.ok(lastToast().className.includes("err"));
+
+  rawDigest = "digest-after-top-restore";
+  rawContent = "127.0.0.1 localhost # restored\n";
+  const restoreWarn = await W.handleHostsApplyOutcome(
+    { hostsCommitted: true, partialSuccess: true, success: false, flush: { status: "failed", error: "dns cache busy" } },
+    { action: "restore" },
+  );
+  assert.equal(restoreWarn.outcome.status, "partial");
+  assert.equal(W.state.hostsRaw.digest, "digest-after-top-restore");
+  assert.ok(lastToast().className.includes("warn"));
+  assert.ok(lastToast().textContent.includes("dns cache busy"));
+
+  failRawGet = true;
+  elements.get("hostsRawContent").value = "keep-across-top-restore-reload-fail\n";
+  W.state.viewFormDirty = false;
+  const restoreReloadFail = await W.handleHostsApplyOutcome(
+    { hostsCommitted: true, partialSuccess: false, success: true, flush: { status: "ok" } },
+    { action: "restore" },
+  );
+  assert.ok(restoreReloadFail.reloadError);
+  assert.equal(W.state.hostsRawStale, true);
+  assert.equal(elements.get("btnHostsRawSave").disabled, true);
+  assert.equal(elements.get("hostsRawContent").value, "keep-across-top-restore-reload-fail\n");
+  failRawGet = false;
+  await elements.get("btnHostsRawLoad").onclick();
+
+  // --- 4. Async apply job completion via SSE ---
+  const jobHandler = sseListeners.get("job.completed");
+  const digestBeforeApply = W.state.hostsRaw.digest;
+  await jobHandler({
+    data: JSON.stringify({
+      instanceId: "inst-hosts",
+      seq: 21,
+      type: "job.completed",
+      jobId: "job-apply-fail",
+      payload: {
+        jobId: "job-apply-fail",
+        kind: "apply",
+        status: "completed",
+        report: { hostsCommitted: false, partialSuccess: false, success: false, warnings: ["no writable hosts"] },
+      },
+    }),
+  });
+  assert.equal(W.state.hostsRaw.digest, digestBeforeApply);
+  assert.ok(lastToast().className.includes("err"));
+
+  rawDigest = "digest-after-async-partial";
+  rawContent = "127.0.0.1 localhost # async-partial\n";
+  await jobHandler({
+    data: JSON.stringify({
+      instanceId: "inst-hosts",
+      seq: 22,
+      type: "job.completed",
+      jobId: "job-apply-partial",
+      payload: {
+        jobId: "job-apply-partial",
+        kind: "apply",
+        status: "completed",
+        report: { hostsCommitted: true, partialSuccess: true, success: false, entryCount: 4, stateError: "disk quota exceeded" },
+      },
+    }),
+  });
+  assert.equal(W.state.hostsRaw.digest, "digest-after-async-partial");
+  assert.ok(lastToast().className.includes("warn"));
+  assert.ok(lastToast().textContent.includes("disk quota exceeded"));
+
+  failRawGet = true;
+  elements.get("hostsRawContent").value = "keep-across-async-apply-reload-fail\n";
+  W.state.viewFormDirty = false;
+  await jobHandler({
+    data: JSON.stringify({
+      instanceId: "inst-hosts",
+      seq: 23,
+      type: "job.completed",
+      jobId: "job-apply-reload-fail",
+      payload: {
+        jobId: "job-apply-reload-fail",
+        kind: "apply",
+        status: "completed",
+        report: { hostsCommitted: true, partialSuccess: false, success: true, entryCount: 4, flush: { status: "ok" } },
+      },
+    }),
+  });
+  assert.equal(W.state.hostsRawStale, true);
+  assert.equal(elements.get("btnHostsRawSave").disabled, true);
+  assert.equal(elements.get("hostsRawContent").value, "keep-across-async-apply-reload-fail\n");
+});
+
+test("IP Auto-Update run displays lastError toast on HTTP 200 failure instead of generic success", async () => {
+  let runResponse = { totalAttempts: 2, lastPoolSize: 0, lastError: "refresh failed" };
+  const { window, elements } = createMockEnv({
+    fetchImpl: async (url, init = {}) => {
+      if (url === "/api/v1/ip-update/run" && init.method === "POST") {
+        return { ok: true, status: 200, text: async () => JSON.stringify(runResponse) };
+      }
+      if (url === "/api/v1/snapshot") {
+        return { ok: true, status: 200, text: async () => JSON.stringify(window.NH_WEBUI.state.snapshot) };
+      }
+      return { ok: true, status: 200, text: async () => "{}" };
+    },
+  });
+  const W = window.NH_WEBUI;
+  const root = elements.get("viewContainer");
+  W.state.activeView = "scheduler";
+  W.state.snapshot = {
+    configVersion: 3,
+    eventCursor: 1,
+    info: { version: "1.5.0", os: "linux", arch: "amd64", instanceId: "inst-ipup" },
+    modes: { hostsOptimize: true, sniGuard: false, effectiveMode: "hosts_optimize" },
+    hosts: { path: "/etc/hosts", mode: "ip", entryCount: 0, writable: true, entries: [] },
+    scheduler: { running: false, refreshIntervalSec: 0, healthCheckSec: 0, recentEvents: [] },
+    ipAutoUpdate: { enabled: true, running: false, intervalSec: 3600, attemptsPerInterval: 3, retryBackoffSec: 30, lastError: "", recentEvents: [] },
+    speedTestSchedule: { running: false, enabled: false, intervalSec: 3600, applyOnSuccess: false, recentEvents: [] },
+    rules: [],
+    groups: [],
+  };
+  W.renderSchedulerView(root);
+
+  await elements.get("ipRunNow").onclick();
+  const errToast = elements.get("toastStack").children.at(-1);
+  assert.ok(errToast.className.includes("err"), "lastError must trigger an error toast");
+  assert.ok(errToast.textContent.includes("refresh failed"), `expected error toast to include lastError, got: ${errToast.textContent}`);
+
+  runResponse = { totalAttempts: 3, lastPoolSize: 20, lastError: "" };
+  await elements.get("ipRunNow").onclick();
+  const okToast = elements.get("toastStack").children.at(-1);
+  assert.equal(okToast.className, "toast");
+  assert.ok(okToast.textContent.includes("finished"));
+});
+
+test("Snapshot monotonic sequencing discards out-of-order stale snapshots and resets cursor and state on Core instanceId switch", async () => {
+  const pending = [];
+  const { window, eventSources } = createMockEnv({
+    fetchImpl: async (url) => {
+      if (url === "/api/v1/snapshot") {
+        return new Promise((resolve) => pending.push(resolve));
+      }
+      return { ok: true, status: 200, text: async () => "[]" };
+    },
+  });
+  const W = window.NH_WEBUI;
+  W.state.activeView = "rules";
+
+  const makeResp = (configVersion, eventCursor, instanceId) => ({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({
+      configVersion,
+      eventCursor,
+      info: { version: "1.5.0", os: "linux", arch: "amd64", instanceId },
+      modes: { hostsOptimize: true, sniGuard: false, effectiveMode: "hosts_optimize" },
+      hosts: { path: "/etc/hosts", mode: "ip", entryCount: 0, writable: true, entries: [] },
+      proxy: { running: false, listen: "127.0.0.1:443", sniMode: "auto" },
+      scheduler: { running: false, runCount: 0, healthCount: 0 },
+      rules: [],
+      groups: [],
+    }),
+  });
+
+  // Start req #1 (v12, cursor 120) then req #2 (v13, cursor 130); resolve v13 FIRST, then v12 LATE!
+  const p1 = W.loadSnapshot();
+  const p2 = W.loadSnapshot();
+  assert.equal(pending.length, 2);
+
+  pending[1](makeResp(13, 130, "inst-A"));
+  assert.equal(await p2, true);
+  assert.equal(W.state.snapshot.configVersion, 13);
+  assert.equal(W.state.lastEventCursor, 130);
+
+  pending[0](makeResp(12, 120, "inst-A"));
+  assert.equal(await p1, false, "late v12 snapshot must be discarded");
+  assert.equal(W.state.snapshot.configVersion, 13, "configVersion must remain 13");
+  assert.equal(W.state.lastEventCursor, 130, "cursor must stay consistent with v13");
+
+  // Seed owned preview job and logsReqSeq, then switch to a new Core instanceId whose eventCursor starts LOWER (3 < 130).
+  W.state.ownedPreviewJobIds.add("job-old-inst");
+  const logsSeqBefore = W.state.logsReqSeq;
+  const p3 = W.loadSnapshot();
+  pending[2](makeResp(1, 3, "inst-B"));
+  assert.equal(await p3, true);
+
+  assert.equal(W.state.lastInstanceId, "inst-B");
+  assert.equal(W.state.lastEventCursor, 3, "new Core instanceId must reset cursor downward cleanly");
+  assert.ok(W.state.logsReqSeq > logsSeqBefore, "instance switch must invalidate pending log queries");
+  assert.equal(W.state.ownedPreviewJobIds.size, 0, "instance switch must clear owned preview job IDs");
+  assert.ok(eventSources.length >= 1 && eventSources.at(-1).url.includes("cursor=3"), `expected SSE reconnect with cursor=3, got ${eventSources.at(-1)?.url}`);
+});
+
+test("Preview confirmation modal opens strictly for the initiating tab's own preview jobs across Desktop, sibling tab, early completion, and SSE replay", async () => {
+  let pendingPostResolve = null;
+  let nextPostJob = { jobId: "job-tab-a-1", kind: "preview", status: "running" };
+  let holdPost = false;
+
+  const { window, sseListeners } = createMockEnv({
+    fetchImpl: async (url, init = {}) => {
+      if (url === "/api/v1/apply/previews" && init.method === "POST") {
+        if (holdPost) {
+          return new Promise((resolve) => {
+            pendingPostResolve = (job) => resolve({ ok: true, status: 202, text: async () => JSON.stringify(job) });
+          });
+        }
+        return { ok: true, status: 202, text: async () => JSON.stringify(nextPostJob) };
+      }
+      return { ok: true, status: 200, text: async () => "{}" };
+    },
+  });
+
+  const W = window.NH_WEBUI;
+  const openedPlans = [];
+  W.openPreviewModal = (plan) => openedPlans.push(plan.planId);
+  W.state.snapshot = {
+    configVersion: 1,
+    eventCursor: 1,
+    info: { version: "1.5.0", os: "linux", arch: "amd64", instanceId: "inst-prev" },
+    modes: { hostsOptimize: true, sniGuard: false, effectiveMode: "hosts_optimize" },
+    hosts: { path: "/etc/hosts", mode: "ip", entryCount: 0, writable: true, entries: [] },
+    activeJob: { jobId: "job-desktop-1", kind: "preview", source: "desktop", status: "running" },
+    rules: [],
+    groups: [],
+  };
+  await W.connectSSE();
+  const onJobCompleted = sseListeners.get("job.completed");
+
+  // 1. Desktop preview completes -> updates activeJob/lastJob, MUST NOT open WebUI preview modal.
+  await onJobCompleted({
+    data: JSON.stringify({
+      instanceId: "inst-prev",
+      seq: 10,
+      type: "job.completed",
+      jobId: "job-desktop-1",
+      payload: {
+        jobId: "job-desktop-1",
+        kind: "preview",
+        source: "desktop",
+        status: "completed",
+        report: { planId: "plan-desktop-1" },
+      },
+    }),
+  });
+  assert.equal(W.state.snapshot.activeJob, null, "job status must still synchronize");
+  assert.equal(W.state.snapshot.lastJob.jobId, "job-desktop-1");
+  assert.deepEqual(openedPlans, [], "Desktop preview must not open WebUI modal");
+
+  // 2. Sibling WebUI tab preview completes (source="webui", unowned jobId) -> MUST NOT open modal.
+  await onJobCompleted({
+    data: JSON.stringify({
+      instanceId: "inst-prev",
+      seq: 11,
+      type: "job.completed",
+      jobId: "job-other-tab",
+      payload: {
+        jobId: "job-other-tab",
+        kind: "preview",
+        source: "webui",
+        status: "completed",
+        report: { planId: "plan-other-tab" },
+      },
+    }),
+  });
+  assert.deepEqual(openedPlans, [], "another WebUI tab's preview must not open this tab's modal");
+
+  // 3. Initiating tab's own preview completing normally -> opens modal once.
+  holdPost = false;
+  nextPostJob = { jobId: "job-own-1", kind: "preview", status: "running" };
+  await W.startPreviewJob({ fresh: false, withSpeed: false });
+  await onJobCompleted({
+    data: JSON.stringify({
+      instanceId: "inst-prev",
+      seq: 12,
+      type: "job.completed",
+      jobId: "job-own-1",
+      payload: {
+        jobId: "job-own-1",
+        kind: "preview",
+        source: "webui",
+        status: "completed",
+        report: { planId: "plan-own-1" },
+      },
+    }),
+  });
+  assert.deepEqual(openedPlans, ["plan-own-1"]);
+
+  // 4. SSE reconnect replays the exact same completed preview event -> MUST NOT re-open modal!
+  await onJobCompleted({
+    data: JSON.stringify({
+      instanceId: "inst-prev",
+      seq: 12,
+      type: "job.completed",
+      jobId: "job-own-1",
+      payload: {
+        jobId: "job-own-1",
+        kind: "preview",
+        source: "webui",
+        status: "completed",
+        report: { planId: "plan-own-1" },
+      },
+    }),
+  });
+  assert.deepEqual(openedPlans, ["plan-own-1"], "replayed preview completion must not reopen modal");
+
+  // 5. Initiating tab's own preview completes BEFORE POST /api/v1/apply/previews resolves (without requestId echo)
+  //    while another tab's completion ALSO arrives in flight -> only matching jobId opens when POST resolves!
+  holdPost = true;
+  const postPromise = W.startPreviewJob({ fresh: true, withSpeed: false });
+  await onJobCompleted({
+    data: JSON.stringify({
+      instanceId: "inst-prev",
+      seq: 13,
+      type: "job.completed",
+      jobId: "job-other-in-flight",
+      payload: {
+        jobId: "job-other-in-flight",
+        kind: "preview",
+        source: "webui",
+        status: "completed",
+        report: { planId: "plan-other-in-flight" },
+      },
+    }),
+  });
+  await onJobCompleted({
+    data: JSON.stringify({
+      instanceId: "inst-prev",
+      seq: 14,
+      type: "job.completed",
+      jobId: "job-own-early",
+      payload: {
+        jobId: "job-own-early",
+        kind: "preview",
+        source: "webui",
+        status: "completed",
+        report: { planId: "plan-own-early" },
+      },
+    }),
+  });
+  assert.deepEqual(openedPlans, ["plan-own-1"], "early completion without requestId must wait until POST confirms ownership");
+  pendingPostResolve({ jobId: "job-own-early", kind: "preview", status: "running" });
+  await postPromise;
+  assert.deepEqual(openedPlans, ["plan-own-1", "plan-own-early"], "matching stashed preview must open as soon as POST resolves");
+});
+
+test("Logs query sequencing discards delayed full and incremental fetchLogs after logs.cleared and manual clear while preserving new live SSE entries", async () => {
+  const pendingLogs = [];
+  const { window, elements, sseListeners } = createMockEnv({
+    fetchImpl: async (url, init = {}) => {
+      const method = init.method || "GET";
+      if (url.startsWith("/api/v1/logs") && method === "GET") {
+        return new Promise((resolve) => pendingLogs.push({ url, resolve }));
+      }
+      if (url === "/api/v1/logs" && method === "DELETE") {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ cleared: true }) };
+      }
+      if (url === "/api/v1/snapshot") {
+        return { ok: true, status: 200, text: async () => JSON.stringify(window.NH_WEBUI.state.snapshot) };
+      }
+      return { ok: true, status: 200, text: async () => "{}" };
+    },
+  });
+
+  const W = window.NH_WEBUI;
+  const root = elements.get("viewContainer");
+  W.state.activeView = "logs";
+  W.state.logsTab = "live";
+  W.state.snapshot = {
+    configVersion: 1,
+    eventCursor: 10,
+    info: { version: "1.5.0", os: "linux", arch: "amd64", instanceId: "inst-logs" },
+    modes: { hostsOptimize: true, sniGuard: false, effectiveMode: "hosts_optimize" },
+    hosts: { path: "/etc/hosts", mode: "ip", entryCount: 0, writable: true, entries: [] },
+    logging: { level: "info", fileEnabled: false, ringCount: 1, ringCap: 2000, components: ["core"] },
+    rules: [],
+    groups: [],
+  };
+  await W.connectSSE();
+  W.renderLogsView(root);
+
+  const onLogsCleared = sseListeners.get("logs.cleared");
+  const onLogEntry = sseListeners.get("log.entry");
+
+  // 1. Start delayed full fetchLogs AND delayed incremental fetchLogs({ afterSeq: 5 }).
+  const fullPromise = W.fetchLogs(undefined, { replace: true });
+  const incPromise = W.fetchLogs(undefined, { afterSeq: 5 });
+  assert.equal(pendingLogs.length, 2);
+  assert.ok(pendingLogs[1].url.includes("sinceSeq=5"));
+
+  // SSE logs.cleared arrives, followed immediately by a brand-new live SSE entry.
+  await onLogsCleared({ data: JSON.stringify({ instanceId: "inst-logs", seq: 20, type: "logs.cleared" }) });
+  await onLogEntry({
+    data: JSON.stringify({
+      instanceId: "inst-logs",
+      seq: 21,
+      type: "log.entry",
+      payload: { seq: 1, timestamp: "2026-12-12T12:00:01Z", level: "info", component: "core", message: "live-after-sse-clear" },
+    }),
+  });
+
+  // Resolve both delayed pre-clear responses -> BOTH must be discarded while live-after-sse-clear stays!
+  pendingLogs[0].resolve({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify([{ seq: 1, level: "warn", component: "core", message: "stale-full-before-clear" }]),
+  });
+  pendingLogs[1].resolve({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify([{ seq: 6, level: "warn", component: "core", message: "stale-inc-before-clear" }]),
+  });
+  await Promise.all([fullPromise, incPromise]);
+  assert.deepEqual(Array.from(W.state.logsList, (e) => e.message), ["live-after-sse-clear"]);
+
+  // 2. Start another delayed full + incremental fetch, then trigger manual Clear button (#btnLogsClear) + new live SSE entry!
+  const manualFull = W.fetchLogs(undefined, { replace: false });
+  const manualInc = W.fetchLogs(undefined, { afterSeq: 10 });
+  assert.equal(pendingLogs.length, 4);
+
+  await elements.get("btnLogsClear").onclick();
+  await onLogEntry({
+    data: JSON.stringify({
+      instanceId: "inst-logs",
+      seq: 25,
+      type: "log.entry",
+      payload: { seq: 1, timestamp: "2026-12-12T12:00:05Z", level: "info", component: "core", message: "live-after-manual-clear" },
+    }),
+  });
+
+  pendingLogs[2].resolve({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify([{ seq: 99, level: "error", component: "core", message: "stale-before-manual-clear" }]),
+  });
+  pendingLogs[3].resolve({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify([{ seq: 100, level: "error", component: "core", message: "stale-inc-before-manual-clear" }]),
+  });
+  await Promise.all([manualFull, manualInc]);
+  assert.deepEqual(Array.from(W.state.logsList, (e) => e.message), ["live-after-manual-clear"]);
 });

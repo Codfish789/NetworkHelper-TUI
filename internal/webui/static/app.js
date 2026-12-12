@@ -1,7 +1,7 @@
 (() => {
   const I18N = window.NH_I18N;
   const W = window.NH_WEBUI;
-  const { state, $, t, token, asArray, esc, toast, api, isUserEditingForm, loadWebUIConfig, checkForUpdates, loadBackups, loadHostsRaw, hydrateLogs, loadSnapshot, updateChrome, connectSSE } = W;
+  const { state, $, t, token, asArray, esc, toast, api, loadWebUIConfig, checkForUpdates, loadBackups, loadHostsRaw, handleHostsApplyOutcome, hydrateLogs, startPreviewJob, loadSnapshot, updateChrome, connectSSE } = W;
 
   function applyTheme() {
     if (!["auto", "dark", "light"].includes(state.theme)) {
@@ -98,6 +98,7 @@
       state.navAbort = new AbortController();
       const { signal } = state.navAbort;
       state.viewFormDirty = false;
+      state.formDrafts = {};
       $("navMenu").querySelectorAll(".nav-item").forEach((b) => {
         b.classList.remove("active");
         b.removeAttribute("aria-current");
@@ -109,7 +110,7 @@
       if (state.activeView === "overview") {
         await loadBackups(signal);
         const hostsDigestChanged = Boolean(state.snapshot?.hosts?.digest && state.hostsRaw?.digest !== state.snapshot.hosts.digest);
-        if (!state.hostsRaw || hostsDigestChanged) {
+        if (!state.hostsRawStale && (!state.hostsRaw || hostsDigestChanged)) {
           try { await loadHostsRaw(signal); } catch {}
         }
       }
@@ -184,8 +185,7 @@
   };
   $("btnPreview").onclick = async () => {
     try {
-      await api("POST", "/api/v1/apply/previews", {
-        source: "webui",
+      await startPreviewJob({
         fresh: Boolean($("chkFreshProbe")?.checked),
         withSpeed: Boolean($("chkSpeedProbe")?.checked),
       });
@@ -196,9 +196,10 @@
     if (!confirm(t("restore_confirm"))) return;
     try {
       const out = await api("POST", "/api/v1/hosts/restore", { fromBackup: false });
-      toast(`Restored (DNS flush: ${out.flush?.status || "ok"})`);
-      if (!isUserEditingForm()) state.hostsRaw = null;
-      await loadSnapshot();
+      const handled = await handleHostsApplyOutcome(out, { action: "restore" });
+      if (handled.outcome.committed) {
+        await loadSnapshot(Boolean(handled.reloadError));
+      }
     }
     catch (e) { toast(e.message, true); }
   };

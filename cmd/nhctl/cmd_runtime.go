@@ -784,6 +784,10 @@ func runIPUpdateCommand(ctx context.Context, cli *client.Client, args []string, 
 			return 1
 		}
 		printJSON(st)
+		if errMsg := strings.TrimSpace(st.LastError); errMsg != "" {
+			fmt.Fprintf(os.Stderr, "ip-update run failed: %s\n", termutil.Sanitize(errMsg))
+			return 1
+		}
 		return 0
 
 	case "cf-ips":

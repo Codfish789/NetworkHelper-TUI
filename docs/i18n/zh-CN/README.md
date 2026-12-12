@@ -86,6 +86,14 @@
 
 在 Windows PowerShell 中，请通过 `$env:NETWORKHELPER_SECRET` 设置 `NETWORKHELPER_SECRET`，或传入 `--secret-file`。
 
+#### CLI 退出码
+
+| 退出码 | 含义 |
+| :--- | :--- |
+| `0` | 命令执行成功。只读状态查询（如 `nhctl ip-update status`）即使包含历史 `lastError` 记录也返回 `0`。 |
+| `1` | 操作、API 或连接失败——包括 `nhctl ip-update run` 本次尝试失败（返回非空 `lastError`）、任务忙碌冲突（`409`）、Core 连接错误或自检/健康检查异常。结构化输出（如 `--json`）仍会输出到 `stdout`，错误说明会输出到 `stderr`。 |
+| `2` | 无效参数、多余位置参数或本地配置/密钥输入错误。 |
+
 ### 内置 WebUI
 
 在默认本地回环地址（`127.0.0.1:35567`，默认启用自动生成的临时 Bearer 会话令牌认证）启动内置 WebUI：

@@ -86,6 +86,14 @@ Common examples:
 
 On Windows PowerShell, set `NETWORKHELPER_SECRET` via `$env:NETWORKHELPER_SECRET` or pass `--secret-file`.
 
+#### CLI Exit Codes
+
+| Exit Code | Meaning |
+| :--- | :--- |
+| `0` | Command succeeded. Read-only status queries (such as `nhctl ip-update status`) exit `0` even when a historical `lastError` is recorded. |
+| `1` | Operation, API, or connection failure — including a failed `nhctl ip-update run` attempt (non-empty `lastError`), a busy job conflict (`409`), Core connection errors, or diagnostic/health failures. Structured output (such as `--json`) is still emitted to `stdout`, while explanatory error details are written to `stderr`. |
+| `2` | Invalid flags, unexpected arguments, or local configuration/secret input errors. |
+
 ### Built-in WebUI
 
 Start the embedded WebUI on default loopback (`127.0.0.1:35567`, authenticated with an auto-generated ephemeral Bearer session token):

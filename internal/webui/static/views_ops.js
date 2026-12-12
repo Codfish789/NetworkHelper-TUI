@@ -1,6 +1,6 @@
 (() => {
   const W = window.NH_WEBUI;
-  const { DEFAULT_WEBUI_CFG, state, $, t, token, esc, isValidTimestamp, formatTimestamp, downloadFile, asArray, fmtSpeed, fmtBytes, formatLogFields, toast, api, hydrateLogs, loadSnapshot, clearSessionState, markDirtyOnInput } = W;
+  const { DEFAULT_WEBUI_CFG, state, $, t, token, esc, isValidTimestamp, formatTimestamp, downloadFile, asArray, fmtSpeed, fmtBytes, formatLogFields, toast, cloneValues, valuesEqual, diffFields, isVersionConflictError, hasAnyDirtyForm, invalidateLogQueries, api, fetchLogs, hydrateLogs, normalizeSnapshot, loadSnapshot, updateChrome, clearSessionState, markDirtyOnInput } = W;
 
   const CDN_PROVIDERS = [
     { id: "cloudflare", name: "Cloudflare", placeholder: "e.g. 104.16.0.1, 172.64.0.1" },
@@ -197,11 +197,514 @@
     }
   }
 
+  const parseStrictInt = (raw) => {
+    const s = String(raw ?? "").trim();
+    if (s === "" || !/^-?\d+$/.test(s)) return NaN;
+    return Number(s);
+  };
+
+  const validSchedInterval = (v) => Number.isInteger(v) && (v === 0 || (v >= 10 && v <= 604800));
+
+  const SETTINGS_FORMS = {
+    ipAutoUpdate: {
+      bannerId: "ipConflictBanner",
+      instant: false,
+      successToastKey: "toast_ipup_saved",
+      fieldKeys: {
+        enabled: "field_enabled",
+        intervalSec: "field_interval_sec",
+        attemptsPerInterval: "field_attempts_per_interval",
+        retryBackoffSec: "field_retry_backoff_sec",
+        refreshCloudflarePool: "field_refresh_cf",
+        probeOnUpdate: "field_probe_on_update",
+        applyOnUpdate: "field_apply_on_update",
+        customFeedUrls: "field_custom_feeds",
+      },
+      extractFromSnapshot(snap) {
+        const cfg = snap?.config?.ipAutoUpdate;
+        const st = snap?.ipAutoUpdate || {};
+        const pick = (k, def) => (cfg && cfg[k] !== undefined ? cfg[k] : (st[k] !== undefined ? st[k] : def));
+        return {
+          enabled: Boolean(pick("enabled", false)),
+          intervalSec: typeof pick("intervalSec", 3600) === "number" ? pick("intervalSec", 3600) : Number(pick("intervalSec", 3600)),
+          attemptsPerInterval: typeof pick("attemptsPerInterval", 3) === "number" ? pick("attemptsPerInterval", 3) : Number(pick("attemptsPerInterval", 3)),
+          retryBackoffSec: typeof pick("retryBackoffSec", 30) === "number" ? pick("retryBackoffSec", 30) : Number(pick("retryBackoffSec", 30)),
+          refreshCloudflarePool: Boolean(pick("refreshCloudflarePool", true)),
+          probeOnUpdate: Boolean(pick("probeOnUpdate", true)),
+          applyOnUpdate: Boolean(pick("applyOnUpdate", false)),
+          customFeedUrls: asArray(pick("customFeedUrls", [])).map((s) => String(s).trim()).filter(Boolean),
+        };
+      },
+      isMounted() {
+        return Boolean($("ipEnabled") && $("ipInterval") && $("ipAttempts") && $("ipBackoff") && $("ipRefreshCF") && $("ipProbe") && $("ipApply") && $("ipFeeds"));
+      },
+      readDOM() {
+        return {
+          enabled: Boolean($("ipEnabled").checked),
+          intervalSec: parseStrictInt($("ipInterval").value),
+          attemptsPerInterval: parseStrictInt($("ipAttempts").value),
+          retryBackoffSec: parseStrictInt($("ipBackoff").value),
+          refreshCloudflarePool: Boolean($("ipRefreshCF").checked),
+          probeOnUpdate: Boolean($("ipProbe").checked),
+          applyOnUpdate: Boolean($("ipApply").checked),
+          customFeedUrls: String($("ipFeeds").value || "").split(",").map((s) => s.trim()).filter(Boolean),
+        };
+      },
+      validate(v) {
+        if (!Number.isInteger(v.intervalSec) || v.intervalSec < 60 || v.intervalSec > 604800) {
+          return t("err_ipup_interval_range");
+        }
+        if (!Number.isInteger(v.attemptsPerInterval) || v.attemptsPerInterval < 1 || v.attemptsPerInterval > 120) {
+          return t("err_ipup_attempts_range");
+        }
+        if (!Number.isInteger(v.retryBackoffSec) || v.retryBackoffSec < 0 || v.retryBackoffSec > 3600) {
+          return t("err_ipup_backoff_range");
+        }
+        return "";
+      },
+      applyToDOM(v) {
+        if ($("ipEnabled")) $("ipEnabled").checked = Boolean(v.enabled);
+        if ($("ipInterval")) $("ipInterval").value = String(v.intervalSec ?? 3600);
+        if ($("ipAttempts")) $("ipAttempts").value = String(v.attemptsPerInterval ?? 3);
+        if ($("ipBackoff")) $("ipBackoff").value = String(v.retryBackoffSec ?? 0);
+        if ($("ipRefreshCF")) $("ipRefreshCF").checked = Boolean(v.refreshCloudflarePool);
+        if ($("ipProbe")) $("ipProbe").checked = Boolean(v.probeOnUpdate);
+        if ($("ipApply")) $("ipApply").checked = Boolean(v.applyOnUpdate);
+        if ($("ipFeeds")) $("ipFeeds").value = asArray(v.customFeedUrls).join(", ");
+      },
+      buildPatch(changed, expectedVersion) {
+        return { expectedVersion, ipAutoUpdate: changed };
+      },
+    },
+    speedTestSchedule: {
+      bannerId: "stConflictBanner",
+      instant: false,
+      successToastKey: "toast_speedtest_saved",
+      fieldKeys: {
+        enabled: "field_enabled",
+        intervalSec: "field_interval_sec",
+        applyOnSuccess: "field_apply_on_success",
+      },
+      extractFromSnapshot(snap) {
+        const cfg = snap?.config?.speedTestSchedule;
+        const st = snap?.speedTestSchedule || {};
+        const pick = (k, def) => (cfg && cfg[k] !== undefined ? cfg[k] : (st[k] !== undefined ? st[k] : def));
+        const rawInt = pick("intervalSec", 3600);
+        return {
+          enabled: Boolean(pick("enabled", false)),
+          intervalSec: typeof rawInt === "number" && rawInt > 0 ? rawInt : 3600,
+          applyOnSuccess: Boolean(pick("applyOnSuccess", false)),
+        };
+      },
+      isMounted() {
+        return Boolean($("stEnabled") && $("stInterval") && $("stApply"));
+      },
+      readDOM() {
+        return {
+          enabled: Boolean($("stEnabled").checked),
+          intervalSec: parseStrictInt($("stInterval").value),
+          applyOnSuccess: Boolean($("stApply").checked),
+        };
+      },
+      validate(v) {
+        if (!Number.isInteger(v.intervalSec) || v.intervalSec < 60 || v.intervalSec > 86400) {
+          return t("err_speedtest_interval_range");
+        }
+        return "";
+      },
+      applyToDOM(v) {
+        if ($("stEnabled")) $("stEnabled").checked = Boolean(v.enabled);
+        if ($("stInterval")) $("stInterval").value = String(v.intervalSec ?? 3600);
+        if ($("stApply")) $("stApply").checked = Boolean(v.applyOnSuccess);
+      },
+      buildPatch(changed, expectedVersion) {
+        return { expectedVersion, speedTestSchedule: changed };
+      },
+    },
+    scheduler: {
+      bannerId: "scConflictBanner",
+      instant: false,
+      successToastKey: "toast_sched_saved",
+      fieldKeys: {
+        refreshIntervalSec: "field_sched_refresh",
+        healthCheckSec: "field_sched_health",
+        autoStart: "field_sched_auto_start",
+        refreshOnStartup: "field_sched_refresh_startup",
+      },
+      extractFromSnapshot(snap) {
+        const sc = snap?.scheduler || {};
+        const scCfg = snap?.config?.scheduler || {};
+        // When scheduler is stopped, read intervals from persisted config.scheduler;
+        // report runtime overrides only while running. Preserve explicit 0 values.
+        const intervalSrc = sc.running ? sc : scCfg;
+        const refreshIntervalSec = typeof intervalSrc.refreshIntervalSec === "number"
+          ? intervalSrc.refreshIntervalSec
+          : (typeof sc.refreshIntervalSec === "number" ? sc.refreshIntervalSec : 0);
+        const healthCheckSec = typeof intervalSrc.healthCheckSec === "number"
+          ? intervalSrc.healthCheckSec
+          : (typeof sc.healthCheckSec === "number" ? sc.healthCheckSec : 0);
+        const autoStart = typeof scCfg.autoStart === "boolean"
+          ? scCfg.autoStart
+          : Boolean(sc.autoStart);
+        const refreshOnStartup = typeof scCfg.refreshOnStartup === "boolean"
+          ? scCfg.refreshOnStartup
+          : Boolean(sc.refreshOnStartup);
+        return {
+          refreshIntervalSec,
+          healthCheckSec,
+          autoStart,
+          refreshOnStartup,
+        };
+      },
+      isMounted() {
+        return Boolean($("scRef") && $("scHealth") && $("scAutoStart") && $("scRefreshStartup"));
+      },
+      readDOM() {
+        return {
+          refreshIntervalSec: parseStrictInt($("scRef").value),
+          healthCheckSec: parseStrictInt($("scHealth").value),
+          autoStart: Boolean($("scAutoStart").checked),
+          refreshOnStartup: Boolean($("scRefreshStartup").checked),
+        };
+      },
+      validate(v) {
+        if (!validSchedInterval(v.refreshIntervalSec) || !validSchedInterval(v.healthCheckSec)) {
+          return t("err_sched_interval_value");
+        }
+        if (v.autoStart && v.refreshIntervalSec === 0 && v.healthCheckSec === 0) {
+          return t("err_sched_autostart_zero");
+        }
+        return "";
+      },
+      applyToDOM(v) {
+        if ($("scRef")) $("scRef").value = String(v.refreshIntervalSec ?? 0);
+        if ($("scHealth")) $("scHealth").value = String(v.healthCheckSec ?? 0);
+        if ($("scAutoStart")) $("scAutoStart").checked = Boolean(v.autoStart);
+        if ($("scRefreshStartup")) $("scRefreshStartup").checked = Boolean(v.refreshOnStartup);
+      },
+      buildPatch(changed, expectedVersion) {
+        return { expectedVersion, ...changed };
+      },
+    },
+    logging: {
+      bannerId: "logConflictBanner",
+      instant: true,
+      successToastKey: "toast_log_file_updated",
+      fieldKeys: {
+        logLevel: "field_log_level",
+        logFileEnabled: "field_log_file",
+      },
+      extractFromSnapshot(snap) {
+        const logging = snap?.logging || {};
+        const cfgLog = snap?.config?.logging || {};
+        const rawLevel = String(logging.level || cfgLog.level || "info").toLowerCase();
+        const logLevel = ["debug", "info", "warn", "error"].includes(rawLevel) ? rawLevel : "info";
+        const logFileEnabled = typeof logging.fileEnabled === "boolean"
+          ? logging.fileEnabled
+          : Boolean(cfgLog.fileEnabled);
+        return { logLevel, logFileEnabled };
+      },
+      isMounted() {
+        return Boolean($("selLogLevel") && $("chkLogFile"));
+      },
+      readDOM() {
+        return {
+          logLevel: String($("selLogLevel").value || "info").toLowerCase(),
+          logFileEnabled: Boolean($("chkLogFile").checked),
+        };
+      },
+      validate(v) {
+        if (!["debug", "info", "warn", "error"].includes(v.logLevel)) {
+          return "Invalid log level";
+        }
+        return "";
+      },
+      applyToDOM(v) {
+        if ($("selLogLevel")) $("selLogLevel").value = v.logLevel || "info";
+        if ($("chkLogFile")) $("chkLogFile").checked = Boolean(v.logFileEnabled);
+      },
+      buildPatch(changed, expectedVersion) {
+        return { expectedVersion, ...changed };
+      },
+    },
+  };
+
+  function formatConflictMessage(formId, conflict) {
+    if (!conflict || !asArray(conflict.fields).length) return "";
+    const spec = SETTINGS_FORMS[formId];
+    const fields = conflict.fields.map((k) => t(spec.fieldKeys[k] || k)).join(", ");
+    return t(spec.instant ? "conflict_banner_instant" : "conflict_banner", {
+      version: conflict.remoteVersion ?? "",
+      fields,
+    });
+  }
+
+  function renderConflictBannerDOM(formId, conflict) {
+    const spec = SETTINGS_FORMS[formId];
+    if (!spec || !spec.bannerId) return;
+    const el = $(spec.bannerId);
+    if (!el) return;
+    const msg = formatConflictMessage(formId, conflict);
+    if (!msg) {
+      el.textContent = "";
+      el.className = "badge warn inline-feedback hidden";
+      if (el.classList) el.classList.add("hidden");
+      return;
+    }
+    el.textContent = msg;
+    el.className = "badge warn inline-feedback";
+    if (el.classList) el.classList.remove("hidden");
+  }
+
+  function ensureFormDraft(formId, snap) {
+    const spec = SETTINGS_FORMS[formId];
+    let entry = state.formDrafts[formId];
+    if (!entry) {
+      entry = {
+        baseVersion: snap?.configVersion,
+        baseValues: spec.extractFromSnapshot(snap),
+        draftValues: null,
+        dirty: false,
+        conflict: null,
+      };
+      state.formDrafts[formId] = entry;
+    } else if (!entry.dirty && !entry.conflict && snap) {
+      entry.baseVersion = snap.configVersion;
+      entry.baseValues = spec.extractFromSnapshot(snap);
+      entry.draftValues = null;
+    }
+    return entry;
+  }
+
+  function captureMountedFormDrafts() {
+    for (const [formId, spec] of Object.entries(SETTINGS_FORMS)) {
+      if (spec.instant || !spec.isMounted()) continue;
+      const entry = state.formDrafts[formId];
+      if (!entry) continue;
+      const domVals = spec.readDOM();
+      if (entry.dirty) {
+        entry.draftValues = domVals;
+      } else if (!valuesEqual(entry.baseValues, domVals)) {
+        entry.dirty = true;
+        entry.draftValues = domVals;
+        state.viewFormDirty = true;
+      }
+    }
+  }
+
+  function syncSettingsFormDrafts(nextSnap) {
+    if (!nextSnap) return;
+    for (const [formId, spec] of Object.entries(SETTINGS_FORMS)) {
+      const entry = state.formDrafts[formId];
+      if (!entry) {
+        state.formDrafts[formId] = {
+          baseVersion: nextSnap.configVersion,
+          baseValues: spec.extractFromSnapshot(nextSnap),
+          draftValues: null,
+          dirty: false,
+          conflict: null,
+        };
+        continue;
+      }
+      if (entry.dirty || entry.conflict) {
+        continue;
+      }
+      entry.baseVersion = nextSnap.configVersion;
+      entry.baseValues = spec.extractFromSnapshot(nextSnap);
+      entry.draftValues = null;
+      if (spec.isMounted()) {
+        spec.applyToDOM(entry.baseValues);
+      }
+    }
+  }
+
+  function bindSettingsFormInputs(formId, ids) {
+    const spec = SETTINGS_FORMS[formId];
+    const onEdit = () => {
+      const entry = ensureFormDraft(formId, state.snapshot);
+      const domVals = spec.readDOM();
+      entry.draftValues = domVals;
+      entry.dirty = Boolean(!valuesEqual(entry.baseValues, domVals) || entry.conflict);
+      state.viewFormDirty = hasAnyDirtyForm();
+    };
+    ids.forEach((id) => {
+      const el = $(id);
+      if (!el) return;
+      el.addEventListener("input", onEdit);
+      el.addEventListener("change", onEdit);
+    });
+  }
+
+  async function fetchFreshSnapshotForRebase() {
+    const reqSeq = ++state.snapshotReqSeq;
+    const reqEpoch = state.sessionEpoch;
+    const fresh = await api("GET", "/api/v1/snapshot");
+    if (!fresh) throw new Error("Empty snapshot response");
+    normalizeSnapshot(fresh);
+    if (reqEpoch === state.sessionEpoch && reqSeq >= state.snapshotAppliedSeq) {
+      state.snapshotAppliedSeq = reqSeq;
+      state.snapshot = fresh;
+      if (typeof fresh.eventCursor === "number" && (state.lastEventCursor === null || fresh.eventCursor > state.lastEventCursor)) {
+        state.lastEventCursor = fresh.eventCursor;
+      }
+      syncSettingsFormDrafts(fresh);
+      updateChrome();
+    }
+    return fresh;
+  }
+
+  async function saveSettingsForm(formId, opts = {}) {
+    const spec = SETTINGS_FORMS[formId];
+    const entry = ensureFormDraft(formId, state.snapshot);
+
+    let baseVersion;
+    let baseValues;
+    let draftValues;
+
+    if (spec.instant) {
+      if (entry.conflict) {
+        baseVersion = entry.baseVersion;
+        baseValues = cloneValues(entry.baseValues);
+        draftValues = opts.overrideValues
+          ? { ...cloneValues(entry.baseValues), ...cloneValues(opts.overrideValues) }
+          : spec.readDOM();
+      } else {
+        baseVersion = state.snapshot?.configVersion;
+        baseValues = spec.extractFromSnapshot(state.snapshot);
+        entry.baseVersion = baseVersion;
+        entry.baseValues = cloneValues(baseValues);
+        draftValues = opts.overrideValues
+          ? { ...cloneValues(baseValues), ...cloneValues(opts.overrideValues) }
+          : spec.readDOM();
+      }
+    } else {
+      draftValues = spec.readDOM();
+      const validationErr = spec.validate(draftValues);
+      if (validationErr) {
+        toast(validationErr, true);
+        return false;
+      }
+      baseVersion = entry.baseVersion;
+      baseValues = cloneValues(entry.baseValues);
+    }
+
+    let changed = diffFields(baseValues, draftValues);
+    if (Object.keys(changed).length === 0) {
+      entry.dirty = false;
+      entry.draftValues = null;
+      entry.conflict = null;
+      state.viewFormDirty = hasAnyDirtyForm();
+      renderConflictBannerDOM(formId, null);
+      if (!spec.instant) {
+        toast(t("toast_config_no_changes"));
+      }
+      return true;
+    }
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const patchBody = spec.buildPatch(changed, baseVersion);
+        const patchRes = await api("PATCH", "/api/v1/config", patchBody);
+        entry.baseValues = cloneValues(draftValues);
+        if (typeof patchRes?.version === "number") {
+          entry.baseVersion = patchRes.version;
+        }
+        entry.dirty = false;
+        entry.draftValues = null;
+        entry.conflict = null;
+        state.viewFormDirty = hasAnyDirtyForm();
+        renderConflictBannerDOM(formId, null);
+        toast(attempt > 0 ? t("toast_config_rebased_saved") : (opts.successToast || t(spec.successToastKey)));
+        await loadSnapshot();
+        return true;
+      } catch (err) {
+        if (!isVersionConflictError(err) || attempt >= 2) {
+          toast(err.message, true);
+          if (spec.instant && !entry.conflict && W.renderView) {
+            W.renderView();
+          }
+          return false;
+        }
+        let freshSnap;
+        try {
+          freshSnap = await fetchFreshSnapshotForRebase();
+        } catch (snapErr) {
+          toast(snapErr.message, true);
+          return false;
+        }
+        const currentVersion = freshSnap.configVersion;
+        const currentValues = spec.extractFromSnapshot(freshSnap);
+        const conflicts = [];
+        for (const k of Object.keys(changed)) {
+          const remoteChanged = !valuesEqual(currentValues[k], baseValues[k]);
+          const differsFromDraft = !valuesEqual(currentValues[k], draftValues[k]);
+          if (remoteChanged && differsFromDraft) {
+            conflicts.push(k);
+          }
+        }
+        const merged = cloneValues(currentValues);
+        for (const k of Object.keys(changed)) {
+          merged[k] = cloneValues(draftValues[k]);
+        }
+
+        if (conflicts.length > 0) {
+          entry.baseVersion = currentVersion;
+          entry.baseValues = cloneValues(currentValues);
+          entry.draftValues = merged;
+          entry.dirty = true;
+          entry.conflict = { fields: conflicts, remoteVersion: currentVersion };
+          state.viewFormDirty = true;
+          if (spec.isMounted()) {
+            spec.applyToDOM(merged);
+            renderConflictBannerDOM(formId, entry.conflict);
+          }
+          toast(formatConflictMessage(formId, entry.conflict), "warn");
+          return false;
+        }
+
+        const nextChanged = diffFields(currentValues, merged);
+        baseVersion = currentVersion;
+        baseValues = cloneValues(currentValues);
+        draftValues = merged;
+        entry.baseVersion = currentVersion;
+        entry.baseValues = cloneValues(currentValues);
+        entry.draftValues = merged;
+        if (spec.isMounted()) {
+          spec.applyToDOM(merged);
+        }
+        if (Object.keys(nextChanged).length === 0) {
+          entry.dirty = false;
+          entry.draftValues = null;
+          entry.conflict = null;
+          state.viewFormDirty = hasAnyDirtyForm();
+          renderConflictBannerDOM(formId, null);
+          toast(t("toast_config_rebased_saved"));
+          await loadSnapshot();
+          return true;
+        }
+        changed = nextChanged;
+      }
+    }
+    return false;
+  }
+
   function renderSchedulerView(root) {
     const snapshot = state.snapshot;
-    const sc = snapshot.scheduler;
+    const sc = snapshot.scheduler || {};
     const ipu = snapshot.ipAutoUpdate || { enabled: false, running: false, intervalSec: 3600, attemptsPerInterval: 3, attemptSpacingSec: 1200, retryBackoffSec: 30, refreshCloudflarePool: true, probeOnUpdate: true, applyOnUpdate: false, customFeedUrls: [], recentEvents: [] };
     const st = snapshot.speedTestSchedule || { running: false, enabled: false, intervalSec: 3600, applyOnSuccess: false, runCount: 0, lastAvgKBps: 0, lastMaxKBps: 0, lastError: "", recentEvents: [] };
+
+    const ipEntry = ensureFormDraft("ipAutoUpdate", snapshot);
+    const stEntry = ensureFormDraft("speedTestSchedule", snapshot);
+    const scEntry = ensureFormDraft("scheduler", snapshot);
+    const ipForm = (ipEntry.dirty && ipEntry.draftValues) ? ipEntry.draftValues : ipEntry.baseValues;
+    const stForm = (stEntry.dirty && stEntry.draftValues) ? stEntry.draftValues : stEntry.baseValues;
+    const scForm = (scEntry.dirty && scEntry.draftValues) ? scEntry.draftValues : scEntry.baseValues;
+
+    const ipConflictMsg = formatConflictMessage("ipAutoUpdate", ipEntry.conflict);
+    const stConflictMsg = formatConflictMessage("speedTestSchedule", stEntry.conflict);
+    const scConflictMsg = formatConflictMessage("scheduler", scEntry.conflict);
+
     const evRows = asArray(sc.recentEvents).slice().reverse().map((e) => `<tr><td>${esc(formatTimestamp(e.timestamp) || "-")}</td><td><span class="badge">${esc(e.kind)}</span></td><td>${esc(e.message)}</td></tr>`).join("");
     const ipRows = asArray(ipu.recentEvents).slice().reverse().map((e) => `<tr><td>${esc(formatTimestamp(e.timestamp) || "-")}</td><td><span class="badge ${e.kind === "error" ? "fail" : e.kind === "updated" ? "ok" : ""}">${esc(e.kind)}</span></td><td>${esc(e.poolSize || "-")}</td><td>${esc(e.message)}</td></tr>`).join("");
     const stRows = asArray(st.recentEvents).slice().reverse().map((e) => `<tr><td>${esc(formatTimestamp(e.timestamp) || "-")}</td><td><span class="badge ${e.kind === "error" ? "fail" : e.kind === "completed" ? "ok" : ""}">${esc(e.kind)}</span></td><td>${esc(fmtSpeed(e.avgKBps))} / ${esc(fmtSpeed(e.maxKBps))}</td><td>${esc(e.message)}</td></tr>`).join("");
@@ -213,17 +716,19 @@
         <p style="margin:6px 0 12px;color:var(--muted);font-size:12px">
           <strong>${esc(ipu.running ? t("status_running") : t("status_stopped"))}</strong> · ${esc(ipu.attemptsPerInterval)}/${esc(ipu.intervalSec)}s (${esc(ipu.attemptSpacingSec)}s) · ${esc(ipu.attemptsInWindow || 0)}/${esc(ipu.totalAttempts || 0)} · Pool: ${esc(ipu.lastPoolSize || 0)}
         </p>
+        ${ipu.lastError ? `<div class="badge fail inline-feedback" id="ipLastError">${esc(ipu.lastError)}</div>` : ""}
+        <div id="ipConflictBanner" class="badge warn inline-feedback ${ipConflictMsg ? "" : "hidden"}">${esc(ipConflictMsg)}</div>
         <div class="toolbar" style="flex-wrap:wrap;gap:10px">
-          <label style="display:flex;align-items:center;gap:5px"><input id="ipEnabled" type="checkbox" ${ipu.enabled ? "checked" : ""} /> ${esc(t("ipup_enabled"))}</label>
-          <label>${esc(t("ipup_interval"))} <input id="ipInterval" type="number" min="60" max="604800" value="${esc(ipu.intervalSec)}" style="width:90px" /></label>
-          <label>${esc(t("ipup_attempts"))} <input id="ipAttempts" type="number" min="1" max="120" value="${esc(ipu.attemptsPerInterval)}" style="width:75px" /></label>
-          <label>${esc(t("ipup_backoff"))} <input id="ipBackoff" type="number" min="0" max="3600" value="${esc(ipu.retryBackoffSec)}" style="width:75px" /></label>
-          <label style="display:flex;align-items:center;gap:5px"><input id="ipRefreshCF" type="checkbox" ${ipu.refreshCloudflarePool ? "checked" : ""} /> ${esc(t("ipup_refresh_cf"))}</label>
-          <label style="display:flex;align-items:center;gap:5px"><input id="ipProbe" type="checkbox" ${ipu.probeOnUpdate ? "checked" : ""} /> ${esc(t("ipup_probe"))}</label>
-          <label style="display:flex;align-items:center;gap:5px"><input id="ipApply" type="checkbox" ${ipu.applyOnUpdate ? "checked" : ""} /> ${esc(t("ipup_apply"))}</label>
+          <label style="display:flex;align-items:center;gap:5px"><input id="ipEnabled" type="checkbox" ${ipForm.enabled ? "checked" : ""} /> ${esc(t("ipup_enabled"))}</label>
+          <label>${esc(t("ipup_interval"))} <input id="ipInterval" type="number" min="60" max="604800" value="${esc(ipForm.intervalSec)}" style="width:90px" /></label>
+          <label>${esc(t("ipup_attempts"))} <input id="ipAttempts" type="number" min="1" max="120" value="${esc(ipForm.attemptsPerInterval)}" style="width:75px" /></label>
+          <label>${esc(t("ipup_backoff"))} <input id="ipBackoff" type="number" min="0" max="3600" value="${esc(ipForm.retryBackoffSec)}" style="width:75px" /></label>
+          <label style="display:flex;align-items:center;gap:5px"><input id="ipRefreshCF" type="checkbox" ${ipForm.refreshCloudflarePool ? "checked" : ""} /> ${esc(t("ipup_refresh_cf"))}</label>
+          <label style="display:flex;align-items:center;gap:5px"><input id="ipProbe" type="checkbox" ${ipForm.probeOnUpdate ? "checked" : ""} /> ${esc(t("ipup_probe"))}</label>
+          <label style="display:flex;align-items:center;gap:5px"><input id="ipApply" type="checkbox" ${ipForm.applyOnUpdate ? "checked" : ""} /> ${esc(t("ipup_apply"))}</label>
         </div>
         <div class="toolbar" style="margin-top:8px">
-          <input id="ipFeeds" value="${esc(asArray(ipu.customFeedUrls).join(", "))}" placeholder="${esc(t("ipup_feeds_ph"))}" style="flex:1;min-width:260px" />
+          <input id="ipFeeds" value="${esc(asArray(ipForm.customFeedUrls).join(", "))}" placeholder="${esc(t("ipup_feeds_ph"))}" style="flex:1;min-width:260px" />
           <button class="btn btn-primary" id="ipSave">${esc(t("ipup_save"))}</button>
           <button class="btn" id="ipRunNow">${esc(t("ipup_run_now"))}</button>
           <button class="btn" id="ipStart">${esc(t("ipup_start"))}</button>
@@ -240,10 +745,11 @@
           ${esc(t("speedtest_runs"))}: <strong>${esc(st.runCount || 0)}</strong> · ${esc(t("speedtest_avg"))}: <strong>${esc(fmtSpeed(st.lastAvgKBps))}</strong> · ${esc(t("speedtest_max"))}: <strong>${esc(fmtSpeed(st.lastMaxKBps))}</strong> · ${esc(t("speedtest_last_run"))}: <strong>${esc(stLastRun)}</strong> · ${esc(t("speedtest_next_run"))}: <strong>${esc(stNextRun)}</strong>
         </p>
         ${st.lastError ? `<div class="badge fail inline-feedback" id="stLastError">${esc(st.lastError)}</div>` : ""}
+        <div id="stConflictBanner" class="badge warn inline-feedback ${stConflictMsg ? "" : "hidden"}">${esc(stConflictMsg)}</div>
         <div class="toolbar" style="flex-wrap:wrap;gap:10px">
-          <label style="display:flex;align-items:center;gap:5px"><input id="stEnabled" type="checkbox" ${st.enabled ? "checked" : ""} /> ${esc(t("speedtest_enabled"))}</label>
-          <label>${esc(t("speedtest_interval"))} <input id="stInterval" type="number" min="60" max="86400" value="${esc(st.intervalSec || 3600)}" style="width:95px" /></label>
-          <label style="display:flex;align-items:center;gap:5px"><input id="stApply" type="checkbox" ${st.applyOnSuccess ? "checked" : ""} /> ${esc(t("speedtest_apply"))}</label>
+          <label style="display:flex;align-items:center;gap:5px"><input id="stEnabled" type="checkbox" ${stForm.enabled ? "checked" : ""} /> ${esc(t("speedtest_enabled"))}</label>
+          <label>${esc(t("speedtest_interval"))} <input id="stInterval" type="number" min="60" max="86400" value="${esc(stForm.intervalSec)}" style="width:95px" /></label>
+          <label style="display:flex;align-items:center;gap:5px"><input id="stApply" type="checkbox" ${stForm.applyOnSuccess ? "checked" : ""} /> ${esc(t("speedtest_apply"))}</label>
         </div>
         <div class="toolbar">
           <button class="btn btn-primary" id="stSave">${esc(t("speedtest_save"))}</button>
@@ -254,39 +760,29 @@
         <table><thead><tr><th>${esc(t("th_time"))}</th><th>${esc(t("th_kind"))}</th><th>${esc(t("speedtest_avg"))} / ${esc(t("speedtest_max"))}</th><th>${esc(t("th_event"))}</th></tr></thead><tbody>${stRows || `<tr><td colspan="4" style="color:var(--muted)">${esc(t("speedtest_empty"))}</td></tr>`}</tbody></table>
       </div>
       <div class="card">
-        <h3>${esc(t("sched_title"))}</h3>
-        <div class="toolbar" style="margin-top:12px">
-          <label>${esc(t("sched_refresh"))} <input id="scRef" type="number" min="0" max="604800" value="${esc(sc.refreshIntervalSec)}" style="width:100px" /></label>
-          <label>${esc(t("sched_health"))} <input id="scHealth" type="number" min="0" max="604800" value="${esc(sc.healthCheckSec)}" style="width:100px" /></label>
-          <button class="btn btn-primary" id="scStart">${esc(t("ipup_start"))}</button>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;flex-wrap:wrap;gap:8px">
+          <h3>${esc(t("sched_title"))}</h3>
+          <span class="badge ${sc.running ? "ok" : ""}" id="scStatusBadge">${esc(sc.running ? t("status_running") : t("status_stopped"))}</span>
+        </div>
+        <div id="scConflictBanner" class="badge warn inline-feedback ${scConflictMsg ? "" : "hidden"}">${esc(scConflictMsg)}</div>
+        <div class="toolbar" style="margin-top:8px;flex-wrap:wrap;gap:10px">
+          <label>${esc(t("sched_refresh"))} <input id="scRef" type="number" min="0" max="604800" value="${esc(scForm.refreshIntervalSec)}" style="width:100px" /></label>
+          <label>${esc(t("sched_health"))} <input id="scHealth" type="number" min="0" max="604800" value="${esc(scForm.healthCheckSec)}" style="width:100px" /></label>
+          <label style="display:flex;align-items:center;gap:5px"><input id="scAutoStart" type="checkbox" ${scForm.autoStart ? "checked" : ""} /> ${esc(t("sched_auto_start"))}</label>
+          <label style="display:flex;align-items:center;gap:5px"><input id="scRefreshStartup" type="checkbox" ${scForm.refreshOnStartup ? "checked" : ""} /> ${esc(t("sched_refresh_startup"))}</label>
+        </div>
+        <div class="toolbar">
+          <button class="btn btn-primary" id="scSave">${esc(t("sched_save"))}</button>
+          <button class="btn" id="scStart">${esc(t("ipup_start"))}</button>
           <button class="btn btn-danger" id="scStop">${esc(t("ipup_stop"))}</button>
         </div>
         <table><thead><tr><th>${esc(t("th_time"))}</th><th>${esc(t("th_kind"))}</th><th>${esc(t("th_event"))}</th></tr></thead><tbody>${evRows || `<tr><td colspan="3" style="color:var(--muted)">${esc(t("sched_empty"))}</td></tr>`}</tbody></table>
       </div>`;
-    markDirtyOnInput(["ipEnabled", "ipInterval", "ipAttempts", "ipBackoff", "ipRefreshCF", "ipProbe", "ipApply", "ipFeeds", "stEnabled", "stInterval", "stApply", "scRef", "scHealth"]);
-    const parseOptionalInt = (raw, fallback) => {
-      const s = String(raw ?? "").trim();
-      return s === "" ? fallback : Number(s);
-    };
+    bindSettingsFormInputs("ipAutoUpdate", ["ipEnabled", "ipInterval", "ipAttempts", "ipBackoff", "ipRefreshCF", "ipProbe", "ipApply", "ipFeeds"]);
+    bindSettingsFormInputs("speedTestSchedule", ["stEnabled", "stInterval", "stApply"]);
+    bindSettingsFormInputs("scheduler", ["scRef", "scHealth", "scAutoStart", "scRefreshStartup"]);
     $("stSave").onclick = async () => {
-      try {
-        const intervalSec = parseOptionalInt($("stInterval").value, 3600);
-        if (!Number.isInteger(intervalSec) || intervalSec < 60 || intervalSec > 86400) {
-          toast(t("err_speedtest_interval_range"), true);
-          return;
-        }
-        await api("PATCH", "/api/v1/config", {
-          expectedVersion: state.snapshot?.configVersion,
-          speedTestSchedule: {
-            enabled: $("stEnabled").checked,
-            intervalSec,
-            applyOnSuccess: $("stApply").checked,
-          },
-        });
-        state.viewFormDirty = false;
-        toast(t("toast_speedtest_saved"));
-        await loadSnapshot();
-      } catch (e) { toast(e.message, true); }
+      await saveSettingsForm("speedTestSchedule");
     };
     $("stRunNow").onclick = async () => {
       try {
@@ -304,53 +800,30 @@
       catch (e) { toast(e.message, true); }
     };
     $("ipSave").onclick = async () => {
+      await saveSettingsForm("ipAutoUpdate");
+    };
+    $("ipRunNow").onclick = async () => {
       try {
-        const intervalSec = parseOptionalInt($("ipInterval").value, 3600);
-        if (!Number.isInteger(intervalSec) || intervalSec < 60 || intervalSec > 604800) {
-          toast(t("err_ipup_interval_range"), true);
-          return;
+        const res = await api("POST", "/api/v1/ip-update/run", {});
+        const lastErr = String(res?.lastError || "").trim();
+        if (lastErr) {
+          toast(t("toast_ipup_failed", { error: lastErr }), true);
+        } else {
+          toast(t("toast_ipup_done"));
         }
-        const attemptsPerInterval = parseOptionalInt($("ipAttempts").value, 3);
-        if (!Number.isInteger(attemptsPerInterval) || attemptsPerInterval < 1 || attemptsPerInterval > 120) {
-          toast(t("err_ipup_attempts_range"), true);
-          return;
-        }
-        const retryBackoffSec = parseOptionalInt($("ipBackoff").value, 30);
-        if (!Number.isInteger(retryBackoffSec) || retryBackoffSec < 0 || retryBackoffSec > 3600) {
-          toast(t("err_ipup_backoff_range"), true);
-          return;
-        }
-        const feeds = $("ipFeeds").value.split(",").map((s) => s.trim()).filter(Boolean);
-        await api("PATCH", "/api/v1/config", {
-          expectedVersion: state.snapshot?.configVersion,
-          ipAutoUpdate: {
-            enabled: $("ipEnabled").checked,
-            intervalSec,
-            attemptsPerInterval,
-            retryBackoffSec,
-            refreshCloudflarePool: $("ipRefreshCF").checked,
-            probeOnUpdate: $("ipProbe").checked,
-            applyOnUpdate: $("ipApply").checked,
-            customFeedUrls: feeds,
-          },
-        });
-        state.viewFormDirty = false;
-        toast(t("toast_ipup_saved"));
         await loadSnapshot();
       } catch (e) { toast(e.message, true); }
     };
-    $("ipRunNow").onclick = async () => {
-      try { await api("POST", "/api/v1/ip-update/run", {}); toast(t("toast_ipup_done")); await loadSnapshot(); }
-      catch (e) { toast(e.message, true); }
-    };
     $("ipStart").onclick = async () => { try { await api("POST", "/api/v1/ip-update/start", {}); await loadSnapshot(); toast(t("toast_ipup_started")); } catch (e) { toast(e.message, true); } };
     $("ipStop").onclick = async () => { try { await api("POST", "/api/v1/ip-update/stop", {}); await loadSnapshot(); toast(t("toast_ipup_stopped")); } catch (e) { toast(e.message, true); } };
+    $("scSave").onclick = async () => {
+      await saveSettingsForm("scheduler");
+    };
     $("scStart").onclick = async () => {
       try {
-        const refreshIntervalSec = parseOptionalInt($("scRef").value, 0);
-        const healthCheckSec = parseOptionalInt($("scHealth").value, 0);
-        const validSchedInt = (v) => Number.isInteger(v) && (v === 0 || (v >= 10 && v <= 604800));
-        if (!validSchedInt(refreshIntervalSec) || !validSchedInt(healthCheckSec) || (refreshIntervalSec === 0 && healthCheckSec === 0)) {
+        const refreshIntervalSec = parseStrictInt($("scRef").value);
+        const healthCheckSec = parseStrictInt($("scHealth").value);
+        if (!validSchedInterval(refreshIntervalSec) || !validSchedInterval(healthCheckSec) || (refreshIntervalSec === 0 && healthCheckSec === 0)) {
           toast(t("err_sched_interval_range"), true);
           return;
         }
@@ -526,10 +999,12 @@
     }
 
     const logging = snapshot.logging || {};
-    const curLevelRaw = String(logging.level || snapshot.config?.logging?.level || "info").toLowerCase();
-    const curLevel = ["debug", "info", "warn", "error"].includes(curLevelRaw) ? curLevelRaw : "info";
-    const fileEnabled = Boolean(logging.fileEnabled);
-    const fileBadgeText = fileEnabled
+    const logEntry = ensureFormDraft("logging", snapshot);
+    const logForm = (logEntry.dirty && logEntry.draftValues) ? logEntry.draftValues : logEntry.baseValues;
+    const curLevel = logForm.logLevel;
+    const fileEnabled = Boolean(logForm.logFileEnabled);
+    const logConflictMsg = formatConflictMessage("logging", logEntry.conflict);
+    const fileBadgeText = logging.fileEnabled
       ? `${logging.filePath || t("logs_file_on")} (${fmtBytes(logging.fileSize || 0)})`
       : t("logs_file_off");
     const ringBadgeText = `${t("logs_ring_label")}: ${logging.ringCount || 0}/${logging.ringCap || 0}` +
@@ -546,6 +1021,7 @@
     root.innerHTML = `
       <div class="card">
         ${tabsHeader}
+        <div id="logConflictBanner" class="badge warn inline-feedback ${logConflictMsg ? "" : "hidden"}">${esc(logConflictMsg)}</div>
         <div class="log-controls-bar" id="logControlsBar">
           <label class="log-ctrl-field">
             <span>${esc(t("logs_level_label"))}:</span>
@@ -561,7 +1037,7 @@
             <span>${esc(t("logs_file_logging"))}</span>
           </label>
           <div class="log-status-meta" id="logStatusMeta">
-            <span class="badge ${fileEnabled ? "ok" : ""}" id="logFileBadge">${esc(fileBadgeText)}</span>
+            <span class="badge ${logging.fileEnabled ? "ok" : ""}" id="logFileBadge">${esc(fileBadgeText)}</span>
             <span class="badge" id="logRingBadge">${esc(ringBadgeText)}</span>
             ${logging.lastError ? `<span class="badge fail" id="logLastError">${esc(logging.lastError)}</span>` : ""}
           </div>
@@ -598,31 +1074,17 @@
     };
     $("selLogLevel").onchange = async (e) => {
       const nextLevel = String(e?.target?.value ?? $("selLogLevel").value ?? "").toLowerCase();
-      try {
-        await api("PATCH", "/api/v1/config", {
-          expectedVersion: state.snapshot?.configVersion,
-          logLevel: nextLevel,
-        });
-        toast(t("toast_log_level_updated", { level: nextLevel }));
-        await loadSnapshot();
-      } catch (err) {
-        toast(err.message, true);
-        W.renderView();
-      }
+      await saveSettingsForm("logging", {
+        overrideValues: { logLevel: nextLevel },
+        successToast: t("toast_log_level_updated", { level: nextLevel }),
+      });
     };
     $("chkLogFile").onchange = async (e) => {
       const nextEnabled = e?.target ? Boolean(e.target.checked) : Boolean($("chkLogFile").checked);
-      try {
-        await api("PATCH", "/api/v1/config", {
-          expectedVersion: state.snapshot?.configVersion,
-          logFileEnabled: nextEnabled,
-        });
-        toast(t("toast_log_file_updated"));
-        await loadSnapshot();
-      } catch (err) {
-        toast(err.message, true);
-        W.renderView();
-      }
+      await saveSettingsForm("logging", {
+        overrideValues: { logFileEnabled: nextEnabled },
+        successToast: t("toast_log_file_updated"),
+      });
     };
     $("logFilterLevel").onchange = (e) => {
       state.logFilterLevel = String(e?.target?.value ?? $("logFilterLevel").value ?? "").toLowerCase();
@@ -638,16 +1100,20 @@
     };
     $("btnLogsRefresh").onclick = async () => {
       try {
-        state.logsList = asArray(await api("GET", "/api/v1/logs?limit=500"));
-        state.logsHydrated = true;
+        await fetchLogs(undefined, { replace: true, limit: 500 });
         updateLogsOutput();
         await loadSnapshot();
       } catch (err) { toast(err.message, true); }
     };
     $("btnLogsClear").onclick = async () => {
       try {
+        const clearSeqBefore = state.logsClearSeq;
+        invalidateLogQueries();
         await api("DELETE", "/api/v1/logs");
-        state.logsList = [];
+        invalidateLogQueries();
+        if (state.logsClearSeq === clearSeqBefore) {
+          state.logsList = [];
+        }
         state.logsHydrated = true;
         updateLogsOutput();
         toast(t("toast_logs_cleared"));
@@ -753,6 +1219,9 @@
   }
 
   Object.assign(W, {
+    captureMountedFormDrafts,
+    syncSettingsFormDrafts,
+    saveSettingsForm,
     renderProxyView,
     renderSchedulerView,
     renderDoctorView,

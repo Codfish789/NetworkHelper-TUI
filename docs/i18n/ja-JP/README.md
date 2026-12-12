@@ -86,6 +86,14 @@
 
 Windows PowerShell では、`$env:NETWORKHELPER_SECRET` で環境変数 `NETWORKHELPER_SECRET` を設定するか、`--secret-file` を指定してください。
 
+#### CLI 終了コード
+
+| 終了コード | 意味 |
+| :--- | :--- |
+| `0` | コマンド成功。読み取り専用のステータス照会（`nhctl ip-update status` など）は、過去の `lastError` が記録されていても `0` で終了します。 |
+| `1` | 操作・API・接続エラー（`nhctl ip-update run` の実行失敗による非空の `lastError`、ジョブ実行中の競合 `409`、Core 接続失敗、診断・ヘルスチェック異常など）。`--json` などの構造化出力はそのまま `stdout` に出力され、エラー詳細は `stderr` に書き出されます。 |
+| `2` | 不正なフラグ、想定外の引数、またはローカル設定・シークレット入力のエラー。 |
+
 ### 内蔵 WebUI
 
 デフォルトのループバック（`127.0.0.1:35567`、自動生成の一時 Bearer セッショントークン認証が有効）で内蔵 WebUI を起動します：

@@ -354,6 +354,8 @@ input, select, textarea {
   transform-origin: left center;
   animation: nh-toast-bar 3500ms linear forwards;
 }
+.toast.warn { border-color: var(--warn); }
+.toast.warn::after { background: var(--warn); }
 .toast.err { border-color: var(--danger); }
 .toast.err::after { background: var(--danger); }
 
