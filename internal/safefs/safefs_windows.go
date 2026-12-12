@@ -14,10 +14,27 @@ import (
 
 const (
 	aceTypeAccessAllowed               = 0x00
+	aceTypeAccessDenied                = 0x01
+	aceTypeSystemAudit                 = 0x02
+	aceTypeSystemAlarm                 = 0x03
 	aceTypeAccessAllowedCompound       = 0x04
 	aceTypeAccessAllowedObject         = 0x05
+	aceTypeAccessDeniedObject          = 0x06
+	aceTypeSystemAuditObject           = 0x07
+	aceTypeSystemAlarmObject           = 0x08
 	aceTypeAccessAllowedCallback       = 0x09
+	aceTypeAccessDeniedCallback        = 0x0A
 	aceTypeAccessAllowedCallbackObject = 0x0B
+	aceTypeAccessDeniedCallbackObject  = 0x0C
+	aceTypeSystemAuditCallback         = 0x0D
+	aceTypeSystemAlarmCallback         = 0x0E
+	aceTypeSystemAuditCallbackObject   = 0x0F
+	aceTypeSystemAlarmCallbackObject   = 0x10
+	aceTypeSystemMandatoryLabel        = 0x11
+	aceTypeSystemResourceAttribute     = 0x12
+	aceTypeSystemScopedPolicyID        = 0x13
+	aceTypeSystemProcessTrustLabel     = 0x14
+	aceTypeSystemAccessFilter          = 0x15
 	aceFlagInheritOnly                 = 0x08
 
 	aceObjectTypePresent          = 0x01
@@ -37,23 +54,6 @@ const (
 		windows.GENERIC_ALL
 )
 
-func isBroadUntrustedWindowsSID(sid *windows.SID) bool {
-	if sid == nil || !sid.IsValid() {
-		return true
-	}
-	switch sid.String() {
-	case "S-1-1-0", // Everyone
-		"S-1-5-7",      // Anonymous Logon
-		"S-1-5-11",     // Authenticated Users
-		"S-1-5-32-545", // BUILTIN\Users
-		"S-1-5-32-546", // BUILTIN\Guests
-		"S-1-5-32-547": // BUILTIN\Power Users
-		return true
-	default:
-		return false
-	}
-}
-
 func isAllowedPrivateOwnerSID(owner, currentUser *windows.SID) bool {
 	if owner == nil || !owner.IsValid() {
 		return false
@@ -63,6 +63,31 @@ func isAllowedPrivateOwnerSID(owner, currentUser *windows.SID) bool {
 		return true
 	}
 	return currentUser != nil && currentUser.IsValid() && owner.Equals(currentUser)
+}
+
+func isKnownNonAllowACEType(aceType byte) bool {
+	switch aceType {
+	case aceTypeAccessDenied,
+		aceTypeSystemAudit,
+		aceTypeSystemAlarm,
+		aceTypeAccessDeniedObject,
+		aceTypeSystemAuditObject,
+		aceTypeSystemAlarmObject,
+		aceTypeAccessDeniedCallback,
+		aceTypeAccessDeniedCallbackObject,
+		aceTypeSystemAuditCallback,
+		aceTypeSystemAlarmCallback,
+		aceTypeSystemAuditCallbackObject,
+		aceTypeSystemAlarmCallbackObject,
+		aceTypeSystemMandatoryLabel,
+		aceTypeSystemResourceAttribute,
+		aceTypeSystemScopedPolicyID,
+		aceTypeSystemProcessTrustLabel,
+		aceTypeSystemAccessFilter:
+		return true
+	default:
+		return false
+	}
 }
 
 func parseBoundedSID(ace []byte, sidOffset int) (*windows.SID, bool) {
@@ -80,7 +105,7 @@ func parseBoundedSID(ace []byte, sidOffset int) (*windows.SID, bool) {
 	return sid, true
 }
 
-func inspectPrivateWindowsDACL(path string, dacl *windows.ACL) error {
+func inspectPrivateWindowsDACL(path string, dacl *windows.ACL, currentUser *windows.SID) error {
 	if dacl == nil {
 		return fmt.Errorf("refusing private file %s with null DACL", path)
 	}
@@ -127,8 +152,8 @@ func inspectPrivateWindowsDACL(path string, dacl *windows.ACL) error {
 			if !ok {
 				return fmt.Errorf("malformed SID in ACE %d on %s", i, path)
 			}
-			if isBroadUntrustedWindowsSID(sid) {
-				return fmt.Errorf("refusing private file %s accessible to shared principal %s (restrict ACL to owner/SYSTEM/Administrators)", path, sid.String())
+			if !isAllowedPrivateOwnerSID(sid, currentUser) {
+				return fmt.Errorf("refusing private file %s accessible to unauthorized principal %s (restrict ACL to owner/SYSTEM/Administrators)", path, sid.String())
 			}
 
 		case aceTypeAccessAllowedObject, aceTypeAccessAllowedCallbackObject:
@@ -151,16 +176,22 @@ func inspectPrivateWindowsDACL(path string, dacl *windows.ACL) error {
 			if !ok {
 				return fmt.Errorf("malformed object ACE %d SID on %s", i, path)
 			}
-			if isBroadUntrustedWindowsSID(sid) {
-				return fmt.Errorf("refusing private file %s with object ACE accessible to shared principal %s", path, sid.String())
+			if !isAllowedPrivateOwnerSID(sid, currentUser) {
+				return fmt.Errorf("refusing private file %s with object ACE accessible to unauthorized principal %s", path, sid.String())
 			}
 
 		case aceTypeAccessAllowedCompound:
-			if len(ace) >= 8 {
-				mask := binary.LittleEndian.Uint32(ace[4:8])
-				if mask&privateFileReadWriteMask != 0 {
-					return fmt.Errorf("refusing private file %s with unsupported compound allow ACE %d", path, i)
-				}
+			if len(ace) < 8 {
+				return fmt.Errorf("truncated compound allow ACE %d on %s", i, path)
+			}
+			mask := binary.LittleEndian.Uint32(ace[4:8])
+			if mask&privateFileReadWriteMask != 0 {
+				return fmt.Errorf("refusing private file %s with unsupported compound allow ACE %d", path, i)
+			}
+
+		default:
+			if !isKnownNonAllowACEType(aceType) {
+				return fmt.Errorf("refusing private file %s with unsupported ACE %d (type 0x%02x)", path, i, aceType)
 			}
 		}
 	}
@@ -192,7 +223,20 @@ func checkOpenPrivateFile(f *os.File, path string) error {
 	if err != nil {
 		return fmt.Errorf("read DACL for private file %s: %w", path, err)
 	}
-	return inspectPrivateWindowsDACL(path, dacl)
+	return inspectPrivateWindowsDACL(path, dacl, tu.User.Sid)
+}
+
+func currentUserPrivateSD() (*windows.SECURITY_DESCRIPTOR, error) {
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return nil, fmt.Errorf("query current process user SID: %w", err)
+	}
+	sddl := fmt.Sprintf("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;%s)", tu.User.Sid.String())
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return nil, fmt.Errorf("parse private file SDDL: %w", err)
+	}
+	return sd, nil
 }
 
 func verifyRegularDiskHandle(h windows.Handle, path string) error {
@@ -242,16 +286,29 @@ func OpenRegularFileNoFollow(path string) (*os.File, error) {
 }
 
 // OpenAppendRegularNoFollow creates or opens a regular file for appending without following symlinks or reparse points.
-func OpenAppendRegularNoFollow(path string, _ os.FileMode) (*os.File, error) {
+// When perm grants no group/other bits (perm&0o077 == 0), newly created files receive a protected
+// SYSTEM/Administrators/current-user-only Windows security descriptor.
+func OpenAppendRegularNoFollow(path string, perm os.FileMode) (*os.File, error) {
 	ptr, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
+	}
+	var sa *windows.SecurityAttributes
+	if perm&0o077 == 0 {
+		sd, serr := currentUserPrivateSD()
+		if serr != nil {
+			return nil, fmt.Errorf("build private append ACL for %s: %w", path, serr)
+		}
+		sa = &windows.SecurityAttributes{
+			Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+			SecurityDescriptor: sd,
+		}
 	}
 	h, err := windows.CreateFile(
 		ptr,
 		windows.FILE_APPEND_DATA|windows.SYNCHRONIZE,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
-		nil,
+		sa,
 		windows.OPEN_ALWAYS,
 		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
 		0,

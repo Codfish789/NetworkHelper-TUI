@@ -37,26 +37,34 @@ var embeddedStatic embed.FS
 const (
 	webUICSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
 
-	sseTicketTTL               = 30 * time.Second
-	maxSSETickets              = 64
-	maxTotalSSEStreams         = 16
-	maxPerIPSSEStreams         = 4
-	sseWriteDeadline           = 10 * time.Second
-	maxProxyBodyBytes          = 8 << 20
-	maxConfigBytes             = 64 * 1024
-	maxTLSPEMBytes             = 1 * 1024 * 1024
-	patchDeadline              = 15 * time.Second
-	defaultBodyDeadline        = 30 * time.Second
-	idleHTTPTimeout            = 60 * time.Second
-	defaultUpdateCheckCacheTTL = 60 * time.Second
+	sseTicketTTL                 = 30 * time.Second
+	maxSSETickets                = 64
+	maxTotalSSEStreams           = 16
+	maxPerIPSSEStreams           = 4
+	sseWriteDeadline             = 10 * time.Second
+	defaultResponseWriteDeadline = 15 * time.Second
+	maxProxyBodyBytes            = 8 << 20
+	maxConfigBytes               = 64 * 1024
+	maxTLSPEMBytes               = 1 * 1024 * 1024
+	patchDeadline                = 15 * time.Second
+	defaultBodyDeadline          = 30 * time.Second
+	idleHTTPTimeout              = 60 * time.Second
+	defaultUpdateCheckCacheTTL   = 60 * time.Second
+	defaultUpdateRefreshCooldown = 10 * time.Second
 )
 
 var errSSETicketLimit = errors.New("too many pending SSE tickets")
 
 type proxyClientCtxKey struct{}
 
+type updateCheckFlight struct {
+	done chan struct{}
+	res  updater.CheckResult
+	err  error
+}
+
 // Options configures the built-in WebUI server.
-// By default, Listen is 127.0.0.1:35567, AllowLAN is false, and RequireAuth is false.
+// DefaultConfig() uses Listen 127.0.0.1:35567, AllowLAN false, and RequireAuth true.
 type Options struct {
 	Listen             string
 	AllowLAN           bool
@@ -114,8 +122,10 @@ type Server struct {
 	proxyBodyReadTimeout time.Duration
 	proxyMaxBodyBytes    int64
 	sseWriteTimeout      time.Duration
+	responseWriteTimeout time.Duration
 	httpSrv              *http.Server
 	ln                   net.Listener
+	baseCtx              context.Context
 	baseCancel           context.CancelFunc
 	doneCh               chan struct{}
 	serveErr             error
@@ -131,11 +141,13 @@ type Server struct {
 	tickets     map[string]time.Time
 	authLimiter *authRateLimiter
 
-	warnOut        io.Writer
-	updateMu       sync.Mutex
-	updateCacheRes *updater.CheckResult
-	updateCacheAt  time.Time
-	updateCacheTTL time.Duration
+	warnOut               io.Writer
+	updateMu              sync.Mutex
+	updateCacheRes        *updater.CheckResult
+	updateCacheAt         time.Time
+	updateCacheTTL        time.Duration
+	updateRefreshCooldown time.Duration
+	updateInflight        *updateCheckFlight
 }
 
 // NewServer creates a stopped built-in WebUI server.
@@ -158,20 +170,22 @@ func NewServer(opts Options) *Server {
 		}
 	}
 	return &Server{
-		savedCfg:             savedCfg,
-		overrideCfg:          overrideCfg,
-		configPath:           strings.TrimSpace(opts.ConfigPath),
-		cli:                  opts.Client,
-		cliProvider:          opts.ClientProvider,
-		onCoreUnauth:         opts.OnCoreUnauthorized,
-		proxyBodyReadTimeout: defaultBodyDeadline,
-		proxyMaxBodyBytes:    maxProxyBodyBytes,
-		sseWriteTimeout:      sseWriteDeadline,
-		newConns:             make(map[net.Conn]struct{}),
-		ssePerIP:             make(map[string]int),
-		tickets:              make(map[string]time.Time),
-		authLimiter:          newAuthRateLimiter(),
-		updateCacheTTL:       defaultUpdateCheckCacheTTL,
+		savedCfg:              savedCfg,
+		overrideCfg:           overrideCfg,
+		configPath:            strings.TrimSpace(opts.ConfigPath),
+		cli:                   opts.Client,
+		cliProvider:           opts.ClientProvider,
+		onCoreUnauth:          opts.OnCoreUnauthorized,
+		proxyBodyReadTimeout:  defaultBodyDeadline,
+		proxyMaxBodyBytes:     maxProxyBodyBytes,
+		sseWriteTimeout:       sseWriteDeadline,
+		responseWriteTimeout:  defaultResponseWriteDeadline,
+		newConns:              make(map[net.Conn]struct{}),
+		ssePerIP:              make(map[string]int),
+		tickets:               make(map[string]time.Time),
+		authLimiter:           newAuthRateLimiter(),
+		updateCacheTTL:        defaultUpdateCheckCacheTTL,
+		updateRefreshCooldown: defaultUpdateRefreshCooldown,
 	}
 }
 
@@ -273,6 +287,13 @@ func (s *Server) sseWriteDeadlineDuration() time.Duration {
 	return sseWriteDeadline
 }
 
+func (s *Server) responseWriteDeadlineDuration() time.Duration {
+	if s.responseWriteTimeout > 0 {
+		return s.responseWriteTimeout
+	}
+	return defaultResponseWriteDeadline
+}
+
 func (s *Server) acquireSSESlot(remoteAddr string) (func(), bool) {
 	key, _ := authRateLimitKey(remoteAddr)
 	s.sseMu.Lock()
@@ -369,6 +390,13 @@ func (s *Server) Start() (string, error) {
 			)
 		}
 	}
+	if !cfg.RequireAuth && (s.cli != nil || s.cliProvider != nil) {
+		_, _ = fmt.Fprintf(
+			s.warnWriter(),
+			"WARNING: WebUI token authentication is disabled (requireAuth=false) while proxying to NetworkHelper-Core on %s; local processes can invoke Core Control API without a WebUI token. Enable requireAuth=true (default) or remove --webui-auth=false.\n",
+			cfg.Listen,
+		)
+	}
 
 	handler, err := s.buildHandler(cfg, token)
 	if err != nil {
@@ -411,6 +439,7 @@ func (s *Server) Start() (string, error) {
 	doneCh := make(chan struct{})
 	s.ln = ln
 	s.httpSrv = hs
+	s.baseCtx = baseCtx
 	s.baseCancel = baseCancel
 	s.activeCfg = cfg
 	s.sessionToken = token
@@ -453,6 +482,7 @@ func (s *Server) Stop() error {
 	s.running = false
 	s.url = ""
 	s.sessionToken = ""
+	s.baseCtx = nil
 	s.baseCancel = nil
 	s.httpSrv = nil
 	s.mu.Unlock()
@@ -596,15 +626,13 @@ func newCoreReverseProxy(onCoreUnauth func()) *httputil.ReverseProxy {
 				"Forwarded",
 				"X-Real-IP",
 				"Upgrade",
+				"Connection",
 				"Sec-Fetch-Site",
 				"Sec-Fetch-Mode",
 				"Sec-Fetch-Dest",
 				"Sec-Fetch-User",
 			} {
 				pr.Out.Header.Del(hdr)
-			}
-			if connHdr := pr.Out.Header.Get("Connection"); strings.Contains(strings.ToLower(connHdr), "upgrade") {
-				pr.Out.Header.Del("Connection")
 			}
 
 			if coreSecret := cli.Secret(); coreSecret != "" {
@@ -617,7 +645,8 @@ func newCoreReverseProxy(onCoreUnauth func()) *httputil.ReverseProxy {
 			}
 		},
 		ModifyResponse: func(resp *http.Response) error {
-			// Prevent duplicating security and cache headers already enforced by the WebUI wrapper.
+			// Prevent duplicating security and cache headers already enforced by the WebUI wrapper,
+			// and strip upstream CORS / cookie headers so Core cannot widen WebUI browser privileges.
 			for _, hdr := range []string{
 				"Content-Security-Policy",
 				"X-Content-Type-Options",
@@ -625,6 +654,9 @@ func newCoreReverseProxy(onCoreUnauth func()) *httputil.ReverseProxy {
 				"Referrer-Policy",
 				"Cache-Control",
 				"Pragma",
+				"Access-Control-Allow-Origin",
+				"Access-Control-Allow-Credentials",
+				"Set-Cookie",
 			} {
 				resp.Header.Del(hdr)
 			}
@@ -660,8 +692,13 @@ func newCoreReverseProxy(onCoreUnauth func()) *httputil.ReverseProxy {
 
 func hasUnsafeAPIPath(r *http.Request) bool {
 	p := r.URL.Path
-	if strings.Contains(p, `\`) {
+	if strings.Contains(p, `\`) || strings.Contains(p, "//") {
 		return true
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x20 || p[i] == 0x7f {
+			return true
+		}
 	}
 	for _, seg := range strings.Split(p, "/") {
 		if seg == ".." || seg == "." {
@@ -673,10 +710,50 @@ func hasUnsafeAPIPath(r *http.Request) bool {
 		return true
 	}
 	cleaned := path.Clean(p)
+	if cleaned != p {
+		return true
+	}
 	if !strings.HasPrefix(cleaned, "/api/v1/") && cleaned != "/api/v1" {
 		return true
 	}
 	return false
+}
+
+func shouldCloseOnReject(code int) bool {
+	switch code {
+	case http.StatusBadRequest,
+		http.StatusUnauthorized,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusMethodNotAllowed,
+		http.StatusRequestEntityTooLarge,
+		http.StatusTooManyRequests:
+		return true
+	default:
+		return false
+	}
+}
+
+type earlyCloseOnRejectWriter struct {
+	http.ResponseWriter
+	hasBody bool
+}
+
+func (w *earlyCloseOnRejectWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *earlyCloseOnRejectWriter) WriteHeader(code int) {
+	if w.hasBody && shouldCloseOnReject(code) {
+		w.Header().Set("Connection", "close")
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *earlyCloseOnRejectWriter) Flush() {
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
 }
 
 type headerTrackResponseWriter struct {
@@ -733,7 +810,26 @@ func (s *Server) buildHandler(activeCfg Config, sessionToken string) (http.Handl
 	coreProxy := newCoreReverseProxy(s.onCoreUnauth)
 
 	return withPanicRecovery(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		setSecurityHeaders(w)
+		rc := http.NewResponseController(w)
+		// Clear any lingering write deadline from a previous request on a keep-alive connection.
+		_ = rc.SetWriteDeadline(time.Time{})
+		// Bound body reads immediately before auth/CSRF/routing checks to defeat unauthenticated slow-POST Slowloris.
+		if r.ContentLength != 0 {
+			_ = rc.SetReadDeadline(time.Now().Add(s.bodyReadTimeout()))
+		}
+
+		baseWriter := &earlyCloseOnRejectWriter{
+			ResponseWriter: w,
+			hasBody:        r.ContentLength != 0,
+		}
+		boundedWriter := &writeDeadlineResponseWriter{
+			ResponseWriter: baseWriter,
+			rc:             rc,
+			timeout:        s.responseWriteDeadlineDuration(),
+			keepDeadline:   true,
+		}
+
+		setSecurityHeaders(boundedWriter)
 
 		// DNS rebinding guard: when LAN binding is disabled (default), reject empty or non-loopback Host headers.
 		if !activeCfg.AllowLAN {
@@ -742,80 +838,92 @@ func (s *Server) buildHandler(activeCfg Config, sessionToken string) (http.Handl
 				host = h
 			}
 			if host == "" || !isLoopback(host) {
-				http.Error(w, "forbidden host", http.StatusForbidden)
+				http.Error(boundedWriter, "forbidden host", http.StatusForbidden)
 				return
 			}
 		}
 
-		// Built-in WebUI control endpoints (/webui/config, /webui/sse-ticket)
+		// Built-in WebUI control endpoints (/webui/config, /webui/sse-ticket, /webui/update/check)
 		if strings.HasPrefix(r.URL.Path, "/webui/") {
-			setNoStoreHeaders(w)
+			setNoStoreHeaders(boundedWriter)
 			if !sameHostOrigin(r) {
-				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_ORIGIN", "cross-origin request rejected")
+				writeJSONError(boundedWriter, http.StatusForbidden, "FORBIDDEN_ORIGIN", "cross-origin request rejected")
 				return
 			}
 			if !safeFetchSite(r) {
-				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_FETCH_SITE", "cross-site fetch rejected")
+				writeJSONError(boundedWriter, http.StatusForbidden, "FORBIDDEN_FETCH_SITE", "cross-site fetch rejected")
 				return
 			}
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
 				if r.Header.Get("X-NH-Control") != "1" {
-					writeJSONError(w, http.StatusForbidden, "MISSING_HEADER", "missing X-NH-Control header")
+					writeJSONError(boundedWriter, http.StatusForbidden, "MISSING_HEADER", "missing X-NH-Control header")
 					return
 				}
 			}
 			switch r.URL.Path {
 			case "/webui/config":
-				s.handleWebUIConfig(w, r, activeCfg.RequireAuth, sessionToken)
+				s.handleWebUIConfig(boundedWriter, r, activeCfg.RequireAuth, sessionToken)
 				return
 			case "/webui/sse-ticket":
-				s.handleSSETicket(w, r, activeCfg.RequireAuth, sessionToken)
+				s.handleSSETicket(boundedWriter, r, activeCfg.RequireAuth, sessionToken)
 				return
 			case "/webui/update/check":
-				s.handleWebUIUpdateCheck(w, r, activeCfg.RequireAuth, sessionToken)
+				s.handleWebUIUpdateCheck(boundedWriter, r, activeCfg.RequireAuth, sessionToken)
 				return
 			default:
-				writeJSONError(w, http.StatusNotFound, "NOT_FOUND", "unknown WebUI endpoint")
+				writeJSONError(boundedWriter, http.StatusNotFound, "NOT_FOUND", "unknown WebUI endpoint")
 				return
 			}
 		}
 
 		// Proxy Control API v1 requests to the currently active NetworkHelper-Core client.
 		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
-			setNoStoreHeaders(w)
+			setNoStoreHeaders(boundedWriter)
 			if hasUnsafeAPIPath(r) {
-				writeJSONError(w, http.StatusBadRequest, "INVALID_PATH", "non-canonical or traversal API path rejected")
+				writeJSONError(boundedWriter, http.StatusBadRequest, "INVALID_PATH", "non-canonical or traversal API path rejected")
 				return
 			}
 			if !sameHostOrigin(r) {
-				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_ORIGIN", "cross-origin request rejected")
+				writeJSONError(boundedWriter, http.StatusForbidden, "FORBIDDEN_ORIGIN", "cross-origin request rejected")
 				return
 			}
 			if !safeFetchSite(r) {
-				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_FETCH_SITE", "cross-site fetch rejected")
+				writeJSONError(boundedWriter, http.StatusForbidden, "FORBIDDEN_FETCH_SITE", "cross-site fetch rejected")
 				return
 			}
 			if r.Method != http.MethodGet && r.Method != http.MethodHead {
 				if r.Header.Get("X-NH-Control") != "1" {
-					writeJSONError(w, http.StatusForbidden, "MISSING_HEADER", "missing X-NH-Control header")
+					writeJSONError(boundedWriter, http.StatusForbidden, "MISSING_HEADER", "missing X-NH-Control header")
 					return
 				}
 			}
-			if activeCfg.RequireAuth && !s.authorizeProtectedRequest(w, r, sessionToken, true) {
+			if activeCfg.RequireAuth && !s.authorizeProtectedRequest(boundedWriter, r, sessionToken, true) {
 				return
 			}
-			s.proxyToCore(coreProxy, w, r)
+			s.proxyToCore(coreProxy, baseWriter, boundedWriter, r)
 			return
 		}
 
-		// Serve embedded SPA static assets.
-		fileSrv.ServeHTTP(w, r)
+		// Serve embedded SPA static assets strictly for GET and HEAD.
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			boundedWriter.Header().Set("Allow", "GET, HEAD")
+			boundedWriter.Header().Set("Connection", "close")
+			writeJSONError(boundedWriter, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "static assets only allow GET and HEAD")
+			return
+		}
+		if r.ContentLength != 0 {
+			boundedWriter.Header().Set("Connection", "close")
+		}
+		fileSrv.ServeHTTP(boundedWriter, r)
 	})), nil
 }
 
 func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requireAuth bool, sessionToken string) {
 	switch r.Method {
 	case http.MethodGet:
+		if r.ContentLength != 0 {
+			w.Header().Set("Connection", "close")
+		}
 		if requireAuth {
 			if strings.TrimSpace(r.Header.Get("Authorization")) == "" {
 				// Minimal unauthenticated discovery response so SPA knows to prompt for token
@@ -861,7 +969,6 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 		}
 		rc := http.NewResponseController(w)
 		_ = rc.SetReadDeadline(time.Now().Add(patchDeadline))
-		defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 		r.Body = http.MaxBytesReader(w, r.Body, maxConfigBytes)
 
 		var patch configPatchRequest
@@ -881,6 +988,7 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 			writeJSONError(w, http.StatusBadRequest, "INVALID_JSON", "unexpected trailing data in JSON payload")
 			return
 		}
+		_ = rc.SetReadDeadline(time.Time{})
 
 		// Serialize read-modify-validate-save-assign to eliminate lost updates on concurrent PATCH requests.
 		s.cfgMu.Lock()
@@ -891,10 +999,10 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 		configPath := s.configPath
 		s.mu.Unlock()
 
-		// When running in default local unauthenticated mode (or under a temporary CLI no-auth override),
-		// prevent unauthenticated HTTP callers from enabling LAN exposure, rebinding a LAN-configured listener,
-		// downgrading persisted requireAuth, setting/modifying TLS paths, or injecting/clearing/probing tokens
-		// when authentication is already enabled or a static token is persisted.
+		// When running in unauthenticated loopback mode (e.g. explicit requireAuth=false or temporary
+		// --webui-auth=false override), forbid unauthenticated HTTP callers from enabling LAN exposure,
+		// rebinding a LAN-configured listener, downgrading persisted requireAuth, modifying TLS paths,
+		// or setting/replacing/clearing any static authentication token.
 		if !requireAuth {
 			if patch.AllowLAN != nil && *patch.AllowLAN {
 				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "enabling LAN binding requires enabling token authentication first or configuring via CLI/TUI/webui.json")
@@ -913,18 +1021,16 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "modifying TLS file paths requires token authentication or configuring via CLI/TUI/webui.json")
 				return
 			}
-			if next.RequireAuth || next.Token != "" {
-				if patch.ClearToken {
-					writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "clearing authentication token requires token authentication or configuring via CLI/TUI/webui.json")
-					return
-				}
-				if patch.Token != nil {
-					// Reject unconditionally (using constant-time check) so an unauthenticated caller
-					// cannot inject a static token into an ephemeral-auth config or probe an existing token.
-					_ = subtle.ConstantTimeCompare([]byte(strings.TrimSpace(*patch.Token)), []byte(next.Token))
-					writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "setting or replacing authentication token requires token authentication or configuring via CLI/TUI/webui.json")
-					return
-				}
+			if patch.ClearToken {
+				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "clearing authentication token requires token authentication or configuring via CLI/TUI/webui.json")
+				return
+			}
+			if patch.Token != nil {
+				// Reject unconditionally (using constant-time compare) so an unauthenticated caller
+				// can neither plant a static token nor probe an existing token.
+				_ = subtle.ConstantTimeCompare([]byte(strings.TrimSpace(*patch.Token)), []byte(next.Token))
+				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "setting or replacing authentication token requires token authentication or configuring via CLI/TUI/webui.json")
+				return
 			}
 		}
 
@@ -1009,6 +1115,9 @@ func (s *Server) handleWebUIUpdateCheck(w http.ResponseWriter, r *http.Request, 
 	if requireAuth && !s.authorizeProtectedRequest(w, r, sessionToken, false) {
 		return
 	}
+	if r.ContentLength != 0 {
+		w.Header().Set("Connection", "close")
+	}
 
 	refreshParam := strings.TrimSpace(r.URL.Query().Get("refresh"))
 	forceRefresh := refreshParam == "1" || strings.EqualFold(refreshParam, "true")
@@ -1016,43 +1125,81 @@ func (s *Server) handleWebUIUpdateCheck(w http.ResponseWriter, r *http.Request, 
 	if ttl <= 0 {
 		ttl = defaultUpdateCheckCacheTTL
 	}
-	if !forceRefresh {
-		s.updateMu.Lock()
-		if s.updateCacheRes != nil && time.Since(s.updateCacheAt) < ttl {
+	cooldown := s.updateRefreshCooldown
+
+	var (
+		flight *updateCheckFlight
+		leader bool
+	)
+	s.updateMu.Lock()
+	if s.updateCacheRes != nil {
+		age := time.Since(s.updateCacheAt)
+		if (!forceRefresh && age < ttl) || (forceRefresh && cooldown > 0 && age < cooldown) {
 			cached := *s.updateCacheRes
 			s.updateMu.Unlock()
 			writeJSON(w, http.StatusOK, cached)
 			return
 		}
-		s.updateMu.Unlock()
 	}
+	if s.updateInflight != nil {
+		flight = s.updateInflight
+	} else {
+		flight = &updateCheckFlight{done: make(chan struct{})}
+		s.updateInflight = flight
+		leader = true
+	}
+	s.updateMu.Unlock()
 
-	checkCtx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-
-	fn := s.updateCheckFn
-	if fn == nil {
-		fn = func(c context.Context) (updater.CheckResult, error) {
-			return updater.CheckLatest(c, buildinfo.Version)
+	if leader {
+		s.mu.Lock()
+		parentCtx := s.baseCtx
+		s.mu.Unlock()
+		if parentCtx == nil {
+			parentCtx = context.Background()
 		}
+		fn := s.updateCheckFn
+		if fn == nil {
+			fn = func(c context.Context) (updater.CheckResult, error) {
+				return updater.CheckLatest(c, buildinfo.Version)
+			}
+		}
+		go func() {
+			checkCtx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
+			res, err := fn(checkCtx)
+			cancel()
+
+			s.updateMu.Lock()
+			if err == nil {
+				resCopy := res
+				s.updateCacheRes = &resCopy
+				s.updateCacheAt = time.Now()
+			}
+			flight.res = res
+			flight.err = err
+			if s.updateInflight == flight {
+				s.updateInflight = nil
+			}
+			close(flight.done)
+			s.updateMu.Unlock()
+		}()
 	}
-	res, err := fn(checkCtx)
-	if err != nil {
+
+	select {
+	case <-flight.done:
+	case <-r.Context().Done():
+		writeJSONError(w, http.StatusBadGateway, "UPDATE_CHECK_FAILED", "update check timed out; retry later")
+		return
+	}
+
+	if flight.err != nil {
 		msg := "failed to check for updates; verify network connectivity and retry later"
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		if errors.Is(flight.err, context.DeadlineExceeded) || errors.Is(flight.err, context.Canceled) {
 			msg = "update check timed out; retry later"
 		}
 		writeJSONError(w, http.StatusBadGateway, "UPDATE_CHECK_FAILED", msg)
 		return
 	}
-
-	resCopy := res
-	s.updateMu.Lock()
-	s.updateCacheRes = &resCopy
-	s.updateCacheAt = time.Now()
-	s.updateMu.Unlock()
-
-	writeJSON(w, http.StatusOK, res)
+	writeJSON(w, http.StatusOK, flight.res)
 }
 
 func (s *Server) authorizeProtectedRequest(w http.ResponseWriter, r *http.Request, expected string, allowSSETicket bool) bool {
@@ -1111,18 +1258,26 @@ func (d *deadlineClearingReadCloser) Close() error {
 
 type writeDeadlineResponseWriter struct {
 	http.ResponseWriter
-	rc      *http.ResponseController
-	timeout time.Duration
+	rc           *http.ResponseController
+	timeout      time.Duration
+	keepDeadline bool
 }
 
 func (w *writeDeadlineResponseWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
+func (w *writeDeadlineResponseWriter) WriteHeader(code int) {
+	if w.keepDeadline {
+		_ = w.rc.SetWriteDeadline(time.Now().Add(w.timeout))
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
 func (w *writeDeadlineResponseWriter) Write(p []byte) (int, error) {
 	_ = w.rc.SetWriteDeadline(time.Now().Add(w.timeout))
 	n, err := w.ResponseWriter.Write(p)
-	if err == nil {
+	if err == nil && !w.keepDeadline {
 		_ = w.rc.SetWriteDeadline(time.Time{})
 	}
 	return n, err
@@ -1131,56 +1286,58 @@ func (w *writeDeadlineResponseWriter) Write(p []byte) (int, error) {
 func (w *writeDeadlineResponseWriter) Flush() {
 	_ = w.rc.SetWriteDeadline(time.Now().Add(w.timeout))
 	_ = w.rc.Flush()
-	_ = w.rc.SetWriteDeadline(time.Time{})
+	if !w.keepDeadline {
+		_ = w.rc.SetWriteDeadline(time.Time{})
+	}
 }
 
-func (s *Server) proxyToCore(rp *httputil.ReverseProxy, w http.ResponseWriter, r *http.Request) {
+func (s *Server) proxyToCore(rp *httputil.ReverseProxy, baseWriter, boundedWriter http.ResponseWriter, r *http.Request) {
 	cli := s.currentClient()
 	if cli == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "CORE_UNAVAILABLE", "NetworkHelper-Core client is not configured")
+		writeJSONError(boundedWriter, http.StatusServiceUnavailable, "CORE_UNAVAILABLE", "NetworkHelper-Core client is not configured")
 		return
 	}
 	if err := cli.Err(); err != nil {
-		writeJSONError(w, http.StatusBadGateway, "BAD_CORE_URL", err.Error())
+		writeJSONError(boundedWriter, http.StatusBadGateway, "BAD_CORE_URL", err.Error())
 		return
 	}
 	if _, err := url.Parse(cli.BaseURL()); err != nil {
-		writeJSONError(w, http.StatusBadGateway, "BAD_CORE_URL", "invalid NetworkHelper-Core endpoint URL")
+		writeJSONError(boundedWriter, http.StatusBadGateway, "BAD_CORE_URL", "invalid NetworkHelper-Core endpoint URL")
 		return
 	}
 	maxBody := s.maxProxyBody()
 	if r.ContentLength > maxBody {
-		writeJSONError(w, http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "request body exceeds maximum size")
+		writeJSONError(boundedWriter, http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "request body exceeds maximum size")
 		return
 	}
 	if r.Body != nil && r.Body != http.NoBody {
-		r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+		r.Body = http.MaxBytesReader(boundedWriter, r.Body, maxBody)
 	}
 	isSSEStream := r.URL.Path == "/api/v1/events" && r.Method == http.MethodGet
+	outWriter := boundedWriter
 	if isSSEStream {
 		release, ok := s.acquireSSESlot(r.RemoteAddr)
 		if !ok {
-			w.Header().Set("Retry-After", "5")
-			writeJSONError(w, http.StatusTooManyRequests, "RATE_LIMITED", "too many concurrent SSE streams")
+			boundedWriter.Header().Set("Retry-After", "5")
+			writeJSONError(boundedWriter, http.StatusTooManyRequests, "RATE_LIMITED", "too many concurrent SSE streams")
 			return
 		}
 		defer release()
-		rc := http.NewResponseController(w)
+		rc := http.NewResponseController(baseWriter)
 		defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
-		w = &writeDeadlineResponseWriter{
-			ResponseWriter: w,
+		outWriter = &writeDeadlineResponseWriter{
+			ResponseWriter: baseWriter,
 			rc:             rc,
 			timeout:        s.sseWriteDeadlineDuration(),
 		}
 	} else {
-		rc := http.NewResponseController(w)
+		rc := http.NewResponseController(baseWriter)
 		var clearOnce sync.Once
 		clearDeadline := func() {
 			clearOnce.Do(func() {
 				_ = rc.SetReadDeadline(time.Time{})
 			})
 		}
-		defer clearDeadline()
 		if r.Body != nil && r.Body != http.NoBody && r.ContentLength != 0 {
 			_ = rc.SetReadDeadline(time.Now().Add(s.bodyReadTimeout()))
 			r.Body = &deadlineClearingReadCloser{
@@ -1192,7 +1349,7 @@ func (s *Server) proxyToCore(rp *httputil.ReverseProxy, w http.ResponseWriter, r
 		}
 	}
 	ctx := context.WithValue(r.Context(), proxyClientCtxKey{}, cli)
-	rp.ServeHTTP(w, r.WithContext(ctx))
+	rp.ServeHTTP(outWriter, r.WithContext(ctx))
 }
 
 func setSecurityHeaders(w http.ResponseWriter) {

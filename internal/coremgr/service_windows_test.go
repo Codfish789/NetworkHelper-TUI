@@ -166,6 +166,9 @@ func TestInspectWindowsDACLChecksCallbackAllowACEs(t *testing.T) {
 func TestVerifyAndHardenServiceDataDirRejectsUnsafeAndReparse(t *testing.T) {
 	// 1. User-writable TempDir must be rejected by ancestor ACL verification.
 	tmp := t.TempDir()
+	if lp, err := windowsGetLongPathName(tmp); err == nil && strings.TrimSpace(lp) != "" {
+		tmp = lp
+	}
 	if err := verifyAndHardenServiceDataDir(filepath.Join(tmp, "core")); err == nil {
 		t.Fatalf("expected user-writable temp dataDir to be rejected")
 	}
@@ -397,5 +400,216 @@ func TestValidateWindowsServiceDataDirRejectsRootsAndSharedOSDirs(t *testing.T) 
 		if err := validateWindowsServiceDataDirPath(good); err != nil {
 			t.Errorf("expected dedicated subdirectory %q to pass validateWindowsServiceDataDirPath, got: %v", good, err)
 		}
+	}
+}
+
+func TestHardeningWindowsDataDirSquattingExclusiveHandlesShortPathIPCAndElevatedStart(t *testing.T) {
+	// 1. isServiceDataDirOwnerSID allows only SYSTEM (S-1-5-18) and Administrators (S-1-5-32-544).
+	for _, tc := range []struct {
+		sid  string
+		want bool
+	}{
+		{"S-1-5-18", true},
+		{"S-1-5-32-544", true},
+		{"S-1-5-32-545", false},
+		{"S-1-5-21-123456789-123456789-123456789-1001", false},
+	} {
+		s, err := windows.StringToSid(tc.sid)
+		if err != nil {
+			t.Fatalf("StringToSid(%s): %v", tc.sid, err)
+		}
+		if got := isServiceDataDirOwnerSID(s); got != tc.want {
+			t.Errorf("isServiceDataDirOwnerSID(%s) = %v, want %v", tc.sid, got, tc.want)
+		}
+	}
+	if isServiceDataDirOwnerSID(nil) {
+		t.Errorf("isServiceDataDirOwnerSID(nil) = true, want false")
+	}
+
+	tmp := t.TempDir()
+	if lp, err := windowsGetLongPathName(tmp); err == nil && strings.TrimSpace(lp) != "" {
+		tmp = lp
+	}
+
+	// 2. Pre-existing non-privileged non-empty directory & file MUST be refused,
+	//    while empty non-privileged directory requires exclusive handle (dwShareMode = 0).
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatalf("GetTokenUser: %v", err)
+	}
+	if !isServiceDataDirOwnerSID(tu.User.Sid) {
+		nonEmptyDir := filepath.Join(tmp, "squatted-nonempty")
+		if err := os.Mkdir(nonEmptyDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		childFile := filepath.Join(nonEmptyDir, "attacker.yaml")
+		if err := os.WriteFile(childFile, []byte("evil: true\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Ensure explicit owner is current user SID (even when CI runner is elevated as Administrators).
+		_ = windows.SetNamedSecurityInfo(nonEmptyDir, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, tu.User.Sid, nil, nil, nil)
+		_ = windows.SetNamedSecurityInfo(childFile, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, tu.User.Sid, nil, nil, nil)
+
+		if _, err := inspectPreExistingWindowsDir(nonEmptyDir); err == nil || !errors.Is(err, errRefusedWindowsObject) {
+			t.Fatalf("expected non-privileged non-empty directory to be refused with errRefusedWindowsObject, got: %v", err)
+		}
+		exclMap := map[string]bool{}
+		if err := inspectPreExistingWindowsTree(nonEmptyDir, exclMap, 0); err == nil || !errors.Is(err, errRefusedWindowsObject) {
+			t.Fatalf("expected non-privileged pre-existing file inside tree to be refused with errRefusedWindowsObject, got: %v", err)
+		}
+
+		emptyDir := filepath.Join(tmp, "squatted-empty")
+		if err := os.Mkdir(emptyDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_ = windows.SetNamedSecurityInfo(emptyDir, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, tu.User.Sid, nil, nil, nil)
+
+		// While another handle is open on emptyDir, exclusive reclaim MUST fail closed.
+		dirPtr, err := windows.UTF16PtrFromString(emptyDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		heldDirH, err := windows.CreateFile(
+			dirPtr,
+			windows.FILE_LIST_DIRECTORY,
+			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+			nil,
+			windows.OPEN_EXISTING,
+			windows.FILE_FLAG_BACKUP_SEMANTICS,
+			0,
+		)
+		if err != nil {
+			t.Fatalf("open held dir handle: %v", err)
+		}
+		if _, err := inspectPreExistingWindowsDir(emptyDir); err == nil || !errors.Is(err, errRefusedWindowsObject) {
+			_ = windows.CloseHandle(heldDirH)
+			t.Fatalf("expected empty non-privileged dir with held handle to fail closed, got: %v", err)
+		}
+		_ = windows.CloseHandle(heldDirH)
+
+		// Once handle is closed, empty non-privileged dir is eligible for exclusive reclaim.
+		needsExcl, err := inspectPreExistingWindowsDir(emptyDir)
+		if err != nil || !needsExcl {
+			t.Fatalf("expected closed empty non-privileged dir to report needsExclusiveReclaim=true, got (%v, %v)", needsExcl, err)
+		}
+	}
+
+	// 3. Open external write handle on a file MUST cause ERROR_SHARING_VIOLATION
+	//    in openNoReparseFileHandleInfo and fail closed in hardenWindowsFile / inspectPreExistingWindowsTree.
+	heldFile := filepath.Join(tmp, "held-writer.yaml")
+	if err := os.WriteFile(heldFile, []byte("initial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	filePtr, err := windows.UTF16PtrFromString(heldFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	heldH, err := windows.CreateFile(
+		filePtr,
+		windows.GENERIC_WRITE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		t.Fatalf("open held write handle: %v", err)
+	}
+	if h, _, oerr := openNoReparseFileHandleInfo(heldFile, windows.READ_CONTROL); oerr == nil {
+		_ = windows.CloseHandle(h)
+		_ = windows.CloseHandle(heldH)
+		t.Fatalf("expected openNoReparseFileHandleInfo to fail while another process holds an open write handle")
+	} else if !errors.Is(oerr, windows.ERROR_SHARING_VIOLATION) {
+		_ = windows.CloseHandle(heldH)
+		t.Fatalf("expected ERROR_SHARING_VIOLATION for held write handle, got: %v", oerr)
+	}
+	adminSID, _ := windows.StringToSid("S-1-5-32-544")
+	fileSD, _ := windows.SecurityDescriptorFromString(windowsServiceFileSDDL)
+	fileDACL, _, _ := fileSD.DACL()
+	if herr := hardenWindowsFile(heldFile, adminSID, fileDACL); herr == nil || !errors.Is(herr, errRefusedWindowsObject) {
+		_ = windows.CloseHandle(heldH)
+		t.Fatalf("expected hardenWindowsFile to fail fast with errRefusedWindowsObject on open write handle, got: %v", herr)
+	}
+	_ = windows.CloseHandle(heldH)
+	if h, _, oerr := openNoReparseFileHandleInfo(heldFile, windows.READ_CONTROL); oerr != nil {
+		t.Fatalf("expected openNoReparseFileHandleInfo to succeed after write handle closed, got: %v", oerr)
+	} else {
+		_ = windows.CloseHandle(h)
+	}
+
+	// 4. Windows 8.3 short-name path expansion and rejection (ProgramData & short-name bypass).
+	if pd := windowsProgramDataDir(); pd == "" || !filepath.IsAbs(pd) {
+		t.Fatalf("expected absolute windowsProgramDataDir, got %q", pd)
+	}
+	for _, probeLong := range []string{`C:\Program Files`, windowsProgramDataDir()} {
+		src, err := windows.UTF16PtrFromString(probeLong)
+		if err != nil {
+			continue
+		}
+		buf := make([]uint16, 260)
+		if n, err := windows.GetShortPathName(src, &buf[0], uint32(len(buf))); err == nil && n > 0 && int(n) < len(buf) {
+			shortPath := windows.UTF16ToString(buf[:n])
+			if pathHasTildeSegment(shortPath) && !strings.EqualFold(shortPath, probeLong) {
+				if err := validateWindowsServiceDataDirPath(shortPath); err == nil {
+					t.Errorf("expected 8.3 short path %q (-> %q) to be rejected by validateWindowsServiceDataDirPath", shortPath, probeLong)
+				}
+				if err := validateWindowsServiceDataDirPath(filepath.Join(shortPath, "NetworkHelper", "core")); err == nil {
+					t.Errorf("expected 8.3 short-name subdir under %q to be rejected", shortPath)
+				}
+			}
+		}
+	}
+
+	// 5. Windows service ControlIPC validation.
+	for _, goodIPC := range []string{"", `\\.\pipe\networkhelper-core`, `\\.\pipe\nh_core-1.0`} {
+		if err := validateServiceControlIPC(goodIPC); err != nil {
+			t.Errorf("expected validateServiceControlIPC(%q) to pass, got: %v", goodIPC, err)
+		}
+	}
+	for _, badIPC := range []string{
+		`C:\pipes\core`,
+		`\\.\pipe\`,
+		`\\.\pipe\a\b`,
+		`\\.\pipe\a/b`,
+		`\\.\pipe\..`,
+		`\\.\pipe\foo..bar`,
+		`\\.\pipe\bad"quote`,
+		`\\.\pipe\bad%env`,
+		"\\\\.\\pipe\\bad\nline",
+	} {
+		if err := validateServiceControlIPC(badIPC); err == nil {
+			t.Errorf("expected validateServiceControlIPC(%q) to fail", badIPC)
+		}
+	}
+
+	// 6. Elevated StartDetached verifies binary safety and rejects reparse dataDir.
+	origElev := isProcessElevatedFn
+	defer func() { isProcessElevatedFn = origElev }()
+	isProcessElevatedFn = func() bool { return true }
+
+	userBin := filepath.Join(tmp, "networkhelper-core.exe")
+	if err := os.WriteFile(userBin, []byte("fake"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StartDetached(LaunchOptions{
+		CoreBinary: userBin,
+		DataDir:    filepath.Join(tmp, "elev-data"),
+	}); err == nil {
+		t.Fatalf("expected elevated StartDetached to reject user-writable binary %s", userBin)
+	}
+
+	// prepareElevatedDetachedDataDir rejects NTFS junction and applies protected ACL on created dir.
+	realTarget := filepath.Join(tmp, "elev-real")
+	if err := os.Mkdir(realTarget, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	junc := filepath.Join(tmp, "elev-junc")
+	if out, err := exec.Command("cmd.exe", "/c", "mklink", "/J", junc, realTarget).CombinedOutput(); err == nil {
+		if _, err := prepareElevatedDetachedDataDir(filepath.Join(junc, "sub")); err == nil || !strings.Contains(strings.ToLower(err.Error()), "reparse") {
+			t.Fatalf("expected prepareElevatedDetachedDataDir to reject NTFS junction, got: %v", err)
+		}
+	} else {
+		t.Logf("skipping elevated junction subtest: %v (%s)", err, string(out))
 	}
 }

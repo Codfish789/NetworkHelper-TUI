@@ -690,7 +690,7 @@
           </label>
           <label style="display:flex;flex-direction:column;gap:4px">
             <span style="font-size:12px;color:var(--muted)">${esc(t("settings_token"))}</span>
-            <input id="wToken" type="password" placeholder="${esc(t("settings_token_ph"))}" ${unauthLocked && (webuiCfg.requireAuth || webuiCfg.tokenConfigured) ? "disabled" : ""} />
+            <input id="wToken" type="password" placeholder="${esc(t("settings_token_ph"))}" ${lockedAttr} />
           </label>
           <label style="display:flex;flex-direction:column;gap:4px">
             <span style="font-size:12px;color:var(--muted)">${esc(t("settings_tls_cert"))}</span>
@@ -734,7 +734,7 @@
           payload.tlsKeyFile = $("wTlsKey").value.trim();
         }
         const tokVal = $("wToken").value.trim();
-        if (tokVal && !payload.clearToken && !(unauthLocked && (webuiCfg.requireAuth || webuiCfg.tokenConfigured))) {
+        if (tokVal && !payload.clearToken && !unauthLocked) {
           payload.token = tokVal;
         }
         state.webuiCfg = { ...DEFAULT_WEBUI_CFG, ...(await api("PATCH", "/webui/config", payload)) };

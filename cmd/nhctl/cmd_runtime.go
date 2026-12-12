@@ -46,12 +46,12 @@ func runWebUICommand(ctx context.Context, prov *client.Provider, persistedCfg, e
 		fmt.Fprintf(os.Stderr, "WebUI error: %s\n", termutil.Sanitize(err.Error()))
 		return 1
 	}
-	authDesc := "disabled (default)"
+	authDesc := "disabled (WARNING: unauthenticated loopback)"
 	if effectiveCfg.RequireAuth {
 		if effectiveCfg.Token != "" {
 			authDesc = "enabled (custom token)"
 		} else {
-			authDesc = "enabled (ephemeral session token)"
+			authDesc = "enabled (ephemeral session token, default)"
 		}
 	}
 	bindDesc := "127.0.0.1 / loopback only (default)"
@@ -1205,10 +1205,14 @@ func runServiceCommand(ctx context.Context, g globalOpts, seen map[string]bool, 
 		if seen["data-dir"] {
 			svcDataDir = g.dataDir
 		}
+		svcIPC := ""
+		if seen["core-ipc"] {
+			svcIPC = g.coreIPC
+		}
 		st, err := coremgr.InstallService(ctx, coremgr.LaunchOptions{
 			CoreBinary: g.coreBin,
 			DataDir:    svcDataDir,
-			ControlIPC: g.coreIPC,
+			ControlIPC: svcIPC,
 		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "service install error: %s\n", termutil.Sanitize(err.Error()))

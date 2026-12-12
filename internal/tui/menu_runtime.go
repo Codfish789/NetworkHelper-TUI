@@ -301,7 +301,11 @@ func (a *App) menuCoreAndService(ctx context.Context) {
 		if a.dataDirExplicit {
 			svcDataDir = a.dataDir
 		}
-		st, err := coremgr.InstallService(ctx, coremgr.LaunchOptions{CoreBinary: a.coreBin, DataDir: svcDataDir, ControlIPC: a.coreIPC})
+		svcIPC := ""
+		if a.coreIPCExplicit {
+			svcIPC = a.coreIPC
+		}
+		st, err := coremgr.InstallService(ctx, coremgr.LaunchOptions{CoreBinary: a.coreBin, DataDir: svcDataDir, ControlIPC: svcIPC})
 		if err != nil {
 			a.printOpFailed(err)
 		} else {

@@ -352,7 +352,7 @@ func parseCLIArgs(args []string) (parsedCLI, error) {
 	fs.BoolVar(&out.g.asJSON, "json", false, "Emit machine-readable JSON output")
 	fs.StringVar(&out.g.webuiListen, "webui-listen", webui.DefaultListen, "Built-in WebUI listen address")
 	fs.BoolVar(&out.g.allowLAN, "allow-lan", false, "Allow binding WebUI to non-loopback addresses (default false; requires --webui-auth)")
-	fs.BoolVar(&out.g.webuiAuth, "webui-auth", false, "Require Bearer token authentication for WebUI (default false)")
+	fs.BoolVar(&out.g.webuiAuth, "webui-auth", true, "Require Bearer token authentication for WebUI (default true)")
 	fs.StringVar(&out.g.webuiTokenFile, "webui-token-file", "", "Read custom static WebUI token from file (or set NETWORKHELPER_WEBUI_TOKEN)")
 	fs.StringVar(&out.g.webuiTLSCert, "webui-tls-cert", "", "Optional TLS certificate PEM file for WebUI HTTPS")
 	fs.StringVar(&out.g.webuiTLSKey, "webui-tls-key", "", "Optional TLS private key PEM file for WebUI HTTPS")

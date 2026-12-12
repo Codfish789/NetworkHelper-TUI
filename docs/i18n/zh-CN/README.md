@@ -10,7 +10,7 @@
 
 - **严格的控制平面解耦**：`nhctl` 不包含任何嵌入式 DNS、hosts、代理或 CA 实现，也从不导入 `NetworkHelper-Core` 的 Go 包。所有运行状态与特权网络操作均保留在 `NetworkHelper-Core` 中，严格通过 **Control API v1** 访问（在 Linux/macOS 上优先使用带 `SO_PEERCRED` / `LOCAL_PEERCRED` 对端 UID 校验的 Unix 域套接字，在 Windows 上优先使用带服务端所有者 SID 校验的 Windows 命名管道，不可用时回退至本地回环 HTTP+SSE）。
 - **内置 WebUI 反向代理**：提供嵌入式单页控制台，并将 Control API v1 请求反向代理至 Core，同时将 Core 凭据严格保留在服务端。
-  - 默认仅绑定 `127.0.0.1:35567`，本地回环访问无需令牌登录。
+  - 默认仅绑定 `127.0.0.1:35567` 并启用 Bearer 令牌认证（自动生成 192 位临时会话令牌并通过启动地址中的 `#token=...` 传递；本地回环仅在显式指定 `--webui-auth=false` 时关闭）。
   - 支持自定义监听地址（`--webui-listen`）、可选的非回环局域网绑定（`--allow-lan`，必须配合 `--webui-auth` 使用）、Bearer 令牌鉴权（`--webui-auth`，支持长度 `>= 16` 个字符的静态令牌或临时会话令牌，并结合短时效一次性 SSE 票据）以及 TLS（`--webui-tls-cert` / `--webui-tls-key`）。
   - 始终强制执行严格的 `Content-Security-Policy`（`script-src 'self'`）、`Host` 头 DNS 重绑定校验、精确主机 `Origin` 校验、`Sec-Fetch-Site` Fetch Metadata 校验，以及针对变更类请求的 `X-NH-Control: 1` 请求头校验。
 - **Core 生命周期管理与经校验的自更新**：通过 `core-endpoint.json` 发现正在运行的 `NetworkHelper-Core` 实例，启停后台 Core 守护进程，管理操作系统服务（`systemd`、`launchd` 及以 `SYSTEM` 身份运行的 Windows 任务计划程序）并执行强化的二进制/目录所有权与 ACL 校验，同时支持针对白名单 GitHub Release 主机的故障关闭式（fail-closed）SHA-256（`SHA256SUMS.txt`）HTTPS 自更新校验（`nhctl update`）。
@@ -88,17 +88,17 @@
 
 ### 内置 WebUI
 
-在默认本地回环地址（`127.0.0.1:35567`，无需令牌登录）启动内置 WebUI：
+在默认本地回环地址（`127.0.0.1:35567`，默认启用自动生成的临时 Bearer 会话令牌认证）启动内置 WebUI：
 
 ```bash
 ./nhctl webui
 ```
 
-在回环地址启用 Bearer 令牌鉴权，或配合 TLS 绑定至局域网（`--allow-lan` 必须同时启用 `--webui-auth`）：
+在回环地址使用自定义静态令牌，或配合 TLS 绑定至局域网（`--allow-lan` 必须同时启用 `--webui-auth`）：
 
 ```bash
-# 本地回环 + Bearer 令牌鉴权（使用临时令牌，或配合 --webui-token-file / NETWORKHELPER_WEBUI_TOKEN）
-./nhctl --webui-listen 127.0.0.1:35567 --webui-auth webui
+# 本地回环 + 自定义静态 Bearer 令牌（如需在回环关闭认证可显式传入 --webui-auth=false）
+./nhctl --webui-listen 127.0.0.1:35567 --webui-token-file /path/to/webui.token webui
 
 # 局域网访问 + Bearer 令牌鉴权 + HTTPS TLS
 ./nhctl --webui-listen 0.0.0.0:35567 --allow-lan --webui-auth \

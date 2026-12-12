@@ -394,3 +394,80 @@ func TestApplyCheckedSingleFetchNoTOCTOU(t *testing.T) {
 		t.Fatalf("updated binary = %q, want %q (err=%v)", string(got), string(v15Bin), err)
 	}
 }
+
+func TestHardeningUpdaterURLScopingSymlinkFailClosedAndStaleOldCleanup(t *testing.T) {
+	// 1. Repo-scoped GitHub URL validation rejects other repos, non-release paths, and traversal.
+	for _, bad := range []string{
+		"https://github.com/other/repo/releases/download/v1.0.0/nhctl-linux-amd64",
+		"https://github.com/Codfish789/NetworkHelper-TUI/issues/1",
+		"https://github.com/Codfish789/NetworkHelper-TUI/releases/../blob/main/README.md",
+		"https://github.com/Codfish789/NetworkHelper-TUI/releases/%2e%2e/evil",
+		"https://api.github.com/repos/other/repo/releases/latest",
+		"https://api.github.com/users/Codfish789",
+	} {
+		if _, err := ValidateGitHubURL(bad); err == nil || !errors.Is(err, ErrUntrustedURL) {
+			t.Errorf("expected ValidateGitHubURL(%q) to fail with ErrUntrustedURL, got %v", bad, err)
+		}
+	}
+
+	// 2. Initial release/asset/checksum URLs must be under https://github.com/Codfish789/NetworkHelper-TUI/releases/,
+	//    while CDN redirect hosts remain allowed in ValidateGitHubURL (CheckRedirect).
+	prodCli := defaultClient("1.4.3")
+	if _, err := prodCli.validateInitialReleaseURL("https://github.com/Codfish789/NetworkHelper-TUI/releases/download/v1.5.0/nhctl-linux-amd64"); err != nil {
+		t.Fatalf("expected repo release download URL to pass validateInitialReleaseURL, got: %v", err)
+	}
+	for _, nonInitial := range []string{
+		"https://objects.githubusercontent.com/github-production-release-asset-123/nhctl-linux-amd64",
+		"https://release-assets.githubusercontent.com/github-production-release-asset-123/nhctl-windows-amd64.exe",
+		"https://api.github.com/repos/Codfish789/NetworkHelper-TUI/releases/latest",
+	} {
+		if _, err := prodCli.validateInitialReleaseURL(nonInitial); err == nil || !errors.Is(err, ErrUntrustedURL) {
+			t.Errorf("expected validateInitialReleaseURL(%q) to fail with ErrUntrustedURL, got %v", nonInitial, err)
+		}
+		if _, err := ValidateGitHubURL(nonInitial); err != nil {
+			t.Errorf("expected ValidateGitHubURL(%q) (redirect allowlist) to succeed, got %v", nonInitial, err)
+		}
+	}
+
+	// 3. resolveTargetExecutable fails closed on a dangling symlink.
+	tmp := t.TempDir()
+	dangling := filepath.Join(tmp, "nhctl-link")
+	if err := os.Symlink(filepath.Join(tmp, "does-not-exist"), dangling); err == nil {
+		if _, err := resolveTargetExecutable(dangling); err == nil {
+			t.Fatalf("expected resolveTargetExecutable on dangling symlink %s to fail closed", dangling)
+		}
+	} else {
+		t.Logf("skipping dangling symlink test (symlink privilege unavailable): %v", err)
+	}
+
+	// 4.  (Windows): replaceExecutable uses randomized .old suffix and removes stale *.old files.
+	if runtime.GOOS == "windows" {
+		target := filepath.Join(tmp, "nhctl.exe")
+		stale1 := target + ".old"
+		stale2 := target + ".deadbeef01020304.old"
+		if err := os.WriteFile(target, []byte("old-exe"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stale1, []byte("stale1"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stale2, []byte("stale2"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		newTmp := filepath.Join(tmp, ".nhctl-update-test.tmp")
+		if err := os.WriteFile(newTmp, []byte("new-exe"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := replaceExecutable(newTmp, target); err != nil {
+			t.Fatalf("replaceExecutable: %v", err)
+		}
+		if got, err := os.ReadFile(target); err != nil || string(got) != "new-exe" {
+			t.Fatalf("target content = %q err=%v, want new-exe", string(got), err)
+		}
+		for _, stale := range []string{stale1, stale2} {
+			if _, err := os.Stat(stale); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("expected stale backup %s to be cleaned up, stat err=%v", stale, err)
+			}
+		}
+	}
+}

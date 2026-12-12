@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	"github.com/Codfish789/NetworkHelper-TUI/internal/buildinfo"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/client"
@@ -224,6 +226,7 @@ func run(args []string) int {
 			Lang:                 lang,
 			CoreBinary:           g.coreBin,
 			CoreIPC:              g.coreIPC,
+			CoreIPCExplicit:      seen["core-ipc"],
 			DataDir:              g.dataDir,
 			DataDirExplicit:      seen["data-dir"],
 			WebUIConfig:          &effectiveWebCfg,
@@ -340,10 +343,46 @@ func formatJobFailure(final client.JobSnapshot, err error) string {
 	return strings.Join(parts, "; ")
 }
 
+func escapeTerminalUnsafeJSON(raw []byte) []byte {
+	var out bytes.Buffer
+	out.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		if raw[i] < 0x7f {
+			out.WriteByte(raw[i])
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRune(raw[i:])
+		if r == 0x7f ||
+			(r >= 0x80 && r <= 0x9f) ||
+			(r >= 0x202a && r <= 0x202e) ||
+			(r >= 0x2066 && r <= 0x2069) {
+			fmt.Fprintf(&out, "\\u%04x", r)
+		} else {
+			out.Write(raw[i : i+size])
+		}
+		i += size
+	}
+	return out.Bytes()
+}
+
 func printJSON(v any) {
-	enc := json.NewEncoder(os.Stdout)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
 	enc.SetIndent("", "  ")
-	_ = enc.Encode(v)
+	if err := enc.Encode(v); err != nil {
+		return
+	}
+	_, _ = os.Stdout.Write(escapeTerminalUnsafeJSON(buf.Bytes()))
+}
+
+func printJSONLine(v any) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	if err := enc.Encode(v); err != nil {
+		return
+	}
+	_, _ = os.Stdout.Write(escapeTerminalUnsafeJSON(buf.Bytes()))
 }
 
 func printUsage(lang i18n.Lang) {

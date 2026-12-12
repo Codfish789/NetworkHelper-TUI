@@ -15,7 +15,7 @@ Please report security vulnerabilities privately via GitHub Security Advisories 
 ## Security Architecture & Guarantees
 
 - **WebUI Binding & Authentication**:
-  - By default, the built-in WebUI binds strictly to loopback (`127.0.0.1:35567`) and does not require token-based login for local usage.
+  - By default, the built-in WebUI binds strictly to loopback (`127.0.0.1:35567`) and requires Bearer token authentication (auto-generating a 192-bit ephemeral session token delivered via the launch URL fragment `#token=...`). Disabling authentication on loopback (`--webui-auth=false` or `requireAuth: false`) is an explicit opt-in that emits a startup warning when proxying to Core and restricts unauthenticated configuration changes.
   - Listen address, non-loopback LAN binding (`allowLan`, which requires `requireAuth`), Bearer token authentication (`requireAuth`, static printable-ASCII token `>= 16` chars or ephemeral session token), and HTTPS TLS certificates can be configured via `webui.json`, CLI flags, TUI, or the WebUI Settings page.
   - Invalid or unknown-field `webui.json` files fail closed (exit `2`) when launching `nhctl webui` / `nhctl tui` so security settings are never silently downgraded.
   - When authentication is enabled, browser SSE connections exchange their Bearer token via `POST /webui/sse-ticket` for a short-lived single-use ticket (`30s`) rather than passing long-lived secrets in query strings.
@@ -26,7 +26,7 @@ Please report security vulnerabilities privately via GitHub Security Advisories 
 - **Secret & IPC Handling**:
   - Control secrets are never accepted as raw CLI arguments (`argv`); use `--secret-file` / `--webui-token-file` (regular non-symlink single-line files) or `NETWORKHELPER_SECRET` / `NETWORKHELPER_WEBUI_TOKEN`.
   - `NetworkHelper-Core` secrets discovered from `core-endpoint.json` are injected server-side by the WebUI proxy and never exposed to browsers.
-  - The API client prefers OS-authenticated local IPC (Unix Domain Socket with `SO_PEERCRED` / `LOCAL_PEERCRED` peer UID verification or Windows Named Pipe with `SECURITY_ANONYMOUS` and server Owner SID verification) when reachable locally.
+  - The API client uses OS-authenticated local IPC (Unix Domain Socket with `SO_PEERCRED` / `LOCAL_PEERCRED` peer UID verification or Windows Named Pipe with `SECURITY_ANONYMOUS` and server Owner SID verification) authoritatively whenever an IPC endpoint is configured or discovered, without silently downgrading to TCP.
 - **OS Service & Self-Update Hardening**:
   - `InstallService` verifies binary and full ancestor ownership and ACLs/permissions (Windows `SYSTEM`/`Administrators`/`TrustedInstaller` + non-reparse + DACL/object-ACE checks; Unix `uid == 0` + non-`0o022`), refuses ambient `PATH`, writes Windows Task XML inside a protected `SY`/`BA`-only directory, and validates/escapes all service descriptors.
   - `nhctl update` enforces HTTPS to allowlisted GitHub release hosts and fail-closed SHA-256 verification against `SHA256SUMS.txt` before replacing the executable.

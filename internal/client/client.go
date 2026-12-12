@@ -230,6 +230,8 @@ func readSafeDescriptor(path string) (EndpointDescriptor, bool) {
 
 func endpointReachable(desc EndpointDescriptor) bool {
 	if desc.IPCPath != "" {
+		// When OS-authenticated IPC is declared, treat it as authoritative and never
+		// probe/fall back to unauthenticated TCP loopback.
 		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
 		conn, err := dialIPC(ctx, desc.IPCPath)
 		cancel()
@@ -237,6 +239,7 @@ func endpointReachable(desc EndpointDescriptor) bool {
 			_ = conn.Close()
 			return true
 		}
+		return false
 	}
 	if desc.HTTPURL != "" {
 		if u, err := url.Parse(desc.HTTPURL); err == nil && u.Hostname() != "" {
@@ -308,11 +311,14 @@ func New(cfg Config) *Client {
 }
 
 func newWithDescriptor(cfg Config, desc EndpointDescriptor, discovered bool) *Client {
+	var cfgErr error
 	if cfg.HTTPURL == "" && cfg.IPCPath == "" {
 		cfg.HTTPURL = "http://127.0.0.1:35566"
+		if !discovered && strings.TrimSpace(cfg.Secret) != "" {
+			cfgErr = errors.New("refusing to transmit Core Bearer secret to unverified default endpoint http://127.0.0.1:35566 without a discovered core-endpoint.json descriptor; start Core or pass --core-url or --core-ipc explicitly")
+		}
 	}
-	var cfgErr error
-	if cfg.HTTPURL != "" {
+	if cfgErr == nil && cfg.HTTPURL != "" {
 		canonical, err := ValidateCoreURL(cfg.HTTPURL, cfg.AllowInsecureRemoteHTTP)
 		if err != nil {
 			cfgErr = err
@@ -331,18 +337,11 @@ func newWithDescriptor(cfg Config, desc EndpointDescriptor, discovered bool) *Cl
 	}
 	baseURL := strings.TrimRight(cfg.HTTPURL, "/")
 	useIPC := false
-	// Prefer OS-authenticated local IPC (Unix socket / Named Pipe) when explicitly configured or reachable.
-	if cfg.IPCPath != "" {
-		if cfg.HTTPURL == "" {
-			useIPC = true
-		} else {
-			probeCtx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-			if conn, err := dialIPC(probeCtx, cfg.IPCPath); err == nil {
-				_ = conn.Close()
-				useIPC = true
-			}
-			cancel()
-		}
+	// When OS-authenticated local IPC (Unix socket / Named Pipe) is configured or discovered,
+	// treat it as authoritative and NEVER silently downgrade to unauthenticated TCP loopback.
+	if strings.TrimSpace(cfg.IPCPath) != "" {
+		useIPC = true
+		cfg.IPCPath = strings.TrimSpace(cfg.IPCPath)
 	}
 	if useIPC {
 		baseURL = "http://127.0.0.1"

@@ -1154,7 +1154,8 @@ test("Pass-9 WebUI static checks: neutral version placeholder, removed legacy cf
   await elements.get("btnUpdateRecheck").onclick();
   assert.ok(fetchedUrls.includes("/webui/update/check?refresh=1"), `expected /webui/update/check?refresh=1, got ${JSON.stringify(fetchedUrls)}`);
 
-  // 5. Settings UI disables wToken when unauthLocked && requireAuth (ephemeral auth) and wListen when unauthLocked && allowLan.
+  // 5. Settings UI disables wToken whenever unauthLocked (!authActive), even when requireAuth=false,
+  //    and disables wListen when unauthLocked && allowLan.
   W.state.webuiCfg = {
     listen: "0.0.0.0:35567",
     allowLan: true,
@@ -1167,4 +1168,24 @@ test("Pass-9 WebUI static checks: neutral version placeholder, removed legacy cf
   W.renderSettingsView(elements.get("viewContainer"));
   assert.equal(elements.get("wToken").disabled, true, "wToken must be disabled under unauthLocked when requireAuth=true");
   assert.equal(elements.get("wListen").disabled, true, "wListen must be disabled under unauthLocked when allowLan=true");
+
+  W.state.webuiCfg = {
+    listen: "127.0.0.1:35567",
+    allowLan: false,
+    requireAuth: false,
+    authActive: false,
+    tokenConfigured: false,
+    persistable: true,
+    restartRequired: false,
+  };
+  W.renderSettingsView(elements.get("viewContainer"));
+  assert.equal(elements.get("wToken").disabled, true, "wToken must be disabled under unauthLocked even when requireAuth=false");
+
+  // 6. safeReleaseUrl scopes GitHub release links strictly to Codfish789/NetworkHelper-TUI/releases/.
+  W.openUpdateModal({ currentVersion: "1.4.3", latestVersion: "1.5.0", updateAvailable: true, releaseUrl: "https://github.com/attacker/other-repo/releases/tag/v1.5.0" }, "");
+  assert.ok(!elements.get("modalFoot").innerHTML.includes("attacker/other-repo"), "other GitHub repo releaseUrl must be stripped");
+  W.openUpdateModal({ currentVersion: "1.4.3", latestVersion: "1.5.0", updateAvailable: true, releaseUrl: "https://github.com/Codfish789/NetworkHelper-TUI/issues/1" }, "");
+  assert.ok(!elements.get("modalFoot").innerHTML.includes("/issues/1"), "non-releases GitHub URL must be stripped");
+  W.openUpdateModal({ currentVersion: "1.4.3", latestVersion: "1.5.0", updateAvailable: true, releaseUrl: "https://github.com/Codfish789/NetworkHelper-TUI/releases/tag/v1.5.0" }, "");
+  assert.ok(elements.get("modalFoot").innerHTML.includes("https://github.com/Codfish789/NetworkHelper-TUI/releases/tag/v1.5.0"), "official repo release URL must be rendered");
 });

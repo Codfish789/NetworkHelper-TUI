@@ -196,19 +196,43 @@ func readEndpointPID(epPath string) (int, bool) {
 	return ep.PID, true
 }
 
+var isProcessElevatedFn = isProcessElevated
+
 // StartDetached spawns networkhelper-core in the background, reaps it cleanly if it exits
 // while the parent stays alive, and waits briefly for core-endpoint.json matching the child PID.
 func StartDetached(opts LaunchOptions) (int, error) {
-	bin, err := FindCoreBinary(opts.CoreBinary)
-	if err != nil {
-		return 0, err
+	elevated := isProcessElevatedFn()
+	var (
+		bin string
+		err error
+	)
+	if elevated {
+		bin, err = FindCoreBinaryForService(opts.CoreBinary)
+		if err != nil {
+			return 0, err
+		}
+		if err := verifyServiceBinarySafe(bin); err != nil {
+			return 0, err
+		}
+	} else {
+		bin, err = FindCoreBinary(opts.CoreBinary)
+		if err != nil {
+			return 0, err
+		}
 	}
 	dataDir := opts.DataDir
 	if dataDir == "" {
 		dataDir = DefaultDataDir()
 	}
-	if err := os.MkdirAll(dataDir, 0o700); err != nil {
-		return 0, fmt.Errorf("create dataDir: %w", err)
+	if elevated {
+		dataDir, err = prepareElevatedDetachedDataDir(dataDir)
+		if err != nil {
+			return 0, err
+		}
+	} else {
+		if err := os.MkdirAll(dataDir, 0o700); err != nil {
+			return 0, fmt.Errorf("create dataDir: %w", err)
+		}
 	}
 
 	args := []string{"serve", "--data-dir", dataDir}
@@ -301,6 +325,7 @@ func InstallService(ctx context.Context, opts LaunchOptions) (ServiceStatus, err
 		return StatusService(ctx), err
 	}
 	opts.DataDir = absData
+	opts.ControlIPC = strings.TrimSpace(opts.ControlIPC)
 	for _, pair := range [][2]string{
 		{"coreBinary", opts.CoreBinary},
 		{"dataDir", opts.DataDir},
@@ -308,6 +333,11 @@ func InstallService(ctx context.Context, opts LaunchOptions) (ServiceStatus, err
 		{"controlIPC", opts.ControlIPC},
 	} {
 		if err := ValidateServiceArg(pair[0], pair[1]); err != nil {
+			return StatusService(ctx), err
+		}
+	}
+	if opts.ControlIPC != "" {
+		if err := validateServiceControlIPC(opts.ControlIPC); err != nil {
 			return StatusService(ctx), err
 		}
 	}

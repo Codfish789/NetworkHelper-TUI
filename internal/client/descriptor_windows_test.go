@@ -3,11 +3,13 @@
 package client
 
 import (
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -110,7 +112,7 @@ func TestWindowsReadSafeDescriptorOwnershipAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := inspectWindowsDescriptorDACL(`C:\ProgramData\NetworkHelper\core\core-endpoint.json`, sysDACL, true); err != nil {
+	if err := inspectWindowsDescriptorDACL(`C:\ProgramData\NetworkHelper\core\core-endpoint.json`, sysDACL, true, curUser); err != nil {
 		t.Fatalf("expected SYSTEM+Administrators DACL to pass systemOnly check, got %v", err)
 	}
 
@@ -122,7 +124,54 @@ func TestWindowsReadSafeDescriptorOwnershipAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := inspectWindowsDescriptorDACL(`C:\ProgramData\NetworkHelper\core\core-endpoint.json`, nonAdminDACL, true); err == nil || !strings.Contains(err.Error(), "non-admin") {
+	if err := inspectWindowsDescriptorDACL(`C:\ProgramData\NetworkHelper\core\core-endpoint.json`, nonAdminDACL, true, curUser); err == nil || !strings.Contains(err.Error(), "non-admin") {
 		t.Fatalf("expected non-admin write ACE to fail systemOnly check, got %v", err)
+	}
+
+	// 6. Non-system user descriptor DACL uses strict allowlist (SY, BA, currentUser only)
+	//    and fails closed on unknown ACE types.
+	for _, tc := range []struct {
+		name string
+		sid  string
+	}{
+		{"interactive", "S-1-5-4"},
+		{"app-packages", "S-1-15-2-1"},
+		{"other-user", "S-1-5-21-123456789-123456789-123456789-1001"},
+	} {
+		sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + curSID + ")(A;;GW;;;" + tc.sid + ")")
+		if err != nil {
+			t.Fatalf("SecurityDescriptorFromString(%s): %v", tc.name, err)
+		}
+		dacl, _, err := sd.DACL()
+		if err != nil {
+			t.Fatalf("sd.DACL(%s): %v", tc.name, err)
+		}
+		if err := inspectWindowsDescriptorDACL(goodPath, dacl, false, curUser); err == nil {
+			t.Errorf("expected unauthorized SID %s (%s) write ACE to be rejected on user descriptor", tc.name, tc.sid)
+		}
+	}
+
+	// Known Deny ACE alongside allowlisted principals passes.
+	denySD, err := windows.SecurityDescriptorFromString("D:P(D;;GW;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + curSID + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	denyDACL, _, err := denySD.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inspectWindowsDescriptorDACL(goodPath, denyDACL, false, curUser); err != nil {
+		t.Fatalf("expected known Deny ACE + allowlisted principals to pass, got %v", err)
+	}
+
+	// Unknown ACE type (0x7f) fails closed.
+	unknownACL := make([]byte, 8+12)
+	unknownACL[0] = 2 // ACL_REVISION
+	binary.LittleEndian.PutUint16(unknownACL[2:4], uint16(len(unknownACL)))
+	binary.LittleEndian.PutUint16(unknownACL[4:6], 1)
+	unknownACL[8] = 0x7f
+	binary.LittleEndian.PutUint16(unknownACL[10:12], 12)
+	if err := inspectWindowsDescriptorDACL(goodPath, (*windows.ACL)(unsafe.Pointer(&unknownACL[0])), false, curUser); err == nil {
+		t.Fatalf("expected unknown ACE type 0x7f to fail closed on descriptor DACL")
 	}
 }

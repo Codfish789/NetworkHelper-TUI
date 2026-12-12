@@ -24,9 +24,11 @@ import (
 )
 
 const (
-	DefaultRepoOwner        = "Codfish789"
-	DefaultRepoName         = "NetworkHelper-TUI"
-	DefaultLatestReleaseURL = "https://api.github.com/repos/Codfish789/NetworkHelper-TUI/releases/latest"
+	DefaultRepoOwner             = "Codfish789"
+	DefaultRepoName              = "NetworkHelper-TUI"
+	DefaultLatestReleaseURL      = "https://api.github.com/repos/Codfish789/NetworkHelper-TUI/releases/latest"
+	DefaultRepoReleasesPath      = "/Codfish789/NetworkHelper-TUI/releases/"
+	DefaultRepoAPIReleasesPrefix = "/repos/Codfish789/NetworkHelper-TUI/releases"
 
 	MaxReleaseJSONBytes = 2 << 20   // 2 MiB
 	MaxChecksumsBytes   = 1 << 20   // 1 MiB
@@ -312,9 +314,22 @@ func CompareSemVer(a, b SemVer) int {
 	return 0
 }
 
-// ValidateGitHubURL enforces the strict HTTPS-only GitHub host allowlist.
+// ValidateGitHubURL enforces the strict HTTPS-only GitHub host & repository path allowlist.
 func ValidateGitHubURL(rawURL string) (*url.URL, error) {
 	return validateURLWithPolicy(rawURL, defaultAllowedHosts, false)
+}
+
+func hasUnsafeURLPath(u *url.URL) bool {
+	if strings.Contains(u.Path, `\`) {
+		return true
+	}
+	for _, seg := range strings.Split(u.Path, "/") {
+		if seg == ".." || seg == "." {
+			return true
+		}
+	}
+	raw := strings.ToLower(u.EscapedPath())
+	return strings.Contains(raw, "%2e") || strings.Contains(raw, "%2f") || strings.Contains(raw, "%5c")
 }
 
 func validateURLWithPolicy(rawURL string, allowedHosts map[string]bool, allowInsecureHTTP bool) (*url.URL, error) {
@@ -340,6 +355,33 @@ func validateURLWithPolicy(rawURL string, allowedHosts map[string]bool, allowIns
 	if !allowInsecureHTTP {
 		if port := u.Port(); port != "" && port != "443" {
 			return nil, fmt.Errorf("%w: non-standard HTTPS port %q rejected", ErrUntrustedURL, port)
+		}
+		if host == "github.com" {
+			if hasUnsafeURLPath(u) || !strings.HasPrefix(u.Path, DefaultRepoReleasesPath) {
+				return nil, fmt.Errorf("%w: github.com path %q must be scoped under %s", ErrUntrustedURL, u.Path, DefaultRepoReleasesPath)
+			}
+		}
+		if host == "api.github.com" {
+			if hasUnsafeURLPath(u) || !strings.HasPrefix(u.Path, DefaultRepoAPIReleasesPrefix) {
+				return nil, fmt.Errorf("%w: api.github.com path %q must be scoped under %s", ErrUntrustedURL, u.Path, DefaultRepoAPIReleasesPrefix)
+			}
+		}
+	}
+	return u, nil
+}
+
+// validateInitialReleaseURL restricts initial release HTML, asset, and checksum URLs to
+// https://github.com/Codfish789/NetworkHelper-TUI/releases/ in production (while CheckRedirect
+// continues to allow redirects to GitHub CDN hosts such as objects.githubusercontent.com).
+func (c *client) validateInitialReleaseURL(rawURL string) (*url.URL, error) {
+	u, err := validateURLWithPolicy(rawURL, c.allowedHosts, c.allowInsecureHTTP)
+	if err != nil {
+		return nil, err
+	}
+	if !c.allowInsecureHTTP {
+		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		if host != "github.com" || hasUnsafeURLPath(u) || !strings.HasPrefix(u.Path, DefaultRepoReleasesPath) {
+			return nil, fmt.Errorf("%w: initial release URL %q must be under https://github.com%s", ErrUntrustedURL, rawURL, DefaultRepoReleasesPath)
 		}
 	}
 	return u, nil
@@ -472,7 +514,7 @@ func (c *client) checkLatestForPlatform(ctx context.Context, currentVersion, goo
 	res.PublishedAt = strings.TrimSpace(rel.PublishedAt)
 
 	if strings.TrimSpace(rel.HTMLURL) != "" {
-		if validHTML, verr := validateURLWithPolicy(rel.HTMLURL, c.allowedHosts, c.allowInsecureHTTP); verr == nil {
+		if validHTML, verr := c.validateInitialReleaseURL(rel.HTMLURL); verr == nil {
 			res.ReleaseURL = validHTML.String()
 		}
 	}
@@ -486,12 +528,12 @@ func (c *client) checkLatestForPlatform(ctx context.Context, currentVersion, goo
 		name := strings.TrimSpace(asset.Name)
 		switch name {
 		case res.AssetName:
-			if validAsset, verr := validateURLWithPolicy(asset.BrowserDownloadURL, c.allowedHosts, c.allowInsecureHTTP); verr == nil {
+			if validAsset, verr := c.validateInitialReleaseURL(asset.BrowserDownloadURL); verr == nil {
 				res.AssetURL = validAsset.String()
 				res.AssetSize = asset.Size
 			}
 		case "SHA256SUMS.txt":
-			if validSums, verr := validateURLWithPolicy(asset.BrowserDownloadURL, c.allowedHosts, c.allowInsecureHTTP); verr == nil {
+			if validSums, verr := c.validateInitialReleaseURL(asset.BrowserDownloadURL); verr == nil {
 				res.ChecksumsURL = validSums.String()
 				res.SHA256Available = true
 			}
@@ -700,6 +742,20 @@ func resolveTargetExecutable(override string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("resolve absolute executable path %s: %w", p, err)
 	}
+	info, lerr := os.Lstat(abs)
+	if lerr != nil {
+		if !errors.Is(lerr, os.ErrNotExist) {
+			return "", fmt.Errorf("stat target executable %s: %w", abs, lerr)
+		}
+		return abs, nil
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		realPath, err := filepath.EvalSymlinks(abs)
+		if err != nil {
+			return "", fmt.Errorf("resolve symlinked target executable %s: %w", abs, err)
+		}
+		return realPath, nil
+	}
 	if realPath, err := filepath.EvalSymlinks(abs); err == nil {
 		abs = realPath
 	}
@@ -707,7 +763,7 @@ func resolveTargetExecutable(override string) (string, error) {
 }
 
 func (c *client) fetchBytes(ctx context.Context, rawURL string, limit int64, timeout time.Duration) ([]byte, error) {
-	u, err := validateURLWithPolicy(rawURL, c.allowedHosts, c.allowInsecureHTTP)
+	u, err := c.validateInitialReleaseURL(rawURL)
 	if err != nil {
 		return nil, err
 	}
@@ -729,7 +785,7 @@ func (c *client) fetchBytes(ctx context.Context, rawURL string, limit int64, tim
 }
 
 func (c *client) downloadAndHashToTemp(ctx context.Context, rawURL, destDir string) (string, []byte, error) {
-	u, err := validateURLWithPolicy(rawURL, c.allowedHosts, c.allowInsecureHTTP)
+	u, err := c.validateInitialReleaseURL(rawURL)
 	if err != nil {
 		return "", nil, err
 	}

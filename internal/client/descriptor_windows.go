@@ -17,10 +17,27 @@ import (
 
 const (
 	descACETypeAccessAllowed               = 0x00
+	descACETypeAccessDenied                = 0x01
+	descACETypeSystemAudit                 = 0x02
+	descACETypeSystemAlarm                 = 0x03
 	descACETypeAccessAllowedCompound       = 0x04
 	descACETypeAccessAllowedObject         = 0x05
+	descACETypeAccessDeniedObject          = 0x06
+	descACETypeSystemAuditObject           = 0x07
+	descACETypeSystemAlarmObject           = 0x08
 	descACETypeAccessAllowedCallback       = 0x09
+	descACETypeAccessDeniedCallback        = 0x0A
 	descACETypeAccessAllowedCallbackObject = 0x0B
+	descACETypeAccessDeniedCallbackObject  = 0x0C
+	descACETypeSystemAuditCallback         = 0x0D
+	descACETypeSystemAlarmCallback         = 0x0E
+	descACETypeSystemAuditCallbackObject   = 0x0F
+	descACETypeSystemAlarmCallbackObject   = 0x10
+	descACETypeSystemMandatoryLabel        = 0x11
+	descACETypeSystemResourceAttribute     = 0x12
+	descACETypeSystemScopedPolicyID        = 0x13
+	descACETypeSystemProcessTrustLabel     = 0x14
+	descACETypeSystemAccessFilter          = 0x15
 	descACEFlagInheritOnly                 = 0x08
 
 	descACEObjectTypePresent          = 0x01
@@ -43,6 +60,9 @@ const (
 func isSystemServiceDescriptorPath(absPath string) bool {
 	clean := strings.ToLower(filepath.Clean(absPath))
 	roots := []string{`c:\programdata\networkhelper`}
+	if kf, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0); err == nil && strings.TrimSpace(kf) != "" {
+		roots = append(roots, strings.ToLower(filepath.Join(filepath.Clean(kf), "NetworkHelper")))
+	}
 	if pd := strings.TrimSpace(os.Getenv("ProgramData")); pd != "" {
 		roots = append(roots, strings.ToLower(filepath.Join(filepath.Clean(pd), "NetworkHelper")))
 	}
@@ -66,17 +86,25 @@ func isAdminOrSystemSID(sid *windows.SID) bool {
 	}
 }
 
-func isBroadUntrustedDescriptorSID(sid *windows.SID) bool {
-	if sid == nil || !sid.IsValid() {
-		return true
-	}
-	switch sid.String() {
-	case "S-1-1-0", // Everyone
-		"S-1-5-7",      // Anonymous Logon
-		"S-1-5-11",     // Authenticated Users
-		"S-1-5-32-545", // BUILTIN\Users
-		"S-1-5-32-546", // BUILTIN\Guests
-		"S-1-5-32-547": // BUILTIN\Power Users
+func isKnownNonAllowDescriptorACEType(aceType byte) bool {
+	switch aceType {
+	case descACETypeAccessDenied,
+		descACETypeSystemAudit,
+		descACETypeSystemAlarm,
+		descACETypeAccessDeniedObject,
+		descACETypeSystemAuditObject,
+		descACETypeSystemAlarmObject,
+		descACETypeAccessDeniedCallback,
+		descACETypeAccessDeniedCallbackObject,
+		descACETypeSystemAuditCallback,
+		descACETypeSystemAlarmCallback,
+		descACETypeSystemAuditCallbackObject,
+		descACETypeSystemAlarmCallbackObject,
+		descACETypeSystemMandatoryLabel,
+		descACETypeSystemResourceAttribute,
+		descACETypeSystemScopedPolicyID,
+		descACETypeSystemProcessTrustLabel,
+		descACETypeSystemAccessFilter:
 		return true
 	default:
 		return false
@@ -98,7 +126,7 @@ func parseDescriptorACEBoundedSID(ace []byte, sidOffset int) (*windows.SID, bool
 	return sid, true
 }
 
-func inspectWindowsDescriptorDACL(path string, dacl *windows.ACL, systemOnly bool) error {
+func inspectWindowsDescriptorDACL(path string, dacl *windows.ACL, systemOnly bool, currentUser *windows.SID) error {
 	if dacl == nil {
 		return fmt.Errorf("refusing endpoint descriptor path %s with null DACL", path)
 	}
@@ -121,8 +149,8 @@ func inspectWindowsDescriptorDACL(path string, dacl *windows.ACL, systemOnly boo
 			}
 			return nil
 		}
-		if isBroadUntrustedDescriptorSID(sid) {
-			return fmt.Errorf("refusing endpoint descriptor %s writable by untrusted principal %s (ACE 0x%02x)", path, sid.String(), aceType)
+		if !isAllowedPipeOwnerSID(sid, currentUser) {
+			return fmt.Errorf("refusing endpoint descriptor %s writable by unauthorized principal %s (ACE 0x%02x)", path, sid.String(), aceType)
 		}
 		return nil
 	}
@@ -187,11 +215,17 @@ func inspectWindowsDescriptorDACL(path string, dacl *windows.ACL, systemOnly boo
 			}
 
 		case descACETypeAccessAllowedCompound:
-			if len(ace) >= 8 {
-				mask := binary.LittleEndian.Uint32(ace[4:8])
-				if mask&descriptorWriteMask != 0 {
-					return fmt.Errorf("refusing endpoint descriptor %s with unsupported compound allow ACE %d", path, i)
-				}
+			if len(ace) < 8 {
+				return fmt.Errorf("truncated compound allow ACE %d on %s", i, path)
+			}
+			mask := binary.LittleEndian.Uint32(ace[4:8])
+			if mask&descriptorWriteMask != 0 {
+				return fmt.Errorf("refusing endpoint descriptor %s with unsupported compound allow ACE %d", path, i)
+			}
+
+		default:
+			if !isKnownNonAllowDescriptorACEType(aceType) {
+				return fmt.Errorf("refusing endpoint descriptor %s with unsupported ACE %d (type 0x%02x)", path, i, aceType)
 			}
 		}
 	}
@@ -211,12 +245,14 @@ func verifyWindowsDescriptorSecurity(h windows.Handle, path string, systemOnly b
 	if err != nil || owner == nil || !owner.IsValid() {
 		return fmt.Errorf("unable to determine owner of %s", path)
 	}
+	var curUser *windows.SID
 	if systemOnly {
 		if !isAdminOrSystemSID(owner) {
 			return fmt.Errorf("refusing system service endpoint descriptor %s owned by %s (expected SYSTEM or Administrators)", path, owner.String())
 		}
 	} else {
-		curUser, uerr := currentProcessUserSID()
+		var uerr error
+		curUser, uerr = currentProcessUserSID()
 		if uerr != nil {
 			return fmt.Errorf("query current process user SID: %w", uerr)
 		}
@@ -232,7 +268,7 @@ func verifyWindowsDescriptorSecurity(h windows.Handle, path string, systemOnly b
 	if dacl == nil || (systemOnly && defaulted) {
 		return fmt.Errorf("refusing endpoint descriptor %s with null/default DACL", path)
 	}
-	return inspectWindowsDescriptorDACL(path, dacl, systemOnly)
+	return inspectWindowsDescriptorDACL(path, dacl, systemOnly, curUser)
 }
 
 func verifyWindowsDescriptorParentDir(dirPath string, systemOnly bool) error {

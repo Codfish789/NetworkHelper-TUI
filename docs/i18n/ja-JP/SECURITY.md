@@ -15,7 +15,7 @@
 ## セキュリティアーキテクチャと保証
 
 - **WebUI のバインドと認証**：
-  - デフォルトでは、内蔵 WebUI は厳格にループバック（`127.0.0.1:35567`）にのみバインドし、ローカル利用時にはトークンベースのログインを必要としません。
+  - デフォルトでは、内蔵 WebUI は厳格にループバック（`127.0.0.1:35567`）にのみバインドし、Bearer トークン認証を要求します（192 ビットの一時セッショントークンを自動生成し、起動 URL フラグメント `#token=...` 経由で渡します）。ループバック上で認証を無効化すること（`--webui-auth=false` または `requireAuth: false`）は明示的なオプトアウトであり、Core プロキシ時に起動警告が出力され、未認証状態での設定変更が制限されます。
   - リッスンアドレス、非ループバック LAN バインド（`allowLan`：`requireAuth` の併用が必須）、Bearer トークン認証（`requireAuth`：16 文字以上の印字可能 ASCII 静的トークンまたは一時セッショントークン）、および HTTPS TLS 証明書は、`webui.json`、CLI フラグ、TUI、または WebUI の設定ページから構成できます。
   - `nhctl webui` / `nhctl tui` の起動時に `webui.json` が不正または未知のフィールドを含む場合は、セキュリティ設定が暗黙にダウングレードされないようフェイルクローズ（終了コード `2`）します。
   - 認証が有効な場合、ブラウザーの SSE 接続は長期シークレットをクエリ文字列に渡す代わりに、`POST /webui/sse-ticket` 経由で Bearer トークンを短命の使い捨てチケット（`30s`）へ交換します。
@@ -26,7 +26,7 @@
 - **シークレットと IPC の取り扱い**：
   - 制御用シークレットは生の CLI 引数（`argv`）では一切受け付けません。`--secret-file` / `--webui-token-file`（シンボリックリンクでない単一行の通常ファイル）または環境変数 `NETWORKHELPER_SECRET` / `NETWORKHELPER_WEBUI_TOKEN` を使用してください。
   - `core-endpoint.json` から検出された `NetworkHelper-Core` シークレットは WebUI プロキシによってサーバー側で注入され、ブラウザーに露出することはありません。
-  - API クライアントはローカル接続が可能な場合、OS 認証済みのローカル IPC（`SO_PEERCRED` / `LOCAL_PEERCRED` ピア UID 検証付き Unix ドメインソケット、または `SECURITY_ANONYMOUS` とサーバー所有者 SID 検証付き Windows 名前付きパイプ）を優先的に使用します。
+  - ローカル IPC エンドポイントが設定または検出された場合、API クライアントは OS 認証済みのローカル IPC（`SO_PEERCRED` / `LOCAL_PEERCRED` ピア UID 検証付き Unix ドメインソケット、または `SECURITY_ANONYMOUS` とサーバー所有者 SID 検証付き Windows 名前付きパイプ）を権威的に使用し、TCP へ暗黙にダウングレードしません。
 - **OS サービスおよびセルフアップデートの強化**：
   - `InstallService` は実行バイナリとすべての親ディレクトリの所有権および ACL／権限を検証し（Windows では `SYSTEM`/`Administrators`/`TrustedInstaller`、リパースポイントでないこと、および DACL／オブジェクト ACE を検証；Unix では `uid == 0` かつ `0o022` の書き込み権限がないことを検証）、環境変数の `PATH` への依存を拒否します。また、Windows タスク XML は `SY`/`BA` のみアクセス可能な保護ディレクトリ内に書き込み、すべてのサービス記述子を検証・エスケープします。
   - `nhctl update` は許可リストに登録された GitHub リリースホストへの HTTPS 通信を強制し、実行ファイルの置き換え前に `SHA256SUMS.txt` に対するフェイルクローズ方式の SHA-256 検証を行います。

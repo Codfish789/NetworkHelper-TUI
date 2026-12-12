@@ -10,7 +10,7 @@
 
 - **厳格なコントロールプレーン分離**：`nhctl` は DNS、hosts、プロキシ、CA の実装を一切内蔵せず、`NetworkHelper-Core` の Go パッケージもインポートしません。すべての状態と特権ネットワーク操作は `NetworkHelper-Core` 側に集約されており、**Control API v1** のみを介してアクセスします（Linux/macOS では `SO_PEERCRED` / `LOCAL_PEERCRED` によるピア UID 検証付き Unix ドメインソケット、Windows ではサーバー所有者 SID 検証付き Windows 名前付きパイプを優先使用し、利用できない場合のみループバック HTTP+SSE へフォールバックします）。
 - **内蔵 WebUI リバースプロキシ**：埋め込み SPA ダッシュボードを提供し、Core 資格情報をサーバー側に保持したまま Control API v1 リクエストを Core へリバースプロキシします。
-  - デフォルトでは `127.0.0.1:35567` にのみバインドし、ローカルのループバック利用ではトークンログインを必要としません。
+  - デフォルトでは `127.0.0.1:35567` にのみバインドし、Bearer トークン認証を有効化します（192 ビットの一時セッショントークンを自動生成し、起動 URL の `#token=...` 経由で渡します；ループバック上で無効化するには明示的に `--webui-auth=false` を指定してください）。
   - リッスンアドレスのカスタマイズ（`--webui-listen`）、任意の非ループバック LAN バインド（`--allow-lan`、`--webui-auth` の併用が必須）、Bearer トークン認証（`--webui-auth`：16 文字以上の静的トークンまたは一時セッショントークン＋短命の使い捨て SSE チケット）、および TLS（`--webui-tls-cert` / `--webui-tls-key`）に対応しています。
   - 厳格な `Content-Security-Policy`（`script-src 'self'`）、`Host` ヘッダーによる DNS リバインディング検証、厳密なホスト一致による `Origin` 検証、`Sec-Fetch-Site` Fetch Metadata 検証、および状態変更リクエストに対する `X-NH-Control: 1` ヘッダー検証を常時強制します。
 - **Core ライフサイクル管理と検証済みセルフアップデート**：`core-endpoint.json` を通じて稼働中の `NetworkHelper-Core` インスタンスを検出し、バックグラウンド Core デーモンの起動・停止や OS サービス（`systemd`、`launchd`、`SYSTEM` 権限で動作する Windows タスクスケジューラ）を強化されたバイナリ／ディレクトリ所有権および ACL チェック付きで管理します。さらに、許可リストに登録された GitHub リリースホストに対して、フェイルクローズ方式の SHA-256（`SHA256SUMS.txt`）検証付き HTTPS セルフアップデート（`nhctl update`）を実行します。
@@ -88,17 +88,17 @@ Windows PowerShell では、`$env:NETWORKHELPER_SECRET` で環境変数 `NETWORK
 
 ### 内蔵 WebUI
 
-デフォルトのループバック（`127.0.0.1:35567`、トークンログイン不要）で内蔵 WebUI を起動します：
+デフォルトのループバック（`127.0.0.1:35567`、自動生成の一時 Bearer セッショントークン認証が有効）で内蔵 WebUI を起動します：
 
 ```bash
 ./nhctl webui
 ```
 
-ループバック上で Bearer トークン認証を有効にするか、TLS 付きで LAN にバインドします（`--allow-lan` には `--webui-auth` が必須です）：
+ループバック上でカスタム静的トークンを使用するか、TLS 付きで LAN にバインドします（`--allow-lan` には `--webui-auth` が必須です）：
 
 ```bash
-# ループバック＋Bearer トークン認証（一時トークン、または --webui-token-file / NETWORKHELPER_WEBUI_TOKEN を使用）
-./nhctl --webui-listen 127.0.0.1:35567 --webui-auth webui
+# ループバック＋カスタム静的 Bearer トークン（ループバック上で認証を無効化するには --webui-auth=false）
+./nhctl --webui-listen 127.0.0.1:35567 --webui-token-file /path/to/webui.token webui
 
 # LAN アクセス＋Bearer トークン認証＋HTTPS TLS
 ./nhctl --webui-listen 0.0.0.0:35567 --allow-lan --webui-auth \

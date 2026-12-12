@@ -10,7 +10,7 @@
 
 - **Strict Control Plane Decoupling**: `nhctl` contains no embedded DNS, hosts, proxy, or CA implementation and never imports `NetworkHelper-Core` Go packages. All state and privileged network operations live in `NetworkHelper-Core`, accessed strictly over **Control API v1** (preferring OS-authenticated Unix Domain Sockets with `SO_PEERCRED` / `LOCAL_PEERCRED` peer UID verification on Linux/macOS or Windows Named Pipes with server Owner SID verification on Windows, with Loopback HTTP+SSE fallback).
 - **Embedded WebUI Reverse Proxy**: Serves an embedded single-page dashboard and proxies Control API v1 requests to Core while keeping Core credentials server-side.
-  - Binds `127.0.0.1:35567` by default with no token login required for local loopback use.
+  - Binds `127.0.0.1:35567` by default with Bearer token authentication enabled (auto-generating a 192-bit ephemeral session token delivered via `#token=...` in the printed launch URL; opt out on loopback only via `--webui-auth=false`).
   - Supports customizable listen address (`--webui-listen`), optional non-loopback LAN binding (`--allow-lan`, which requires `--webui-auth`), Bearer token authentication (`--webui-auth` with a static token `>= 16` chars or ephemeral session token plus short-lived single-use SSE tickets), and TLS (`--webui-tls-cert` / `--webui-tls-key`).
   - Always enforces strict `Content-Security-Policy` (`script-src 'self'`), `Host` DNS-rebinding checks, exact-host `Origin` validation, `Sec-Fetch-Site` Fetch Metadata checks, and `X-NH-Control: 1` on mutating requests.
 - **Core Lifecycle & Verified Self-Update**: Discovers running `NetworkHelper-Core` instances via `core-endpoint.json`, starts/stops background Core daemons, manages OS services (`systemd`, `launchd`, Windows Task Scheduler running as `SYSTEM`) with hardened binary/directory ownership and ACL checks, and performs fail-closed SHA-256 (`SHA256SUMS.txt`) verified HTTPS self-updates against allowlisted GitHub release hosts (`nhctl update`).
@@ -88,17 +88,17 @@ On Windows PowerShell, set `NETWORKHELPER_SECRET` via `$env:NETWORKHELPER_SECRET
 
 ### Built-in WebUI
 
-Start the embedded WebUI on default loopback (`127.0.0.1:35567`, no token login required):
+Start the embedded WebUI on default loopback (`127.0.0.1:35567`, authenticated with an auto-generated ephemeral Bearer session token):
 
 ```bash
 ./nhctl webui
 ```
 
-Enable Bearer token authentication on loopback or bind to LAN with TLS (`--allow-lan` requires `--webui-auth`):
+Use a custom static Bearer token on loopback or bind to LAN with TLS (`--allow-lan` requires `--webui-auth`):
 
 ```bash
-# Loopback with Bearer token auth (ephemeral token, or use --webui-token-file / NETWORKHELPER_WEBUI_TOKEN)
-./nhctl --webui-listen 127.0.0.1:35567 --webui-auth webui
+# Loopback with a custom static Bearer token (or pass --webui-auth=false to opt out on loopback)
+./nhctl --webui-listen 127.0.0.1:35567 --webui-token-file /path/to/webui.token webui
 
 # LAN access with Bearer token auth and HTTPS TLS
 ./nhctl --webui-listen 0.0.0.0:35567 --allow-lan --webui-auth \

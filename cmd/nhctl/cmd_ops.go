@@ -555,7 +555,7 @@ func runLogsCommandInternal(ctx context.Context, cli *client.Client, prov *clien
 	// Stream mode (--follow / -f) with automatic reconnect & exponential backoff on EOF / Core restart.
 	for _, l := range entries {
 		if asJSON {
-			_ = json.NewEncoder(os.Stdout).Encode(l)
+			printJSONLine(l)
 		} else {
 			fmt.Println(formatLogLine(l, *showFields))
 		}
@@ -594,7 +594,7 @@ func runLogsCommandInternal(ctx context.Context, cli *client.Client, prov *clien
 				return
 			}
 			if asJSON {
-				_ = json.NewEncoder(os.Stdout).Encode(l)
+				printJSONLine(l)
 			} else {
 				fmt.Println(formatLogLine(l, *showFields))
 			}

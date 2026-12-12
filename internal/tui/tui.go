@@ -37,6 +37,7 @@ type App struct {
 	lang            i18n.Lang
 	coreBin         string
 	coreIPC         string
+	coreIPCExplicit bool
 	dataDir         string
 	dataDirExplicit bool
 
@@ -55,6 +56,7 @@ type Options struct {
 	Lang                 i18n.Lang
 	CoreBinary           string
 	CoreIPC              string
+	CoreIPCExplicit      bool
 	DataDir              string
 	DataDirExplicit      bool
 	WebUIListen          string
@@ -104,6 +106,7 @@ func New(opts Options) *App {
 		lang:            opts.Lang,
 		coreBin:         opts.CoreBinary,
 		coreIPC:         opts.CoreIPC,
+		coreIPCExplicit: opts.CoreIPCExplicit,
 		dataDir:         opts.DataDir,
 		dataDirExplicit: opts.DataDirExplicit,
 	}

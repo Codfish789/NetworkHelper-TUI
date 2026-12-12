@@ -47,3 +47,26 @@ func TestFormatFieldsAndFormatBytes(t *testing.T) {
 		t.Fatalf("unexpected FormatBytes outputs: %q %q %q", FormatBytes(0), FormatBytes(1536), FormatBytes(2*1024*1024))
 	}
 }
+
+func TestHardeningSanitizeC1RawBytesBidiAndCJKPreservation(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"raw-c1-csi", "hi\x9b31mRED\x9b0m", "hiRED"},
+		{"raw-c1-osc", "a\x9d0;pwn\x07b", "ab"},
+		{"raw-c1-dcs", "a\x90dcs-payload\x9cb", "ab"},
+		{"utf8-c1-osc-st", "ok\u009d0;evil-title\u009cdone", "okdone"},
+		{"utf8-c1-dcs-esc-st", "ok\u0090payload\x1b\\done", "okdone"},
+		{"utf8-c1-apc-st", "ok\u009fapc-secret\u009cdone", "okdone"},
+		{"bidi-overrides", "safe\u202eevil\u202c\u2066iso\u2069end", "safeevilisoend"},
+		{"cjk-preserved", "你好世界日本語繁體中文", "你好世界日本語繁體中文"},
+		{"mixed-cjk-and-c1", "你好\x9b31m世界\u202eテスト\u009d0;title\x07！", "你好世界テスト！"},
+	}
+	for _, tc := range cases {
+		if got := Sanitize(tc.in); got != tc.want {
+			t.Errorf("%s: Sanitize(%q) = %q, want %q", tc.name, tc.in, got, tc.want)
+		}
+	}
+}

@@ -21,6 +21,12 @@ import (
 )
 
 func TestWebUIDefaultLoopbackNoAuthAndSecurityGuards(t *testing.T) {
+	// DefaultConfig() requires Bearer token authentication on loopback by default.
+	defCfg := DefaultConfig()
+	if !defCfg.RequireAuth || defCfg.AllowLAN || defCfg.Listen != DefaultListen {
+		t.Fatalf("unexpected DefaultConfig(): %+v", defCfg)
+	}
+
 	const coreSecret = "core-secret-xyz"
 	coreMock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+coreSecret {
@@ -342,26 +348,38 @@ func TestWebUICustomizableConfigGuardrailsAndPersistence(t *testing.T) {
 		t.Fatalf("expected 403 for unauthenticated TLS path PATCH, got %d", tlsResp.StatusCode)
 	}
 
-	// Enabling requireAuth + static token (>=16 chars) over local loopback succeeds.
+	// Unauthenticated PATCH attempting to set a static token MUST be rejected (403).
 	const staticTok = "my-custom-static-token-2026"
-	authPatch := bytes.NewBufferString(`{"requireAuth":true,"token":"` + staticTok + `"}`)
+	badTokPatch := bytes.NewBufferString(`{"requireAuth":true,"token":"` + staticTok + `"}`)
+	badTokReq, _ := http.NewRequest(http.MethodPatch, baseURL+"/webui/config", badTokPatch)
+	badTokReq.Header.Set("X-NH-Control", "1")
+	badTokResp, err := http.DefaultClient.Do(badTokReq)
+	if err != nil {
+		t.Fatalf("unauth static token patch error: %v", err)
+	}
+	_ = badTokResp.Body.Close()
+	if badTokResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for unauthenticated static token PATCH, got %d", badTokResp.StatusCode)
+	}
+
+	// Enabling requireAuth (ephemeral session token, no static token) over local loopback succeeds.
+	authPatch := bytes.NewBufferString(`{"requireAuth":true}`)
 	req, _ := http.NewRequest(http.MethodPatch, baseURL+"/webui/config", authPatch)
 	req.Header.Set("X-NH-Control", "1")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("PATCH /webui/config (enable auth) failed: resp=%v err=%v", resp, err)
 	}
-	rawResp, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
-	if strings.Contains(string(rawResp), staticTok) {
-		t.Fatalf("raw token must never be echoed in PublicConfig response: %s", string(rawResp))
-	}
 	_ = srv.Stop()
 
-	// Phase 2: Restart with auth enabled + static token -> authenticated PATCH can enable allowLan=true.
+	// Phase 2: Restart with auth enabled (ephemeral token) -> authenticated PATCH can set static token + allowLan=true.
 	loaded1, err := LoadConfig(cfgPath)
 	if err != nil {
 		t.Fatalf("LoadConfig phase 1 failed: %v", err)
+	}
+	if !loaded1.RequireAuth || loaded1.Token != "" {
+		t.Fatalf("unexpected phase 1 persisted config: %+v", loaded1)
 	}
 	srv2 := NewServer(Options{
 		Listen:      "127.0.0.1:0",
@@ -372,35 +390,55 @@ func TestWebUICustomizableConfigGuardrailsAndPersistence(t *testing.T) {
 	})
 	u2, err := srv2.Start()
 	if err != nil {
-		t.Fatalf("Start with static token failed: %v", err)
+		t.Fatalf("Start with ephemeral token failed: %v", err)
 	}
-	if strings.Contains(u2, staticTok) {
-		t.Fatalf("static token must not be printed in launch URL: %s", u2)
+	parts2 := strings.Split(u2, "#token=")
+	if len(parts2) != 2 || parts2[1] == "" {
+		t.Fatalf("expected ephemeral #token= in phase 2 launch URL, got %q", u2)
 	}
-	baseURL2 := strings.TrimRight(u2, "/")
+	baseURL2, ephTok := strings.TrimRight(parts2[0], "/"), parts2[1]
 
-	req2, _ := http.NewRequest(http.MethodPatch, baseURL2+"/webui/config", bytes.NewBufferString(`{"listen":"0.0.0.0:35599","allowLan":true,"requireAuth":true}`))
-	req2.Header.Set("Authorization", "Bearer "+staticTok)
+	req2, _ := http.NewRequest(http.MethodPatch, baseURL2+"/webui/config", bytes.NewBufferString(`{"listen":"0.0.0.0:35599","allowLan":true,"requireAuth":true,"token":"`+staticTok+`"}`))
+	req2.Header.Set("Authorization", "Bearer "+ephTok)
 	req2.Header.Set("X-NH-Control", "1")
 	resp2, err := http.DefaultClient.Do(req2)
 	if err != nil || resp2.StatusCode != http.StatusOK {
-		t.Fatalf("authenticated LAN PATCH failed: resp=%v err=%v", resp2, err)
+		t.Fatalf("authenticated LAN+token PATCH failed: resp=%v err=%v", resp2, err)
+	}
+	rawResp2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if strings.Contains(string(rawResp2), staticTok) {
+		t.Fatalf("raw token must never be echoed in PublicConfig response: %s", string(rawResp2))
 	}
 	var pub2 PublicConfig
-	_ = json.NewDecoder(resp2.Body).Decode(&pub2)
-	_ = resp2.Body.Close()
+	_ = json.Unmarshal(rawResp2, &pub2)
 	if !pub2.AllowLAN || !pub2.RequireAuth || !pub2.TokenConfigured || !pub2.RestartRequired {
 		t.Fatalf("unexpected updated PublicConfig: %+v", pub2)
 	}
 	_ = srv2.Stop()
 
-	// Reload persisted config from disk and confirm all custom fields survived.
+	// Phase 3: Restart with saved static token -> static token must never be printed in launch URL.
 	loaded2, err := LoadConfig(cfgPath)
 	if err != nil {
 		t.Fatalf("LoadConfig phase 2 failed: %v", err)
 	}
 	if loaded2.Listen != "0.0.0.0:35599" || !loaded2.AllowLAN || !loaded2.RequireAuth || loaded2.Token != staticTok {
 		t.Fatalf("unexpected persisted config: %+v", loaded2)
+	}
+	srv3 := NewServer(Options{
+		Listen:      "127.0.0.1:0",
+		RequireAuth: loaded2.RequireAuth,
+		Token:       loaded2.Token,
+		ConfigPath:  cfgPath,
+		Client:      client.New(client.Config{HTTPURL: coreMock.URL}),
+	})
+	u3, err := srv3.Start()
+	if err != nil {
+		t.Fatalf("Start with static token failed: %v", err)
+	}
+	_ = srv3.Stop()
+	if strings.Contains(u3, staticTok) {
+		t.Fatalf("static token must not be printed in launch URL: %s", u3)
 	}
 }
 
@@ -460,6 +498,7 @@ func TestWebUIV12HardeningGuards(t *testing.T) {
 	if err := os.WriteFile(unknownCfg, []byte(`{"require_auth":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	setTestFilePrivate(t, unknownCfg)
 	if _, err := LoadConfig(unknownCfg); err == nil {
 		t.Fatalf("expected LoadConfig to reject unknown field 'require_auth'")
 	}
@@ -467,6 +506,7 @@ func TestWebUIV12HardeningGuards(t *testing.T) {
 	if err := os.WriteFile(trailingCfg, []byte(`{"listen":"127.0.0.1:35567"}{"extra":1}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	setTestFilePrivate(t, trailingCfg)
 	if _, err := LoadConfig(trailingCfg); err == nil {
 		t.Fatalf("expected LoadConfig to reject trailing JSON data")
 	}

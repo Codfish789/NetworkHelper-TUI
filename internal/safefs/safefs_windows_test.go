@@ -3,6 +3,7 @@
 package safefs
 
 import (
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"testing"
@@ -91,7 +92,108 @@ func TestWindowsCheckAndReadPrivateFile(t *testing.T) {
 	if err := CheckPrivateFile(dir); err == nil {
 		t.Fatalf("expected directory to be rejected by CheckPrivateFile")
 	}
-	if err := inspectPrivateWindowsDACL(`C:\test`, nil); err == nil {
+	if err := inspectPrivateWindowsDACL(`C:\test`, nil, tu.User.Sid); err == nil {
 		t.Fatalf("expected null DACL to be rejected")
+	}
+}
+
+func buildSyntheticPrivateACL(t *testing.T, aceBytes ...[]byte) []byte {
+	t.Helper()
+	total := 8
+	for _, a := range aceBytes {
+		total += len(a)
+	}
+	buf := make([]byte, total)
+	buf[0] = 2 // ACL_REVISION
+	binary.LittleEndian.PutUint16(buf[2:4], uint16(total))
+	binary.LittleEndian.PutUint16(buf[4:6], uint16(len(aceBytes)))
+	off := 8
+	for _, a := range aceBytes {
+		copy(buf[off:], a)
+		off += len(a)
+	}
+	return buf
+}
+
+func TestWindowsPrivateDACLStrictAllowlistAndOpenAppendACL(t *testing.T) {
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatalf("GetTokenUser: %v", err)
+	}
+	userSID := tu.User.Sid.String()
+	dir := t.TempDir()
+
+	// 1. Strict allowlist rejects INTERACTIVE (S-1-5-4), ALL APPLICATION PACKAGES (S-1-15-2-1),
+	//    and another distinct user SID even when not in the old 6-SID denylist.
+	for _, tc := range []struct {
+		name string
+		sid  string
+	}{
+		{"interactive", "S-1-5-4"},
+		{"app-packages", "S-1-15-2-1"},
+		{"other-user", "S-1-5-21-123456789-123456789-123456789-1001"},
+	} {
+		sddl := "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID + ")(A;;FR;;;" + tc.sid + ")"
+		sd, err := windows.SecurityDescriptorFromString(sddl)
+		if err != nil {
+			t.Fatalf("SecurityDescriptorFromString(%s): %v", tc.name, err)
+		}
+		dacl, _, err := sd.DACL()
+		if err != nil {
+			t.Fatalf("sd.DACL(%s): %v", tc.name, err)
+		}
+		if err := inspectPrivateWindowsDACL(`C:\test\secret`, dacl, tu.User.Sid); err == nil {
+			t.Errorf("expected unauthorized SID %s (%s) to be rejected by strict allowlist", tc.name, tc.sid)
+		}
+	}
+
+	// 2. Known Deny ACE alongside allowlisted SIDs passes cleanly.
+	denySD, err := windows.SecurityDescriptorFromString("D:P(D;;FR;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;" + userSID + ")")
+	if err != nil {
+		t.Fatalf("SecurityDescriptorFromString(deny): %v", err)
+	}
+	denyDACL, _, err := denySD.DACL()
+	if err != nil {
+		t.Fatalf("denySD.DACL(): %v", err)
+	}
+	if err := inspectPrivateWindowsDACL(`C:\test\secret`, denyDACL, tu.User.Sid); err != nil {
+		t.Fatalf("expected known Deny ACE + allowlisted principals to pass, got %v", err)
+	}
+
+	// 3. Unknown ACE type (0x7f) fails closed.
+	unknownACE := make([]byte, 12)
+	unknownACE[0] = 0x7f
+	binary.LittleEndian.PutUint16(unknownACE[2:4], uint16(len(unknownACE)))
+	unknownACL := buildSyntheticPrivateACL(t, unknownACE)
+	if err := inspectPrivateWindowsDACL(`C:\test\secret`, (*windows.ACL)(unsafe.Pointer(&unknownACL[0])), tu.User.Sid); err == nil {
+		t.Fatalf("expected unknown ACE type 0x7f to fail closed")
+	}
+
+	// 4. OpenAppendRegularNoFollow with perm 0o600 creates a file with SE_DACL_PROTECTED that passes CheckPrivateFile.
+	appendPath := filepath.Join(dir, "audit.log")
+	f, err := OpenAppendRegularNoFollow(appendPath, 0o600)
+	if err != nil {
+		t.Fatalf("OpenAppendRegularNoFollow: %v", err)
+	}
+	if _, err := f.Write([]byte("line-1\n")); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckPrivateFile(appendPath); err != nil {
+		t.Fatalf("expected OpenAppendRegularNoFollow(0o600) file to pass CheckPrivateFile, got: %v", err)
+	}
+	sd, err := windows.GetNamedSecurityInfo(appendPath, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil {
+		t.Fatalf("GetNamedSecurityInfo: %v", err)
+	}
+	ctrl, _, err := sd.Control()
+	if err != nil {
+		t.Fatalf("sd.Control: %v", err)
+	}
+	if ctrl&windows.SE_DACL_PROTECTED == 0 {
+		t.Fatalf("expected SE_DACL_PROTECTED on OpenAppendRegularNoFollow(0o600) file, got control=0x%x", ctrl)
 	}
 }

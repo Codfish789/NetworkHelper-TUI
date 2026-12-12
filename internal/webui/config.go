@@ -21,7 +21,8 @@ const DefaultListen = "127.0.0.1:35567"
 const minStaticTokenLen = 16
 
 // Config holds persisted user customization for the built-in WebUI server.
-// By default, WebUI listens only on 127.0.0.1 and does not require token login;
+// By default, WebUI listens only on 127.0.0.1 and requires Bearer token authentication
+// (auto-generating a 192-bit ephemeral token when no static token is configured);
 // all fields can be customized via webui.json, CLI flags, TUI, or the WebUI Settings view.
 type Config struct {
 	Listen      string `json:"listen"`
@@ -32,12 +33,12 @@ type Config struct {
 	TLSKeyFile  string `json:"tlsKeyFile,omitempty"`
 }
 
-// DefaultConfig returns the default WebUI settings (127.0.0.1 only, no token auth required).
+// DefaultConfig returns the default WebUI settings (127.0.0.1 loopback only, token auth enabled).
 func DefaultConfig() Config {
 	return Config{
 		Listen:      DefaultListen,
 		AllowLAN:    false,
-		RequireAuth: false,
+		RequireAuth: true,
 	}
 }
 
@@ -114,13 +115,14 @@ func NormalizeConfig(cfg Config) Config {
 }
 
 // LoadConfig loads WebUI configuration from path, returning DefaultConfig when absent.
-// Unknown JSON fields, trailing JSON data, symlinks, or invalid configs return an error so callers fail closed.
+// Unknown JSON fields, trailing JSON data, symlinks, non-private file permissions, or invalid
+// configs return an error so callers fail closed.
 func LoadConfig(path string) (Config, error) {
 	cfg := DefaultConfig()
 	if strings.TrimSpace(path) == "" {
 		return cfg, nil
 	}
-	raw, err := safefs.ReadBoundedRegularFile(path, maxConfigBytes)
+	raw, err := safefs.ReadBoundedPrivateFile(path, maxConfigBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return cfg, nil

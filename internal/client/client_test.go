@@ -100,12 +100,14 @@ func TestValidateCoreURL(t *testing.T) {
 
 func TestDiscoverRejectsNonLoopbackAndAcceptsValidLoopback(t *testing.T) {
 	dir := t.TempDir()
+	setClientTestPrivateDir(t, dir)
 	epPath := filepath.Join(dir, "core-endpoint.json")
 
 	// Malicious non-loopback descriptor must be rejected.
 	if err := os.WriteFile(epPath, []byte(`{"httpUrl":"http://evil.example:35566","secret":"stolen-secret-0123456789"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	setClientTestPrivateFile(t, epPath)
 	if _, ok := readSafeDescriptor(epPath); ok {
 		t.Fatalf("expected non-loopback core-endpoint.json to be rejected")
 	}
@@ -121,6 +123,7 @@ func TestDiscoverRejectsNonLoopbackAndAcceptsValidLoopback(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	setClientTestPrivateFile(t, epPath)
 	desc, ok := readSafeDescriptor(epPath)
 	if !ok {
 		t.Fatalf("expected valid loopback core-endpoint.json to be accepted")
@@ -468,6 +471,8 @@ func TestMultiProviderCDNTypesAndSecretConfiguredHint(t *testing.T) {
 	defer unauthSrv.Close()
 
 	dir := t.TempDir()
+	setClientTestPrivateDir(t, dir)
+	epPath := filepath.Join(dir, "core-endpoint.json")
 	epBytes, _ := json.Marshal(EndpointDescriptor{
 		InstanceID:       "inst-1",
 		ProtocolVersion:  "1.0",
@@ -476,9 +481,10 @@ func TestMultiProviderCDNTypesAndSecretConfiguredHint(t *testing.T) {
 		SecretSource:     "file",
 		SecretFile:       "/etc/networkhelper/core.secret",
 	})
-	if err := os.WriteFile(filepath.Join(dir, "core-endpoint.json"), epBytes, 0o600); err != nil {
+	if err := os.WriteFile(epPath, epBytes, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	setClientTestPrivateFile(t, epPath)
 
 	prov := NewProvider(Config{DataDir: dir})
 	defer prov.Close()
@@ -1104,5 +1110,90 @@ func TestSnapshotDisplayProxySNIModeAndSuppressUnanchoredResync(t *testing.T) {
 	}
 	if lastReportedSeq != 41 || lastReportedInst != "inst-Z" {
 		t.Fatalf("unexpected OnState: seq=%d inst=%q", lastReportedSeq, lastReportedInst)
+	}
+}
+
+func TestClientIPCAuthoritativeNoTCPDowngradeAndUnverifiedDefaultSecretFailClosed(t *testing.T) {
+	var tcpHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tcpHits.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"configVersion":1}`)
+	}))
+	defer srv.Close()
+
+	missingIPC := filepath.Join(t.TempDir(), "nonexistent-core.sock")
+	if runtime.GOOS == "windows" {
+		missingIPC = `\\.\pipe\nh-nonexistent-hardening-ipc-test`
+	}
+
+	// 1. endpointReachable MUST NOT fall back to TCP when IPCPath is non-empty and unreachable.
+	if endpointReachable(EndpointDescriptor{HTTPURL: srv.URL, IPCPath: missingIPC}) {
+		t.Fatalf("expected endpointReachable to return false when IPCPath is unreachable (must not probe TCP)")
+	}
+	if tcpHits.Load() != 0 {
+		t.Fatalf("expected 0 TCP hits during endpointReachable with unreachable IPCPath, got %d", tcpHits.Load())
+	}
+
+	// 2. Explicit or discovered IPCPath is authoritative: client MUST fail over IPC and NEVER downgrade to TCP.
+	cliExplicit := New(Config{
+		HTTPURL: srv.URL,
+		IPCPath: missingIPC,
+		Secret:  "ipc-authoritative-secret-0123456789",
+		Timeout: 500 * time.Millisecond,
+	})
+	defer cliExplicit.Close()
+	if !cliExplicit.usingIPC {
+		t.Fatalf("expected usingIPC=true when IPCPath is set")
+	}
+	if _, err := cliExplicit.Snapshot(context.Background()); err == nil {
+		t.Fatalf("expected Snapshot over nonexistent IPCPath to fail")
+	}
+	if tcpHits.Load() != 0 {
+		t.Fatalf("expected 0 TCP hits after failed IPC request (must never downgrade to TCP), got %d", tcpHits.Load())
+	}
+
+	cliDiscovered := newWithDescriptor(Config{
+		HTTPURL: srv.URL,
+		IPCPath: missingIPC,
+		Secret:  "ipc-authoritative-secret-0123456789",
+		Timeout: 500 * time.Millisecond,
+	}, EndpointDescriptor{
+		HTTPURL: srv.URL,
+		IPCPath: missingIPC,
+		Secret:  "ipc-authoritative-secret-0123456789",
+	}, true)
+	defer cliDiscovered.Close()
+	if !cliDiscovered.usingIPC {
+		t.Fatalf("expected usingIPC=true for discovered IPC descriptor")
+	}
+	if _, err := cliDiscovered.Snapshot(context.Background()); err == nil {
+		t.Fatalf("expected discovered IPC Snapshot over nonexistent pipe/socket to fail")
+	}
+	if tcpHits.Load() != 0 {
+		t.Fatalf("expected 0 TCP hits for discovered IPC descriptor, got %d", tcpHits.Load())
+	}
+
+	// 3. Hardcoded default fallback (no discovered descriptor, no explicit HTTPURL/IPCPath):
+	//    - WITH a secret -> MUST fail closed (never leak Bearer secret to unverified default port).
+	//    - WITHOUT a secret -> allowed cleanly (cli.Err() == nil).
+	cliWithSecret := newWithDescriptor(Config{
+		DataDir: t.TempDir(),
+		Secret:  "user-provided-secret-0123456789",
+	}, EndpointDescriptor{}, false)
+	defer cliWithSecret.Close()
+	if cliWithSecret.Err() == nil {
+		t.Fatalf("expected cli.Err() != nil when falling back to unverified default endpoint with Secret set")
+	}
+	if _, err := cliWithSecret.Snapshot(context.Background()); err == nil {
+		t.Fatalf("expected Snapshot to fail closed with Secret on unverified default endpoint")
+	}
+
+	cliNoSecret := newWithDescriptor(Config{
+		DataDir: t.TempDir(),
+	}, EndpointDescriptor{}, false)
+	defer cliNoSecret.Close()
+	if cliNoSecret.Err() != nil {
+		t.Fatalf("expected cli.Err() == nil when falling back to default endpoint without Secret, got %v", cliNoSecret.Err())
 	}
 }

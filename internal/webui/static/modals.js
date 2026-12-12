@@ -212,7 +212,7 @@
     }
 
     const latestText = info?.latestVersion ? `v${info.latestVersion}` : (info?.noReleaseYet ? "-" : "-");
-    const safeReleaseUrl = (typeof info?.releaseUrl === "string" && info.releaseUrl.startsWith("https://github.com/"))
+    const safeReleaseUrl = (typeof info?.releaseUrl === "string" && info.releaseUrl.startsWith("https://github.com/Codfish789/NetworkHelper-TUI/releases/"))
       ? info.releaseUrl
       : "";
 

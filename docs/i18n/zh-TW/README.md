@@ -10,7 +10,7 @@
 
 - **嚴格的控制平面解耦**：`nhctl` 不包含任何內嵌的 DNS、hosts、代理或 CA 實作，也從不匯入 `NetworkHelper-Core` 的 Go 套件。所有運作狀態與特權網路操作均保留於 `NetworkHelper-Core` 中，嚴格透過 **Control API v1** 存取（在 Linux/macOS 上優先使用具備 `SO_PEERCRED` / `LOCAL_PEERCRED` 對端 UID 驗證的 Unix Domain Socket，在 Windows 上優先使用具備伺服器擁有者 SID 驗證的 Windows 具名管道，無法使用時則退回本機迴環 HTTP+SSE）。
 - **內建 WebUI 反向代理**：提供內嵌的單頁式儀表板，並將 Control API v1 請求反向代理至 Core，同時將 Core 憑證與金鑰嚴格保留在伺服器端。
-  - 預設僅繫結 `127.0.0.1:35567`，本機迴環存取無須權杖登入。
+  - 預設僅繫結 `127.0.0.1:35567` 並啟用 Bearer 權杖驗證（自動產生 192 位元臨時工作階段權杖並透過啟動網址中的 `#token=...` 傳遞；本機迴環僅在明確指定 `--webui-auth=false` 時停用）。
   - 支援自訂監聽位址（`--webui-listen`）、選用的非迴環區域網路繫結（`--allow-lan`，必須搭配 `--webui-auth` 使用）、Bearer 權杖驗證（`--webui-auth`，支援長度 `>= 16` 個字元的靜態權杖或臨時工作階段權杖，並結合短效一次性 SSE 票證），以及 TLS（`--webui-tls-cert` / `--webui-tls-key`）。
   - 始終強制執行嚴格的 `Content-Security-Policy`（`script-src 'self'`）、`Host` 標頭 DNS 重新繫結檢查、精確主機 `Origin` 驗證、`Sec-Fetch-Site` Fetch Metadata 檢查，以及針對變更型請求的 `X-NH-Control: 1` 標頭驗證。
 - **Core 生命週期管理與經驗證的自動更新**：透過 `core-endpoint.json` 探索執行中的 `NetworkHelper-Core` 執行個體，啟動／停止背景 Core 常駐程式，管理作業系統服務（`systemd`、`launchd` 及以 `SYSTEM` 身分執行的 Windows 工作排程器）並執行強化的執行檔／目錄擁有權與 ACL 檢查，同時支援針對白名單 GitHub Release 主機的失敗關閉式（fail-closed）SHA-256（`SHA256SUMS.txt`）HTTPS 自動更新驗證（`nhctl update`）。
@@ -88,17 +88,17 @@
 
 ### 內建 WebUI
 
-在預設本機迴環位址（`127.0.0.1:35567`，無須權杖登入）啟動內建 WebUI：
+在預設本機迴環位址（`127.0.0.1:35567`，預設啟用自動產生的臨時 Bearer 工作階段權杖驗證）啟動內建 WebUI：
 
 ```bash
 ./nhctl webui
 ```
 
-在迴環位址啟用 Bearer 權杖驗證，或搭配 TLS 繫結至區域網路（`--allow-lan` 必須同時啟用 `--webui-auth`）：
+在迴環位址使用自訂靜態權杖，或搭配 TLS 繫結至區域網路（`--allow-lan` 必須同時啟用 `--webui-auth`）：
 
 ```bash
-# 本機迴環 + Bearer 權杖驗證（臨時權杖，或使用 --webui-token-file / NETWORKHELPER_WEBUI_TOKEN）
-./nhctl --webui-listen 127.0.0.1:35567 --webui-auth webui
+# 本機迴環 + 自訂靜態 Bearer 權杖（如需在迴環停用驗證可明確傳入 --webui-auth=false）
+./nhctl --webui-listen 127.0.0.1:35567 --webui-token-file /path/to/webui.token webui
 
 # 區域網路存取 + Bearer 權杖驗證 + HTTPS TLS
 ./nhctl --webui-listen 0.0.0.0:35567 --allow-lan --webui-auth \

@@ -16,6 +16,7 @@ import (
 
 	"github.com/Codfish789/NetworkHelper-TUI/internal/client"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/updater"
+	"github.com/Codfish789/NetworkHelper-TUI/internal/webui"
 )
 
 func TestParseCLIArgsGlobalBeforeAndAfterSubcommand(t *testing.T) {
@@ -95,6 +96,7 @@ func TestReadSecretFromFileOrEnvValidation(t *testing.T) {
 	if err := os.WriteFile(validPath, []byte("  super-secret-value-12345  \n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	setCLITestFilePrivate(t, validPath)
 	got, err := readSecretFromFileOrEnv(validPath, "UNUSED_ENV")
 	if err != nil || got != "super-secret-value-12345" {
 		t.Fatalf("expected trimmed secret, got %q err=%v", got, err)
@@ -116,21 +118,30 @@ func TestParseBoolStrict(t *testing.T) {
 func TestV12CLIFailClosedAndFlagHardening(t *testing.T) {
 	// 1. Corrupt webui.json MUST fail closed (exit 2) on `nhctl webui`.
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "webui.json"), []byte(`{"require_auth": true}`), 0o600); err != nil {
+	corruptPath := filepath.Join(dir, "webui.json")
+	if err := os.WriteFile(corruptPath, []byte(`{"require_auth": true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	setCLITestFilePrivate(t, corruptPath)
 	if code := run([]string{"webui", "--data-dir", dir}); code != 2 {
 		t.Fatalf("expected exit 2 on corrupt webui.json, got %d", code)
 	}
 
-	// 2. --webui-token-file without --webui-auth or with --webui-auth=false must fail closed (exit 2).
+	// 2. --webui-token-file when requireAuth=false (via webui.json or --webui-auth=false) must fail closed (exit 2).
 	tokDir := t.TempDir()
 	tokPath := filepath.Join(tokDir, "webui.token")
 	if err := os.WriteFile(tokPath, []byte("strong-webui-token-123456\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	setCLITestFilePrivate(t, tokPath)
+	if err := webui.SaveConfig(filepath.Join(tokDir, "webui.json"), webui.Config{
+		Listen:      webui.DefaultListen,
+		RequireAuth: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	if code := run([]string{"webui", "--data-dir", tokDir, "--webui-token-file", tokPath}); code != 2 {
-		t.Fatalf("expected exit 2 when --webui-token-file is passed without --webui-auth, got %d", code)
+		t.Fatalf("expected exit 2 when --webui-token-file is passed while webui.json has requireAuth=false, got %d", code)
 	}
 	if code := run([]string{"webui", "--data-dir", tokDir, "--webui-token-file", tokPath, "--webui-auth=false"}); code != 2 {
 		t.Fatalf("expected exit 2 when --webui-token-file conflicts with --webui-auth=false, got %d", code)
@@ -243,9 +254,19 @@ func TestWebUITokenEnvDoesNotBreakNonWebUICommands(t *testing.T) {
 		t.Fatalf("expected `nhctl doctor` to exit 0 with NETWORKHELPER_WEBUI_TOKEN set, got %d", code)
 	}
 
-	// Meanwhile `nhctl webui` without --webui-auth MUST still fail closed (exit 2).
-	if code := run([]string{"webui", "--data-dir", t.TempDir()}); code != 2 {
-		t.Fatalf("expected `nhctl webui` to exit 2 when NETWORKHELPER_WEBUI_TOKEN is set without --webui-auth, got %d", code)
+	// Meanwhile `nhctl webui` with requireAuth=false (persisted or --webui-auth=false) MUST fail closed (exit 2) when NETWORKHELPER_WEBUI_TOKEN is set.
+	noAuthDir := t.TempDir()
+	if err := webui.SaveConfig(filepath.Join(noAuthDir, "webui.json"), webui.Config{
+		Listen:      webui.DefaultListen,
+		RequireAuth: false,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if code := run([]string{"webui", "--data-dir", noAuthDir}); code != 2 {
+		t.Fatalf("expected `nhctl webui` to exit 2 when NETWORKHELPER_WEBUI_TOKEN is set and webui.json has requireAuth=false, got %d", code)
+	}
+	if code := run([]string{"webui", "--data-dir", t.TempDir(), "--webui-auth=false"}); code != 2 {
+		t.Fatalf("expected `nhctl webui --webui-auth=false` to exit 2 when NETWORKHELPER_WEBUI_TOKEN is set, got %d", code)
 	}
 }
 
@@ -1061,7 +1082,7 @@ func captureStdout(t *testing.T, fn func()) string {
 }
 
 func TestPass9CLIHardeningCommandsAndLogsFollow(t *testing.T) {
-	// 1. TUI-M2: --secret-file, --webui-token-file, and --webui-tls-key reject world-readable files.
+	// 1. --secret-file, --webui-token-file, and --webui-tls-key reject world-readable files.
 	secDir := t.TempDir()
 	secFile := filepath.Join(secDir, "core.secret")
 	if err := os.WriteFile(secFile, []byte("super-secret-token-0123456789\n"), 0o600); err != nil {
@@ -1085,7 +1106,7 @@ func TestPass9CLIHardeningCommandsAndLogsFollow(t *testing.T) {
 		t.Fatalf("expected owner-private secret file to succeed, got %q err=%v", got, err)
 	}
 
-	// 2. TUI-L1: nhctl version --json and nhctl core status/stop/path --json emit valid JSON.
+	// 2. nhctl version --json and nhctl core status/stop/path --json emit valid JSON.
 	verOut := captureStdout(t, func() {
 		if code := run([]string{"version", "--json"}); code != 0 {
 			t.Errorf("version --json exited %d", code)
@@ -1110,8 +1131,8 @@ func TestPass9CLIHardeningCommandsAndLogsFollow(t *testing.T) {
 		t.Fatalf("expected valid JSON from `core path --json`, got %q (err=%v)", pathOut, err)
 	}
 
-	// 3. Mock Core for TUI-M3 (persisted vs active SNI mode), TUI-M4 (redirect & resolvers),
-	//    TUI-L1 (core status/stop --json), TUI-L2 (fs.Bool flags), TUI-L3 (TTY sanitization).
+	// 3. Mock Core for  (persisted vs active SNI mode),  (redirect & resolvers),
+	//     (core status/stop --json),  (fs.Bool flags),  (TTY sanitization).
 	var redirectInstalls, redirectRemoves, coreShutdowns int
 	var lastResolverDomain string
 	var lastRule client.Rule
@@ -1172,7 +1193,7 @@ func TestPass9CLIHardeningCommandsAndLogsFollow(t *testing.T) {
 	}))
 	defer mockCore.Close()
 
-	// TUI-M3: status and proxy status display "auto (active: none)" when persisted config differs from running proxy.
+	// status and proxy status display "auto (active: none)" when persisted config differs from running proxy.
 	statusOut := captureStdout(t, func() {
 		if code := run([]string{"status", "--core-url", mockCore.URL}); code != 0 {
 			t.Errorf("status exited %d", code)
@@ -1190,7 +1211,7 @@ func TestPass9CLIHardeningCommandsAndLogsFollow(t *testing.T) {
 		t.Fatalf("expected proxy status to show persisted+active SNI mode, got:\n%s", proxyOut)
 	}
 
-	// TUI-M4: redirect status/install/remove & resolvers bench (text + --json).
+	// redirect status/install/remove & resolvers bench (text + --json).
 	redirOut := captureStdout(t, func() {
 		if code := run([]string{"redirect", "status", "--json", "--core-url", mockCore.URL}); code != 0 {
 			t.Errorf("redirect status --json exited %d", code)
@@ -1216,7 +1237,7 @@ func TestPass9CLIHardeningCommandsAndLogsFollow(t *testing.T) {
 		t.Fatalf("unexpected resolvers bench result: domain=%q out=%q", lastResolverDomain, resOut)
 	}
 
-	// TUI-L1: core status --json & core stop --json.
+	// core status --json & core stop --json.
 	coreStOut := captureStdout(t, func() {
 		if code := run([]string{"core", "status", "--json", "--core-url", mockCore.URL}); code != 0 {
 			t.Errorf("core status --json exited %d", code)
@@ -1235,7 +1256,7 @@ func TestPass9CLIHardeningCommandsAndLogsFollow(t *testing.T) {
 		t.Fatalf("unexpected core stop --json: shutdowns=%d out=%q", coreShutdowns, coreStopOut)
 	}
 
-	// TUI-L2: standardized fs.Bool flags work both bare (--flag) and explicit (--flag=false).
+	// standardized fs.Bool flags work both bare (--flag) and explicit (--flag=false).
 	if code := run([]string{"mode", "--hosts-optimize", "--sni-guard=false", "--core-url", mockCore.URL}); code != 0 {
 		t.Fatalf("mode bool flags exited %d", code)
 	}
@@ -1249,7 +1270,7 @@ func TestPass9CLIHardeningCommandsAndLogsFollow(t *testing.T) {
 		t.Fatalf("unexpected rules add bool result: %+v", lastRule)
 	}
 
-	// TUI-L3: hosts raw & rules export sanitize ANSI escapes on TTY, preserve raw bytes when piped.
+	// hosts raw & rules export sanitize ANSI escapes on TTY, preserve raw bytes when piped.
 	origIsTTY := stdoutIsTerminalFn
 	defer func() { stdoutIsTerminalFn = origIsTTY }()
 
@@ -1289,7 +1310,7 @@ func TestPass9CLIHardeningCommandsAndLogsFollow(t *testing.T) {
 		t.Fatalf("expected piped rules export to be lossless, got %q want %q", pipedRules, rawRulesWithANSI)
 	}
 
-	// TUI-L4: logs -f --limit 0 suppresses historic dump on resync_required AND auto-reconnects on SSE EOF!
+	// logs -f --limit 0 suppresses historic dump on resync_required AND auto-reconnects on SSE EOF!
 	origRetryBase := logsFollowRetryBase
 	origRetryMax := logsFollowRetryMax
 	logsFollowRetryBase = 10 * time.Millisecond
@@ -1351,5 +1372,67 @@ func TestPass9CLIHardeningCommandsAndLogsFollow(t *testing.T) {
 	})
 	if sseConnects < 2 || !strings.Contains(followOut, "before-eof") || !strings.Contains(followOut, "after-reconnect") {
 		t.Fatalf("expected logs -f to reconnect across EOF (connects=%d) and print both entries, got:\n%s", sseConnects, followOut)
+	}
+}
+
+func TestHardeningCLIDefaultWebUIAuthIPCGatingAndJSONControlEscaping(t *testing.T) {
+	// 1. --webui-auth defaults to true and can be explicitly disabled with --webui-auth=false.
+	pDef, err := parseCLIArgs([]string{"webui"})
+	if err != nil {
+		t.Fatalf("parseCLIArgs(webui): %v", err)
+	}
+	if !pDef.g.webuiAuth || pDef.seen["webui-auth"] {
+		t.Fatalf("expected default webuiAuth=true with seen=false, got val=%v seen=%v", pDef.g.webuiAuth, pDef.seen["webui-auth"])
+	}
+	pOff, err := parseCLIArgs([]string{"webui", "--webui-auth=false"})
+	if err != nil {
+		t.Fatalf("parseCLIArgs(webui --webui-auth=false): %v", err)
+	}
+	if pOff.g.webuiAuth || !pOff.seen["webui-auth"] {
+		t.Fatalf("expected explicit --webui-auth=false to set webuiAuth=false with seen=true, got val=%v seen=%v", pOff.g.webuiAuth, pOff.seen["webui-auth"])
+	}
+
+	// 2. Ambient NETWORKHELPER_CORE_IPC populates g.coreIPC without setting seen["core-ipc"]
+	//    so InstallService never silently adopts ambient IPC paths.
+	t.Setenv("NETWORKHELPER_CORE_IPC", `\\.\pipe\ambient-ignored`)
+	pAmb, err := parseCLIArgs([]string{"service", "status"})
+	if err != nil {
+		t.Fatalf("parseCLIArgs(service status): %v", err)
+	}
+	if pAmb.seen["core-ipc"] {
+		t.Fatalf("ambient NETWORKHELPER_CORE_IPC must NOT mark seen['core-ipc']=true")
+	}
+	pExp, err := parseCLIArgs([]string{"service", "status", "--core-ipc", `\\.\pipe\explicit`})
+	if err != nil {
+		t.Fatalf("parseCLIArgs(service status --core-ipc): %v", err)
+	}
+	if !pExp.seen["core-ipc"] || pExp.g.coreIPC != `\\.\pipe\explicit` {
+		t.Fatalf("explicit --core-ipc should mark seen['core-ipc']=true, got seen=%v val=%q", pExp.seen["core-ipc"], pExp.g.coreIPC)
+	}
+
+	// 3. printJSON and printJSONLine escape C1 controls (U+0080..U+009F), DEL (U+007F),
+	//    and Unicode Bidi overrides (U+202A..U+202E, U+2066..U+2069) as \uXXXX while remaining valid JSON.
+	payload := map[string]string{
+		"msg": "a\u007fb\u0080c\u009b31md\u009de\u202ef\u2066g\u2069你好",
+	}
+	outPretty := captureStdout(t, func() { printJSON(payload) })
+	outLine := captureStdout(t, func() { printJSONLine(payload) })
+	for name, raw := range map[string]string{"printJSON": outPretty, "printJSONLine": outLine} {
+		for _, rawForbidden := range []string{"\x7f", "\u0080", "\u009b", "\u009d", "\u202e", "\u2066", "\u2069"} {
+			if strings.Contains(raw, rawForbidden) {
+				t.Errorf("%s emitted unescaped terminal control/bidi rune %q in %q", name, rawForbidden, raw)
+			}
+		}
+		for _, wantEsc := range []string{`\u007f`, `\u0080`, `\u009b`, `\u009d`, `\u202e`, `\u2066`, `\u2069`} {
+			if !strings.Contains(raw, wantEsc) {
+				t.Errorf("%s missing expected escape %s in %q", name, wantEsc, raw)
+			}
+		}
+		var roundTrip map[string]string
+		if err := json.Unmarshal([]byte(raw), &roundTrip); err != nil {
+			t.Errorf("%s emitted invalid JSON: %v (%q)", name, err, raw)
+		} else if roundTrip["msg"] != payload["msg"] {
+			t.Errorf("%s round-trip mismatch: got %q want %q", name, roundTrip["msg"], payload["msg"])
+		}
 	}
 }

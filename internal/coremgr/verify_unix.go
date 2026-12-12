@@ -11,6 +11,10 @@ import (
 	"syscall"
 )
 
+func isProcessElevated() bool {
+	return os.Geteuid() == 0
+}
+
 func resolveSystemBinaryCandidates(name string) []string {
 	return []string{
 		filepath.Join("/usr/sbin", name),
@@ -96,6 +100,8 @@ var forbiddenUnixServiceDataDirs = map[string]struct{}{
 	"/boot":                        {},
 	"/dev":                         {},
 	"/etc":                         {},
+	"/etc/systemd":                 {},
+	"/etc/systemd/system":          {},
 	"/home":                        {},
 	"/lib":                         {},
 	"/lib64":                       {},
@@ -108,20 +114,30 @@ var forbiddenUnixServiceDataDirs = map[string]struct{}{
 	"/sys":                         {},
 	"/tmp":                         {},
 	"/usr":                         {},
+	"/usr/bin":                     {},
+	"/usr/sbin":                    {},
+	"/usr/lib":                     {},
+	"/usr/lib64":                   {},
 	"/usr/local":                   {},
+	"/usr/local/bin":               {},
+	"/usr/local/sbin":              {},
 	"/var":                         {},
 	"/var/lib":                     {},
 	"/var/log":                     {},
 	"/var/run":                     {},
+	"/var/tmp":                     {},
 	"/Applications":                {},
 	"/Library":                     {},
 	"/Library/Application Support": {},
+	"/Library/LaunchDaemons":       {},
+	"/Library/LaunchAgents":        {},
 	"/System":                      {},
 	"/Users":                       {},
 	"/Volumes":                     {},
 	"/private":                     {},
 	"/private/etc":                 {},
 	"/private/var":                 {},
+	"/private/var/run":             {},
 	"/private/tmp":                 {},
 }
 
@@ -133,9 +149,19 @@ func validateUnixServiceDataDirPath(abs string) error {
 	if _, bad := forbiddenUnixServiceDataDirs[clean]; bad {
 		return fmt.Errorf("refusing filesystem root or critical shared OS directory as service dataDir: %s (use a dedicated subdirectory)", clean)
 	}
-	for _, pseudo := range []string{"/proc", "/sys", "/dev"} {
-		if strings.HasPrefix(clean, pseudo+"/") {
-			return fmt.Errorf("refusing virtual/device OS path as service dataDir: %s", clean)
+	for _, prefix := range []string{
+		"/proc",
+		"/sys",
+		"/dev",
+		"/usr/bin",
+		"/usr/sbin",
+		"/usr/lib",
+		"/usr/lib64",
+		"/etc/systemd",
+		"/Library/LaunchDaemons",
+	} {
+		if strings.HasPrefix(clean, prefix+"/") {
+			return fmt.Errorf("refusing protected/virtual OS path as service dataDir: %s", clean)
 		}
 	}
 	// Reject bare user/temp shared roots themselves.
@@ -149,6 +175,110 @@ func validateUnixServiceDataDirPath(abs string) error {
 		return fmt.Errorf("refusing user config root directory as service dataDir: %s (use a dedicated subdirectory)", clean)
 	}
 	return nil
+}
+
+func validateServiceControlIPC(ipc string) error {
+	trimmed := strings.TrimSpace(ipc)
+	if trimmed == "" {
+		return nil
+	}
+	if err := ValidateServiceArg("controlIPC", trimmed); err != nil {
+		return err
+	}
+	if !strings.HasPrefix(trimmed, "/") {
+		return fmt.Errorf("refusing non-absolute Unix service controlIPC: %s", ipc)
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == ".." {
+			return fmt.Errorf("refusing traversal segment in Unix service controlIPC: %s", ipc)
+		}
+	}
+	clean := filepath.Clean(trimmed)
+	if clean != trimmed || clean == "/" {
+		return fmt.Errorf("refusing non-canonical Unix service controlIPC: %s", ipc)
+	}
+	if info, err := os.Lstat(clean); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink Unix service controlIPC: %s", clean)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("refusing directory as Unix service controlIPC: %s", clean)
+		}
+		if err := verifyUnixRootOwnedPath(clean, info, false); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat Unix service controlIPC %s: %w", clean, err)
+	}
+	for _, anc := range unixTopDownChain(filepath.Dir(clean)) {
+		info, err := os.Lstat(anc)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				break
+			}
+			return fmt.Errorf("stat Unix service controlIPC ancestor %s: %w", anc, err)
+		}
+		if err := verifyUnixRootOwnedPath(anc, info, true); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func prepareElevatedDetachedDataDir(dir string) (string, error) {
+	if strings.TrimSpace(dir) == "" {
+		return "", fmt.Errorf("elevated dataDir cannot be empty")
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("resolve elevated dataDir %s: %w", dir, err)
+	}
+	abs = filepath.Clean(abs)
+	topDown := unixTopDownChain(abs)
+	if len(topDown) == 0 {
+		return "", fmt.Errorf("invalid elevated dataDir %s", dir)
+	}
+	firstMissing := len(topDown)
+	for i, p := range topDown {
+		info, lerr := os.Lstat(p)
+		if lerr != nil {
+			if errors.Is(lerr, os.ErrNotExist) {
+				if firstMissing == len(topDown) {
+					firstMissing = i
+				}
+				continue
+			}
+			return "", fmt.Errorf("stat elevated dataDir ancestor %s: %w", p, lerr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing symlink in elevated dataDir path: %s", p)
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("elevated dataDir ancestor %s is not a directory", p)
+		}
+	}
+	for i := firstMissing; i < len(topDown); i++ {
+		p := topDown[i]
+		if err := os.Mkdir(p, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
+			return "", fmt.Errorf("create elevated dataDir %s: %w", p, err)
+		}
+		if os.Geteuid() == 0 {
+			if err := os.Chown(p, 0, 0); err != nil {
+				return "", fmt.Errorf("chown elevated dataDir %s: %w", p, err)
+			}
+		}
+		if err := os.Chmod(p, 0o700); err != nil {
+			return "", fmt.Errorf("chmod elevated dataDir %s: %w", p, err)
+		}
+	}
+	realPath, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", fmt.Errorf("resolve canonical elevated dataDir %s: %w", abs, err)
+	}
+	if filepath.Clean(realPath) != abs {
+		return "", fmt.Errorf("refusing symlink-redirected elevated dataDir %s -> %s", abs, realPath)
+	}
+	return abs, nil
 }
 
 // verifyAndHardenServiceDataDir rejects symlinks and verifies root ownership + non-group/world-writable
