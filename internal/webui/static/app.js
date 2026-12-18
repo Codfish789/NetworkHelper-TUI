@@ -120,12 +120,20 @@
       }
       if (state.activeView === "doctor") {
         try { state.doctorReport = await api("GET", `/api/v1/doctor?lang=${encodeURIComponent(state.lang)}`, undefined, { signal }); } catch {}
+        try { state.jobsList = asArray(await api("GET", "/api/v1/jobs", undefined, { signal })); } catch {}
       }
       if (state.activeView === "logs") {
         try {
-          if (state.logsTab === "audit") state.auditList = asArray(await api("GET", "/api/v1/audit?limit=100", undefined, { signal }));
-          else if (!state.logsHydrated) await hydrateLogs(signal);
+          if (state.logsTab === "audit") {
+            if (W.closeLogSSE) W.closeLogSSE();
+            state.auditList = asArray(await api("GET", "/api/v1/audit?limit=100", undefined, { signal }));
+          } else {
+            if (!state.logsHydrated) await hydrateLogs(signal);
+            if (W.connectLogSSE) W.connectLogSSE();
+          }
         } catch {}
+      } else if (W.closeLogSSE) {
+        W.closeLogSSE();
       }
       if (state.activeView === "settings") {
         await loadWebUIConfig(signal);

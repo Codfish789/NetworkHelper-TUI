@@ -2312,3 +2312,141 @@ test("Dedicated hostsRawDirty flag prevents dirty state on another tab from fals
   assert.equal(W.state.hostsRawDirty, false);
   assert.equal(W.state.hostsRawStale, false);
 });
+
+test("Extended WebUI features: Core update, skipped rules, rule fields & reset, DNS resolve, proxy inspect, CA download, jobs/metrics, state reset, log file download, advanced settings, split SSE, and i18n key coverage", async () => {
+  const calls = [];
+  const mockSnap = {
+    configVersion: 4,
+    eventCursor: 12,
+    info: { version: "1.4.0", os: "linux", arch: "amd64", instanceId: "i1" },
+    modes: { hostsOptimize: true, sniGuard: false, effectiveMode: "hosts_optimize" },
+    hosts: { path: "/etc/hosts", mode: "ip", entryCount: 0, writable: true, digest: "d1", entries: [] },
+    proxy: { running: true, listen: "127.0.0.1:443", sniMode: "fragment", httpListenError: "port 80 busy" },
+    ca: { exists: true, systemTrusted: false, certPath: "/etc/nh/ca.pem" },
+    scheduler: { running: false, runCount: 0, healthCount: 0 },
+    dnsServer: { running: false, enabled: false, listen: "127.0.0.1:53" },
+    config: { probe: { preferFamily: "ipv4_only" }, proxy: { sniMode: "fragment", responseHeaderTimeoutSec: 30 }, dnsServer: { enabled: false, listen: "127.0.0.1:53" } },
+    rules: [{ id: "gh", name: "GitHub", group: "Dev", enabled: true, builtin: true, domains: ["github.com"], resolveDomains: ["r.github.com"], forceCloudflare: true, probeUrl: "https://github.com", port: 443 }],
+    groups: [{ name: "Dev", total: 1, enabled: 1 }],
+  };
+  const { window, elements, appendedLog, eventSources } = createMockEnv({
+    fetchImpl: async (url, init = {}) => {
+      calls.push({ method: init.method || "GET", url, body: init.body });
+      if (url === "/api/v1/snapshot") return { ok: true, status: 200, text: async () => JSON.stringify(mockSnap) };
+      if (url === "/api/v1/hosts/flush") return { ok: true, status: 200, text: async () => JSON.stringify({ status: "ok" }) };
+      if (url === "/api/v1/hosts/backups/bk1") return { ok: true, status: 200, text: async () => JSON.stringify({ id: "bk1", sizeBytes: 5, content: "1.1.1.1 a" }) };
+      if (url === "/api/v1/dns/resolve?domain=github.com&fresh=true") return { ok: true, status: 200, text: async () => JSON.stringify({ domain: "github.com", ips: ["140.82.121.4"], durationMs: 4 }) };
+      if (url === "/api/v1/ca/cert") return { ok: true, status: 200, text: async () => "-----BEGIN CERTIFICATE-----\nX\n-----END CERTIFICATE-----\n" };
+      if (url === "/api/v1/proxy/upstreams") return { ok: true, status: 200, text: async () => JSON.stringify({ upstreams: { "github.com": ["140.82.121.4"] } }) };
+      if (url === "/api/v1/proxy/sni-cache") return { ok: true, status: 200, text: async () => JSON.stringify({ entries: [{ host: "github.com", mode: "fragment" }] }) };
+      if (url === "/api/v1/metrics") return { ok: true, status: 200, text: async () => "nh_up 1\n" };
+      if (url === "/api/v1/logs/download?file=core.log") return { ok: true, status: 200, text: async () => "logline\n" };
+      if (url === "/api/v1/jobs") return { ok: true, status: 200, text: async () => JSON.stringify([{ jobId: "j1", kind: "probe", status: "completed", done: 1, total: 1 }]) };
+      return { ok: true, status: 200, text: async () => JSON.stringify({}) };
+    },
+  });
+  window.confirm = () => true;
+  const W = window.NH_WEBUI;
+
+  // Verify every static t("key") call exists in en-US catalog.
+  const msgs = window.NH_I18N.MESSAGES["en-US"];
+  for (const fname of ["api.js", "app.js", "modals.js", "views_core.js", "views_ops.js"]) {
+    const src = fs.readFileSync(path.join(staticDir, fname), "utf8");
+    for (const m of src.matchAll(/\bt\("([a-z0-9_]+)"/g)) {
+      assert.ok(Object.prototype.hasOwnProperty.call(msgs, m[1]), `missing i18n key ${m[1]} referenced in ${fname}`);
+    }
+  }
+
+  // Update modal shows Core section; preview modal shows skippedNoCandidate; classifyApplyOutcome records skipped.
+  W.openUpdateModal({ currentVersion: "1.4.3", latestVersion: "1.4.3", updateAvailable: false, core: { currentVersion: "1.4.0", latestVersion: "1.5.0", updateAvailable: true } }, "");
+  assert.ok(elements.get("modalBody").innerHTML.includes("nhctl core update apply"));
+  W.openPreviewModal({ planId: "p1", summary: { added: 1, replaced: 0, removed: 0, unchanged: 0 }, skippedNoCandidate: 2, skippedRules: ["r-a", "r-b"], warnings: ["warn-1"], changes: [] });
+  assert.ok(elements.get("modalBody").innerHTML.includes("r-a, r-b"));
+  assert.ok(elements.get("modalBody").innerHTML.includes("warn-1"));
+  const cls = W.classifyApplyOutcome({ hostsCommitted: true, success: true, skippedNoCandidate: 1, skippedRules: ["r-x"] });
+  assert.ok(cls.details.some((d) => d.includes("r-x")));
+
+  W.state.snapshot = {
+    configVersion: 4,
+    eventCursor: 12,
+    info: { version: "1.4.0", os: "linux", arch: "amd64", instanceId: "i1" },
+    modes: { hostsOptimize: true, sniGuard: false, effectiveMode: "hosts_optimize" },
+    hosts: { path: "/etc/hosts", mode: "ip", entryCount: 0, writable: true, digest: "d1", entries: [] },
+    proxy: { running: true, listen: "127.0.0.1:443", sniMode: "fragment", httpListenError: "port 80 busy" },
+    ca: { exists: true, systemTrusted: false, certPath: "/etc/nh/ca.pem" },
+    scheduler: { running: false, runCount: 0, healthCount: 0 },
+    dnsServer: { running: false, enabled: false, listen: "127.0.0.1:53" },
+    config: { probe: { preferFamily: "ipv4_only" }, proxy: { sniMode: "fragment", responseHeaderTimeoutSec: 30 }, dnsServer: { enabled: false, listen: "127.0.0.1:53" } },
+    rules: [{ id: "gh", name: "GitHub", group: "Dev", enabled: true, builtin: true, domains: ["github.com"], resolveDomains: ["r.github.com"], forceCloudflare: true, probeUrl: "https://github.com", port: 443 }],
+    groups: [{ name: "Dev", total: 1, enabled: 1 }],
+  };
+  W.state.backupsList = [{ id: "bk1", sizeBytes: 5, createdAt: "2026-12-01T00:00:00Z" }];
+  const root = elements.get("viewContainer");
+
+  // Overview flush & backup view
+  W.renderOverviewView(root);
+  await elements.get("btnHostsFlush").onclick();
+  await root.querySelectorAll("[data-view-backup]")[0].onclick();
+  assert.ok(calls.some((c) => c.method === "POST" && c.url === "/api/v1/hosts/flush"));
+  assert.ok(calls.some((c) => c.url === "/api/v1/hosts/backups/bk1"));
+
+  // Rules extended fields & reset buttons
+  W.renderRulesView(root);
+  root.querySelectorAll("[data-edit-rule]")[0].onclick();
+  assert.equal(elements.get("ruleResolveDomains").value, "r.github.com");
+  assert.equal(elements.get("ruleForceCF").checked, true);
+  assert.equal(elements.get("ruleProbeUrl").value, "https://github.com");
+  assert.equal(elements.get("rulePort").value, "443");
+  await root.querySelectorAll("[data-reset-rule]")[0].onclick();
+  await elements.get("btnRulesResetAll").onclick();
+  assert.ok(calls.some((c) => c.method === "POST" && c.url === "/api/v1/rules/gh/reset"));
+  assert.ok(calls.some((c) => c.method === "POST" && c.url === "/api/v1/rules/reset-builtins"));
+
+  // Resolvers DNS resolve & clear
+  W.renderResolversView(root);
+  elements.get("dnsResolveDomain").value = "github.com";
+  elements.get("dnsResolveFresh").checked = true;
+  await elements.get("btnDnsResolve").onclick();
+  await elements.get("btnDnsCacheClear").onclick();
+  assert.ok(calls.some((c) => c.url === "/api/v1/dns/resolve?domain=github.com&fresh=true"));
+  assert.ok(calls.some((c) => c.method === "POST" && c.url === "/api/v1/dns/cache/clear"));
+
+  // Proxy httpListenError, fragment, CA download, hints, inspect
+  W.renderProxyView(root);
+  assert.ok(root.innerHTML.includes("port 80 busy"));
+  assert.ok(root.innerHTML.includes("REQUESTS_CA_BUNDLE"));
+  assert.ok(root.innerHTML.includes("NODE_EXTRA_CA_CERTS"));
+  assert.ok(root.innerHTML.includes("ImportEnterpriseRoots"));
+  assert.equal(elements.get("selProxySniMode").value, "fragment");
+  await elements.get("caDownload").onclick();
+  await elements.get("btnProxyInspectLoad").onclick();
+  assert.ok(appendedLog.some((a) => a.download === "networkhelper-root-ca.pem"));
+  assert.ok(calls.some((c) => c.url === "/api/v1/proxy/upstreams"));
+  assert.ok(calls.some((c) => c.url === "/api/v1/proxy/sni-cache"));
+
+  // Doctor jobs, metrics, state reset
+  W.renderDoctorView(root);
+  await elements.get("btnJobsRefresh").onclick();
+  await elements.get("btnMetricsLoad").onclick();
+  await elements.get("btnStateReset").onclick();
+  assert.ok(calls.some((c) => c.url === "/api/v1/metrics"));
+  assert.ok(calls.some((c) => c.method === "POST" && c.url === "/api/v1/state/reset"));
+
+  // Logs file download & split SSE streams
+  W.state.activeView = "logs";
+  W.state.logsTab = "live";
+  W.renderLogsView(root);
+  await elements.get("btnLogsDownloadFile").onclick();
+  assert.ok(appendedLog.some((a) => a.download === "core.log"));
+  await W.connectSSE();
+  assert.ok(eventSources.some((es) => es.url.includes("/api/v1/events?cursor=12&includeLogs=false")));
+  assert.ok(eventSources.some((es) => es.url.includes("/api/v1/logs/stream")));
+
+  // Settings advanced card
+  W.renderSettingsView(root);
+  assert.equal(elements.get("advPreferFamily").value, "ipv4_only");
+  elements.get("advDnsEnabled").checked = true;
+  await elements.get("btnSaveAdvanced").onclick();
+  const advPatch = calls.find((c) => c.method === "PATCH" && c.url === "/api/v1/config");
+  assert.ok(advPatch && advPatch.body.includes('"proxyResponseHeaderTimeoutSec":30') && advPatch.body.includes('"dnsServer"'));
+});

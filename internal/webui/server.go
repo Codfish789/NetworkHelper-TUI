@@ -57,9 +57,15 @@ var errSSETicketLimit = errors.New("too many pending SSE tickets")
 
 type proxyClientCtxKey struct{}
 
+type updateCheckResponse struct {
+	updater.CheckResult
+	Core      *updater.CheckResult `json:"core,omitempty"`
+	CoreError string               `json:"coreError,omitempty"`
+}
+
 type updateCheckFlight struct {
 	done chan struct{}
-	res  updater.CheckResult
+	res  updateCheckResponse
 	err  error
 }
 
@@ -119,6 +125,7 @@ type Server struct {
 	cliProvider          func() *client.Client
 	onCoreUnauth         func()
 	updateCheckFn        func(context.Context) (updater.CheckResult, error)
+	coreUpdateCheckFn    func(context.Context, string) (updater.CheckResult, error)
 	proxyBodyReadTimeout time.Duration
 	proxyMaxBodyBytes    int64
 	sseWriteTimeout      time.Duration
@@ -143,7 +150,7 @@ type Server struct {
 
 	warnOut               io.Writer
 	updateMu              sync.Mutex
-	updateCacheRes        *updater.CheckResult
+	updateCacheRes        *updateCheckResponse
 	updateCacheAt         time.Time
 	updateCacheTTL        time.Duration
 	updateRefreshCooldown time.Duration
@@ -1163,19 +1170,80 @@ func (s *Server) handleWebUIUpdateCheck(w http.ResponseWriter, r *http.Request, 
 				return updater.CheckLatest(c, buildinfo.Version)
 			}
 		}
+		coreFn := s.coreUpdateCheckFn
+		cli := s.currentClient()
 		go func() {
 			checkCtx, cancel := context.WithTimeout(parentCtx, 15*time.Second)
-			res, err := fn(checkCtx)
-			cancel()
+			defer cancel()
+
+			var (
+				wg      sync.WaitGroup
+				tuiRes  updater.CheckResult
+				tuiErr  error
+				coreRes *updater.CheckResult
+				coreErr string
+			)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				tuiRes, tuiErr = fn(checkCtx)
+			}()
+			if coreFn != nil || cli != nil {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					coreVer := ""
+					if cli != nil {
+						snapCtx, snapCancel := context.WithTimeout(checkCtx, 3*time.Second)
+						snap, serr := cli.Snapshot(snapCtx)
+						snapCancel()
+						if serr == nil {
+							coreVer = strings.TrimSpace(snap.Info.Version)
+						}
+					}
+					var (
+						cr   updater.CheckResult
+						cerr error
+					)
+					if coreFn != nil {
+						cr, cerr = coreFn(checkCtx, coreVer)
+					} else {
+						if coreVer == "" {
+							return
+						}
+						if _, perr := updater.ParseSemVer(coreVer); perr != nil {
+							return
+						}
+						cr, cerr = updater.CheckLatestCore(checkCtx, coreVer)
+					}
+					if cerr != nil {
+						coreErr = "failed to check for Core updates"
+						return
+					}
+					cp := cr
+					coreRes = &cp
+				}()
+			}
+			wg.Wait()
+
+			combined := updateCheckResponse{
+				CheckResult: tuiRes,
+				Core:        coreRes,
+				CoreError:   coreErr,
+			}
 
 			s.updateMu.Lock()
-			if err == nil {
-				resCopy := res
+			if tuiErr == nil {
+				resCopy := combined
+				if combined.Core != nil {
+					cp := *combined.Core
+					resCopy.Core = &cp
+				}
 				s.updateCacheRes = &resCopy
 				s.updateCacheAt = time.Now()
 			}
-			flight.res = res
-			flight.err = err
+			flight.res = combined
+			flight.err = tuiErr
 			if s.updateInflight == flight {
 				s.updateInflight = nil
 			}
@@ -1214,7 +1282,7 @@ func (s *Server) authorizeProtectedRequest(w http.ResponseWriter, r *http.Reques
 		s.authLimiter.recordSuccess(key)
 		return true
 	}
-	if allowSSETicket && r.URL.Path == "/api/v1/events" && r.Method == http.MethodGet {
+	if allowSSETicket && isSSEStreamPath(r.URL.Path) && r.Method == http.MethodGet {
 		if ticket := strings.TrimSpace(r.URL.Query().Get("ticket")); ticket != "" && s.redeemSSETicket(ticket) {
 			s.authLimiter.recordSuccess(key)
 			return true
@@ -1313,7 +1381,7 @@ func (s *Server) proxyToCore(rp *httputil.ReverseProxy, baseWriter, boundedWrite
 	if r.Body != nil && r.Body != http.NoBody {
 		r.Body = http.MaxBytesReader(boundedWriter, r.Body, maxBody)
 	}
-	isSSEStream := r.URL.Path == "/api/v1/events" && r.Method == http.MethodGet
+	isSSEStream := isSSEStreamPath(r.URL.Path) && r.Method == http.MethodGet
 	outWriter := boundedWriter
 	if isSSEStream {
 		release, ok := s.acquireSSESlot(r.RemoteAddr)
@@ -1350,6 +1418,10 @@ func (s *Server) proxyToCore(rp *httputil.ReverseProxy, baseWriter, boundedWrite
 	}
 	ctx := context.WithValue(r.Context(), proxyClientCtxKey{}, cli)
 	rp.ServeHTTP(outWriter, r.WithContext(ctx))
+}
+
+func isSSEStreamPath(p string) bool {
+	return p == "/api/v1/events" || p == "/api/v1/logs/stream"
 }
 
 func setSecurityHeaders(w http.ResponseWriter) {

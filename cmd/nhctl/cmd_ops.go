@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -88,7 +89,7 @@ func runModeCommand(ctx context.Context, cli *client.Client, subArgs []string, a
 	mfs := flag.NewFlagSet("mode", flag.ContinueOnError)
 	hoFlag := mfs.Bool("hosts-optimize", false, "enable/disable Hosts Optimize")
 	sgFlag := mfs.Bool("sni-guard", false, "enable/disable SNI Guard")
-	sniModeStr := mfs.String("proxy-sni-mode", "", "Proxy SNI mode (auto|real|random|empty)")
+	sniModeStr := mfs.String("proxy-sni-mode", "", "Proxy SNI mode (auto|real|random|empty|fragment)")
 	if err := mfs.Parse(subArgs); err != nil {
 		return 2
 	}
@@ -108,13 +109,13 @@ func runModeCommand(ctx context.Context, cli *client.Client, subArgs []string, a
 	if *sniModeStr != "" {
 		m := strings.ToLower(strings.TrimSpace(*sniModeStr))
 		if !isValidProxySNIMode(m) {
-			fmt.Fprintf(os.Stderr, "invalid --proxy-sni-mode %q (use auto|real|random|empty)\n", *sniModeStr)
+			fmt.Fprintf(os.Stderr, "invalid --proxy-sni-mode %q (use auto|real|random|empty|fragment)\n", *sniModeStr)
 			return 2
 		}
 		patch["proxySniMode"] = m
 	}
 	if len(patch) == 1 {
-		fmt.Fprintln(os.Stderr, "specify --hosts-optimize[=true|false], --sni-guard[=true|false], and/or --proxy-sni-mode=auto|real|random|empty")
+		fmt.Fprintln(os.Stderr, "specify --hosts-optimize[=true|false], --sni-guard[=true|false], and/or --proxy-sni-mode=auto|real|random|empty|fragment")
 		return 2
 	}
 	if _, err := cli.PatchConfig(ctx, patch); err != nil {
@@ -700,7 +701,13 @@ func runProbeOrApplyCommand(ctx context.Context, cli *client.Client, isApply boo
 	pfs := flag.NewFlagSet(cmdName, flag.ContinueOnError)
 	fresh := pfs.Bool("fresh", defaultFresh, "Bypass reuse window and run fresh probe measurements")
 	withSpeed := pfs.Bool("speed", false, "Include HTTP download speed measurement")
-	reordered := reorderBoolFlagsFirst(subArgs, map[string]bool{"fresh": true, "speed": true})
+	boolFlags := map[string]bool{"fresh": true, "speed": true}
+	var force *bool
+	if isApply {
+		force = pfs.Bool("force", false, "Bypass drastic-drop protection when applying hosts entries")
+		boolFlags["force"] = true
+	}
+	reordered := reorderBoolFlagsFirst(subArgs, boolFlags)
 	if err := pfs.Parse(reordered); err != nil {
 		return 2
 	}
@@ -712,7 +719,17 @@ func runProbeOrApplyCommand(ctx context.Context, cli *client.Client, isApply boo
 	var job client.JobSnapshot
 	var err error
 	if isApply {
-		job, err = cli.StartApply(ctx, ruleIDs, *fresh, *withSpeed)
+		if force != nil && *force {
+			job, err = cli.StartApplyWithRequest(ctx, client.ProbeJobRequest{
+				RuleIDs:   ruleIDs,
+				Fresh:     *fresh,
+				WithSpeed: *withSpeed,
+				Force:     true,
+				Source:    "nhctl",
+			})
+		} else {
+			job, err = cli.StartApply(ctx, ruleIDs, *fresh, *withSpeed)
+		}
 	} else {
 		job, err = cli.StartProbe(ctx, ruleIDs, *fresh, *withSpeed)
 	}
@@ -746,7 +763,8 @@ func runProbeOrApplyCommand(ctx context.Context, cli *client.Client, isApply boo
 func runRestoreCommand(ctx context.Context, cli *client.Client, subArgs []string) int {
 	rfs := flag.NewFlagSet("restore", flag.ContinueOnError)
 	fromBackupFlag := rfs.Bool("from-backup", false, "Restore hosts file from original backup")
-	if err := rfs.Parse(subArgs); err != nil {
+	initialFlag := rfs.Bool("initial", false, "Restore initial pre-NetworkHelper hosts snapshot")
+	if err := rfs.Parse(reorderBoolFlagsFirst(subArgs, map[string]bool{"from-backup": true, "initial": true})); err != nil {
 		return 2
 	}
 	fromBackup := *fromBackupFlag
@@ -756,7 +774,18 @@ func runRestoreCommand(ctx context.Context, cli *client.Client, subArgs []string
 		fmt.Fprintf(os.Stderr, "unexpected restore arguments: %v\n", rfs.Args())
 		return 2
 	}
-	out, err := cli.RestoreHosts(ctx, fromBackup)
+	var (
+		out client.ApplyOutcome
+		err error
+	)
+	if *initialFlag {
+		out, err = cli.RestoreHostsWithOptions(ctx, client.RestoreRequest{
+			FromBackup:     fromBackup,
+			RestoreInitial: true,
+		})
+	} else {
+		out, err = cli.RestoreHosts(ctx, fromBackup)
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "restore error: %s\n", termutil.Sanitize(err.Error()))
 		return 1
@@ -918,24 +947,87 @@ func runHostsCommand(ctx context.Context, cli *client.Client, args []string, asJ
 		}
 		return reportApplyOutcomeExitCode("hosts add", out)
 
+	case "flush":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected hosts flush arguments: %v\n", rest)
+			return 2
+		}
+		res, err := cli.FlushHosts(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "hosts flush error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(res)
+		} else {
+			fmt.Printf("DNS flush: status=%s (attempts=%d, successes=%d)\n", termutil.Sanitize(res.Status), res.Attempts, res.Successes)
+			if res.Error != "" {
+				fmt.Fprintf(os.Stderr, "DNS flush error: %s\n", termutil.Sanitize(res.Error))
+			}
+		}
+		if strings.EqualFold(strings.TrimSpace(res.Status), "failed") {
+			return 1
+		}
+		return 0
+
+	case "apply":
+		return runProbeOrApplyCommand(ctx, cli, true, rest, asJSON)
+
+	case "restore":
+		return runRestoreCommand(ctx, cli, rest)
+
+	case "backup", "backups":
+		return runBackupsCommand(ctx, cli, rest, asJSON)
+
 	default:
-		fmt.Fprintf(os.Stderr, "unknown hosts action: %s (use status|raw|set-raw|add)\n", termutil.Sanitize(action))
+		fmt.Fprintf(os.Stderr, "unknown hosts action: %s (use status|raw|set-raw|add|flush|apply|restore|backup)\n", termutil.Sanitize(action))
 		return 2
 	}
+}
+
+func showHostsBackup(ctx context.Context, cli *client.Client, backupID string, asJSON bool) int {
+	id := strings.TrimSpace(backupID)
+	if id == "" {
+		fmt.Fprintln(os.Stderr, "usage: nhctl backups show <backupId>")
+		return 2
+	}
+	doc, err := cli.GetHostsBackup(ctx, id)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "backups show error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	if asJSON {
+		printJSON(doc)
+		return 0
+	}
+	writeRawOrSanitizedStdout([]byte(doc.Content))
+	return 0
 }
 
 func runBackupsCommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
 	action := "list"
 	var rest []string
-	if len(args) > 0 {
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		action = strings.ToLower(args[0])
 		rest = args[1:]
+	} else {
+		rest = args
 	}
 	switch action {
 	case "list", "ls":
 		if len(rest) > 0 {
-			fmt.Fprintf(os.Stderr, "unexpected backups list arguments: %v\n", rest)
-			return 2
+			bfs := flag.NewFlagSet("backups", flag.ContinueOnError)
+			showID := bfs.String("show", "", "Show raw content of a specific hosts backup ID")
+			if err := bfs.Parse(rest); err != nil {
+				return 2
+			}
+			if bfs.NArg() > 0 {
+				fmt.Fprintf(os.Stderr, "unexpected backups list arguments: %v\n", bfs.Args())
+				return 2
+			}
+			if strings.TrimSpace(*showID) != "" {
+				return showHostsBackup(ctx, cli, *showID, asJSON)
+			}
 		}
 		list, err := cli.HostsBackups(ctx)
 		if err != nil {
@@ -954,6 +1046,12 @@ func runBackupsCommand(ctx context.Context, cli *client.Client, args []string, a
 			fmt.Printf("%-28s  %6d B  %s\n", termutil.Sanitize(b.ID), b.SizeBytes, b.CreatedAt.Format("2006-01-02 15:04:05"))
 		}
 		return 0
+	case "show", "get":
+		if len(rest) != 1 {
+			fmt.Fprintln(os.Stderr, "usage: nhctl backups show <backupId>")
+			return 2
+		}
+		return showHostsBackup(ctx, cli, rest[0], asJSON)
 	case "restore":
 		if len(rest) != 1 {
 			fmt.Fprintln(os.Stderr, "usage: nhctl backups restore <backupId>")
@@ -967,7 +1065,7 @@ func runBackupsCommand(ctx context.Context, cli *client.Client, args []string, a
 		printJSON(out)
 		return reportApplyOutcomeExitCode("backups restore", out)
 	default:
-		fmt.Fprintf(os.Stderr, "unknown backups action: %s (use list|restore)\n", termutil.Sanitize(action))
+		fmt.Fprintf(os.Stderr, "unknown backups action: %s (use list|show|restore)\n", termutil.Sanitize(action))
 		return 2
 	}
 }
@@ -1006,6 +1104,179 @@ func runAuditCommand(ctx context.Context, cli *client.Client, subArgs []string, 
 			termutil.Sanitize(e.Action),
 			termutil.Sanitize(e.Actor),
 			termutil.Sanitize(e.Detail))
+	}
+	return 0
+}
+
+func runJobsCommand(ctx context.Context, cli *client.Client, subArgs []string, asJSON bool) int {
+	jfs := flag.NewFlagSet("jobs", flag.ContinueOnError)
+	jobID := jfs.String("id", "", "Inspect a specific job by ID")
+	cancelID := jfs.String("cancel", "", "Cancel a running job by ID")
+	if err := jfs.Parse(subArgs); err != nil {
+		return 2
+	}
+	if jfs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected jobs arguments: %v\n", jfs.Args())
+		return 2
+	}
+	if strings.TrimSpace(*jobID) != "" && strings.TrimSpace(*cancelID) != "" {
+		fmt.Fprintln(os.Stderr, "jobs error: --id and --cancel are mutually exclusive")
+		return 2
+	}
+	if cid := strings.TrimSpace(*cancelID); cid != "" {
+		snap, err := cli.CancelJob(ctx, cid)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "jobs cancel error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(snap)
+		return 0
+	}
+	if id := strings.TrimSpace(*jobID); id != "" {
+		snap, err := cli.GetJob(ctx, id)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "jobs get error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(snap)
+		return 0
+	}
+	jobs, err := cli.ListJobs(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "jobs list error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	if asJSON {
+		printJSON(jobs)
+		return 0
+	}
+	if len(jobs) == 0 {
+		fmt.Println("No recent jobs.")
+		return 0
+	}
+	for _, j := range jobs {
+		fmt.Printf("%-24s [%-9s] %-10s %d/%d  %s\n",
+			termutil.Sanitize(j.JobID),
+			termutil.Sanitize(j.Status),
+			termutil.Sanitize(j.Kind),
+			j.Done, j.Total,
+			termutil.Sanitize(j.Message))
+	}
+	return 0
+}
+
+func runMetricsCommand(ctx context.Context, cli *client.Client, subArgs []string) int {
+	if len(subArgs) > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected metrics arguments: %v\n", subArgs)
+		return 2
+	}
+	raw, err := cli.Metrics(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "metrics error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	writeRawOrSanitizedStdout([]byte(raw))
+	return 0
+}
+
+func runDNSCommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: nhctl dns <resolve <domain> [--fresh] | cache clear>")
+		return 2
+	}
+	action := strings.ToLower(strings.TrimSpace(args[0]))
+	rest := args[1:]
+	switch action {
+	case "resolve":
+		dfs := flag.NewFlagSet("dns resolve", flag.ContinueOnError)
+		fresh := dfs.Bool("fresh", false, "Bypass DNS cache")
+		if err := dfs.Parse(reorderBoolFlagsFirst(rest, map[string]bool{"fresh": true})); err != nil {
+			return 2
+		}
+		if dfs.NArg() != 1 || strings.TrimSpace(dfs.Arg(0)) == "" {
+			fmt.Fprintln(os.Stderr, "usage: nhctl dns resolve <domain> [--fresh]")
+			return 2
+		}
+		res, err := cli.ResolveDNS(ctx, dfs.Arg(0), *fresh)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "dns resolve error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(res)
+			return 0
+		}
+		fmt.Printf("Domain   : %s\n", termutil.Sanitize(res.Domain))
+		fmt.Printf("Duration : %d ms (systemFallback=%v)\n", res.DurationMs, res.SystemFallback)
+		if len(res.IPs) == 0 {
+			fmt.Println("IPs      : (none)")
+		} else {
+			fmt.Printf("IPs      : %s\n", termutil.Sanitize(strings.Join(res.IPs, ", ")))
+		}
+		return 0
+	case "cache":
+		if len(rest) != 1 || !strings.EqualFold(strings.TrimSpace(rest[0]), "clear") {
+			fmt.Fprintln(os.Stderr, "usage: nhctl dns cache clear")
+			return 2
+		}
+		if err := cli.ClearDNSCache(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "dns cache clear error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(map[string]any{"cleared": true})
+		} else {
+			fmt.Println("DNS cache cleared.")
+		}
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "unknown dns action: %s (use resolve|cache)\n", termutil.Sanitize(action))
+		return 2
+	}
+}
+
+func runStateCommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
+	if len(args) == 0 || !strings.EqualFold(strings.TrimSpace(args[0]), "reset") {
+		fmt.Fprintln(os.Stderr, "usage: nhctl state reset [--yes]")
+		return 2
+	}
+	sfs := flag.NewFlagSet("state reset", flag.ContinueOnError)
+	var yes bool
+	sfs.BoolVar(&yes, "yes", false, "Confirm state reset without interactive prompt")
+	sfs.BoolVar(&yes, "y", false, "Shorthand for --yes")
+	if err := sfs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	if sfs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected state reset arguments: %v\n", sfs.Args())
+		return 2
+	}
+	if !yes {
+		if asJSON {
+			fmt.Fprintln(os.Stderr, "state reset error: --yes is required when using --json")
+			return 2
+		}
+		fmt.Print("Reset Core runtime state (state.json will be backed up and cleared)? [y/N]: ")
+		line, _ := bufio.NewReader(os.Stdin).ReadString('\n')
+		ans := strings.ToLower(strings.TrimSpace(line))
+		if ans != "y" && ans != "yes" {
+			fmt.Println("State reset canceled.")
+			return 0
+		}
+	}
+	res, err := cli.ResetState(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "state reset error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	if asJSON {
+		printJSON(res)
+		return 0
+	}
+	if res.BackupPath != "" {
+		fmt.Printf("State reset complete (backup: %s).\n", termutil.Sanitize(res.BackupPath))
+	} else {
+		fmt.Println("State reset complete.")
 	}
 	return 0
 }

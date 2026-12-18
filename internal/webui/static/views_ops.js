@@ -51,12 +51,21 @@
       return `<button class="btn btn-sm ${isActive ? "btn-primary" : ""}" role="tab" aria-selected="${isActive ? "true" : "false"}" data-cdn-tab="${esc(prov.id)}">${esc(prov.name)}${count ? ` (${esc(count)})` : ""}</button>`;
     }).join("");
 
+    const upstreamEntries = state.proxyUpstreams && typeof state.proxyUpstreams === "object"
+      ? Object.entries(state.proxyUpstreams).sort((a, b) => a[0].localeCompare(b[0]))
+      : [];
+    const upstreamRows = upstreamEntries.map(([host, ips]) => `<tr><td><code>${esc(host)}</code></td><td><code>${esc(asArray(ips).join(", "))}</code></td></tr>`).join("");
+    const sniCacheRows = asArray(state.proxySniCache).map((e) => `<tr><td><code>${esc(e.host)}</code></td><td><span class="badge">${esc(e.mode)}</span></td><td>${esc(isValidTimestamp(e.expiresAt) ? formatTimestamp(e.expiresAt) : "-")}</td></tr>`).join("");
+    const caPathHint = ca.certPath || "networkhelper-root-ca.pem";
+
     root.innerHTML = `
       <div class="grid-kpi">
         <div class="card">
           <h3>${esc(t("proxy_title"))}</h3>
           <p style="margin:8px 0;color:var(--muted)">${esc(t("th_status"))}: <strong>${esc(p.running ? t("status_running") : t("status_stopped"))}</strong> · <code>${esc(p.listen)}</code> · SNI: <strong>${esc(curSni)}</strong></p>
           <p style="margin-bottom:10px;color:var(--muted)">HTTPS: ${esc(p.httpsRequests)} · Tunneled: ${esc(p.tunneledConns)} · Cert LRU: ${esc(p.certCacheSize)}</p>
+          ${p.httpListenError ? `<div class="badge fail" id="proxyHttpListenError" style="display:block;margin-bottom:10px;border-radius:8px;padding:8px">HTTP listen error: ${esc(p.httpListenError)}</div>` : ""}
+          ${p.lastError ? `<div class="badge fail" style="display:block;margin-bottom:10px;border-radius:8px;padding:8px">${esc(p.lastError)}</div>` : ""}
           ${p.restartRequired ? `<div class="badge warn" style="display:block;margin-bottom:10px;border-radius:8px;padding:8px">${esc(t("proxy_restart_required"))}</div>` : ""}
           <div class="toolbar" style="margin-bottom:10px">
             <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--muted)">
@@ -66,6 +75,7 @@
                 <option value="real" ${curSni === "real" ? "selected" : ""}>real</option>
                 <option value="random" ${curSni === "random" ? "selected" : ""}>random</option>
                 <option value="empty" ${curSni === "empty" ? "selected" : ""}>empty</option>
+                <option value="fragment" ${curSni === "fragment" ? "selected" : ""}>fragment</option>
               </select>
             </label>
             <button class="btn btn-sm" id="btnSaveSniMode">${esc(t("proxy_sni_save"))}</button>
@@ -81,11 +91,19 @@
           <h3>${esc(t("ca_title"))}</h3>
           <p style="margin:8px 0;color:var(--muted)">Exists: <strong>${esc(ca.exists)}</strong> · Trusted: <strong>${esc(ca.systemTrusted)}</strong>${esc(caExp)}</p>
           <p style="margin-bottom:12px;color:var(--muted);font-size:12px">${esc(ca.systemTrustDetail || ca.error || ca.certPath)}</p>
-          <div class="toolbar" style="flex-wrap:wrap;gap:8px;margin-bottom:0">
+          <div class="toolbar" style="flex-wrap:wrap;gap:8px;margin-bottom:10px">
             <button class="btn" id="caInit">${esc(t("ca_init"))}</button>
             <button class="btn btn-primary" id="caInstall">${esc(t("ca_install"))}</button>
+            <button class="btn" id="caDownload">${esc(t("ca_download"))}</button>
             <button class="btn" id="caRotate">${esc(t("ca_rotate"))}</button>
             <button class="btn btn-danger" id="caRemove">${esc(t("ca_remove"))}</button>
+          </div>
+          <div style="font-size:11.5px;color:var(--muted);line-height:1.6" id="caTrustHints">
+            <div style="font-weight:600;margin-bottom:4px">${esc(t("ca_trust_hints_title"))}</div>
+            <div>Python: <code>REQUESTS_CA_BUNDLE=${esc(caPathHint)}</code></div>
+            <div>Node.js: <code>NODE_EXTRA_CA_CERTS=${esc(caPathHint)}</code></div>
+            <div>Git: <code>git config --global http.sslCAInfo ${esc(caPathHint)}</code></div>
+            <div>Firefox: <code>about:config</code> -> <code>security.enterprise_roots.enabled=true</code> (<code>ImportEnterpriseRoots</code>)</div>
           </div>
         </div>
         <div class="card">
@@ -118,6 +136,16 @@
             <button class="btn btn-danger" id="redirRemove">${esc(t("redirect_remove"))}</button>
           </div>
         </div>` : ""}
+      </div>
+      <div class="card" style="margin-top:14px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+          <h3>${esc(t("proxy_inspect_title"))}</h3>
+          <button class="btn btn-sm" id="btnProxyInspectLoad">${esc(t("proxy_inspect_load"))}</button>
+        </div>
+        <div style="font-size:12px;font-weight:600;margin-bottom:6px">${esc(t("proxy_upstreams_title"))}</div>
+        <table style="margin-bottom:14px"><thead><tr><th>${esc(t("th_domain"))}</th><th>${esc(t("th_upstreams"))}</th></tr></thead><tbody>${upstreamRows || `<tr><td colspan="2" style="color:var(--muted)">${esc(t("proxy_upstreams_empty"))}</td></tr>`}</tbody></table>
+        <div style="font-size:12px;font-weight:600;margin-bottom:6px">${esc(t("proxy_sni_cache_title"))}</div>
+        <table><thead><tr><th>${esc(t("th_host"))}</th><th>${esc(t("th_mode"))}</th><th>${esc(t("th_expires"))}</th></tr></thead><tbody>${sniCacheRows || `<tr><td colspan="3" style="color:var(--muted)">${esc(t("proxy_sni_cache_empty"))}</td></tr>`}</tbody></table>
       </div>`;
     markDirtyOnInput(["selProxySniMode", "cfCustomIPs"]);
     root.querySelectorAll("[data-cdn-tab]").forEach((btn) => {
@@ -174,6 +202,27 @@
     $("pRestart").onclick = async () => { try { await api("POST", "/api/v1/proxy/restart", {}); await loadSnapshot(); toast(t("toast_proxy_restarted")); } catch (e) { toast(e.message, true); } };
     $("caInit").onclick = async () => { try { await api("POST", "/api/v1/ca/init", {}); await loadSnapshot(); toast(t("toast_ca_init")); } catch (e) { toast(e.message, true); } };
     $("caInstall").onclick = async () => { try { await api("POST", "/api/v1/ca/install", {}); await loadSnapshot(); toast(t("toast_ca_installed")); } catch (e) { toast(e.message, true); } };
+    if ($("caDownload")) {
+      $("caDownload").onclick = async () => {
+        try {
+          const pem = await api("GET", "/api/v1/ca/cert", undefined, { rawText: true });
+          downloadFile("networkhelper-root-ca.pem", pem, "application/x-pem-file");
+        } catch (e) { toast(e.message, true); }
+      };
+    }
+    if ($("btnProxyInspectLoad")) {
+      $("btnProxyInspectLoad").onclick = async () => {
+        try {
+          const [up, sc] = await Promise.all([
+            api("GET", "/api/v1/proxy/upstreams"),
+            api("GET", "/api/v1/proxy/sni-cache"),
+          ]);
+          state.proxyUpstreams = up?.upstreams || {};
+          state.proxySniCache = asArray(sc?.entries);
+          W.renderView();
+        } catch (e) { toast(e.message, true); }
+      };
+    }
     $("caRotate").onclick = async () => {
       if (!confirm(t("ca_rotate_confirm"))) return;
       try { await api("POST", "/api/v1/ca/rotate", { reinstallTrust: true }); await loadSnapshot(); toast(t("toast_ca_rotated")); } catch (e) { toast(e.message, true); }
@@ -914,13 +963,40 @@
       const cls = it.status === "ok" || it.status === "warn" || it.status === "fail" ? it.status : "";
       return `<tr><td><span class="badge ${cls}">${esc((it.status || "").toUpperCase())}</span></td><td><strong>${esc(it.name)}</strong></td><td>${esc(it.detail)}<div style="font-size:12px;color:var(--muted)">${esc(it.hint || "")}</div></td></tr>`;
     }).join("");
+    const jobRows = asArray(state.jobsList).map((j) => {
+      const active = j.status === "running" || j.status === "queued" || j.status === "canceling";
+      const cls = j.status === "completed" ? "ok" : j.status === "failed" ? "fail" : (active ? "warn" : "");
+      return `<tr>
+        <td><code>${esc(j.jobId)}</code></td>
+        <td>${esc(j.kind)}</td>
+        <td><span class="badge ${cls}">${esc(j.status)}</span></td>
+        <td>${esc(j.done || 0)}/${esc(j.total || 0)}</td>
+        <td>${esc(j.message || j.error?.message || "-")}</td>
+        <td>${active ? `<button class="btn btn-sm btn-danger" data-cancel-job="${esc(j.jobId)}">${esc(t("jobs_cancel_btn"))}</button>` : ""}</td>
+      </tr>`;
+    }).join("");
     root.innerHTML = `
-      <div class="card">
+      <div class="card" style="margin-bottom:14px">
         <div class="toolbar">
           <button class="btn btn-primary" id="btnDocRun">${esc(t("doctor_run"))}</button>
           <button class="btn" id="btnDocBundle">${esc(t("doctor_bundle_btn"))}</button>
+          <button class="btn btn-danger" id="btnStateReset">${esc(t("state_reset_btn"))}</button>
         </div>
         <table><thead><tr><th>${esc(t("th_status"))}</th><th>${esc(t("th_check"))}</th><th>${esc(t("th_detail_hint"))}</th></tr></thead><tbody>${items || `<tr><td colspan="3" style="color:var(--muted)">${esc(t("doctor_empty"))}</td></tr>`}</tbody></table>
+      </div>
+      <div class="card" style="margin-bottom:14px">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+          <h3>${esc(t("jobs_title"))}</h3>
+          <button class="btn btn-sm" id="btnJobsRefresh">${esc(t("jobs_refresh"))}</button>
+        </div>
+        <table><thead><tr><th>${esc(t("th_job_id"))}</th><th>${esc(t("th_kind"))}</th><th>${esc(t("th_status"))}</th><th>${esc(t("th_progress"))}</th><th>${esc(t("th_event"))}</th><th>${esc(t("th_actions"))}</th></tr></thead><tbody>${jobRows || `<tr><td colspan="6" style="color:var(--muted)">${esc(t("jobs_empty"))}</td></tr>`}</tbody></table>
+      </div>
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:8px">
+          <h3>${esc(t("metrics_title"))}</h3>
+          <button class="btn btn-sm" id="btnMetricsLoad">${esc(t("metrics_load"))}</button>
+        </div>
+        <div class="log-box" id="metricsOutput" style="max-height:280px;overflow:auto;white-space:pre;font-family:monospace;font-size:11.5px">${esc(state.metricsText !== null ? state.metricsText : t("metrics_empty"))}</div>
       </div>`;
     $("btnDocRun").onclick = async () => {
       try { state.doctorReport = await api("GET", `/api/v1/doctor?lang=${encodeURIComponent(state.lang)}`); W.renderView(); }
@@ -936,6 +1012,34 @@
         } else {
           downloadFile("networkhelper-support-bundle.json", jsonStr, "application/json");
         }
+      } catch (e) { toast(e.message, true); }
+    };
+    $("btnStateReset").onclick = async () => {
+      if (!confirm(t("state_reset_confirm"))) return;
+      try {
+        await api("POST", "/api/v1/state/reset", {});
+        toast(t("toast_state_reset"));
+        await loadSnapshot();
+      } catch (e) { toast(e.message, true); }
+    };
+    $("btnJobsRefresh").onclick = async () => {
+      try { state.jobsList = asArray(await api("GET", "/api/v1/jobs")); W.renderView(); }
+      catch (e) { toast(e.message, true); }
+    };
+    root.querySelectorAll("[data-cancel-job]").forEach((b) => {
+      b.onclick = async () => {
+        try {
+          await api("POST", `/api/v1/jobs/${encodeURIComponent(b.dataset.cancelJob)}/cancel`, {});
+          toast(t("toast_cancel_sent"));
+          state.jobsList = asArray(await api("GET", "/api/v1/jobs"));
+          W.renderView();
+        } catch (e) { toast(e.message, true); }
+      };
+    });
+    $("btnMetricsLoad").onclick = async () => {
+      try {
+        state.metricsText = await api("GET", "/api/v1/metrics", undefined, { rawText: true });
+        W.renderView();
       } catch (e) { toast(e.message, true); }
     };
   }
@@ -1060,10 +1164,12 @@
       $("tabLiveLogs").onclick = async () => {
         state.logsTab = "live";
         try { await hydrateLogs(); } catch {}
+        if (W.connectLogSSE) W.connectLogSSE();
         W.renderView();
       };
       $("tabAuditLogs").onclick = async () => {
         state.logsTab = "audit";
+        if (W.closeLogSSE) W.closeLogSSE();
         try { state.auditList = asArray(await api("GET", "/api/v1/audit?limit=100")); } catch {}
         W.renderView();
       };
@@ -1133,6 +1239,7 @@
           <button class="btn btn-sm" id="btnLogsRefresh">${esc(t("logs_refresh"))}</button>
           <button class="btn btn-sm btn-danger" id="btnLogsClear">${esc(t("logs_clear"))}</button>
           <button class="btn btn-sm" id="btnLogsDownload">${esc(t("logs_download"))}</button>
+          <button class="btn btn-sm" id="btnLogsDownloadFile">${esc(t("logs_download_file"))}</button>
         </div>
         <div class="log-box" id="logBoxOutput">${logsHtml}</div>
       </div>`;
@@ -1148,10 +1255,12 @@
     $("tabLiveLogs").onclick = async () => {
       state.logsTab = "live";
       try { await hydrateLogs(); } catch {}
+      if (W.connectLogSSE) W.connectLogSSE();
       W.renderView();
     };
     $("tabAuditLogs").onclick = async () => {
       state.logsTab = "audit";
+      if (W.closeLogSSE) W.closeLogSSE();
       try { state.auditList = asArray(await api("GET", "/api/v1/audit?limit=100")); } catch {}
       W.renderView();
     };
@@ -1207,6 +1316,14 @@
       const lines = getFilteredLogs().map(formatLogEntryText).join("\n");
       downloadFile("networkhelper-core.log", lines ? lines + "\n" : "", "text/plain;charset=utf-8");
     };
+    if ($("btnLogsDownloadFile")) {
+      $("btnLogsDownloadFile").onclick = async () => {
+        try {
+          const text = await api("GET", "/api/v1/logs/download?file=core.log", undefined, { rawText: true });
+          downloadFile("core.log", text, "text/plain;charset=utf-8");
+        } catch (err) { toast(err.message, true); }
+      };
+    }
   }
 
   function renderSettingsView(root) {
@@ -1223,6 +1340,63 @@
     }
     const unauthLocked = !webuiCfg.authActive;
     const lockedAttr = unauthLocked ? "disabled" : "";
+    const snap = state.snapshot;
+    let advCard = "";
+    if (snap) {
+      const preferFamily = snap.config?.probe?.preferFamily || "dual";
+      const proxySniMode = snap.config?.proxy?.sniMode || snap.proxy?.sniMode || "auto";
+      const respTimeout = typeof snap.config?.proxy?.responseHeaderTimeoutSec === "number" ? snap.config.proxy.responseHeaderTimeoutSec : 0;
+      const dnsCfg = snap.config?.dnsServer || snap.dnsServer || {};
+      const dnsEnabled = Boolean(dnsCfg.enabled);
+      const dnsListen = dnsCfg.listen || "127.0.0.1:53";
+      const dnsSt = snap.dnsServer || {};
+      const dnsBadge = dnsSt.running
+        ? `<span class="badge ok">${esc(t("status_running"))} (${esc(dnsSt.queries || 0)} q / ${esc(dnsSt.ruleHits || 0)} hit)</span>`
+        : `<span class="badge">${esc(t("status_stopped"))}</span>`;
+      advCard = `
+      <div class="card" style="margin-top:14px" id="advancedSettingsCard">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;flex-wrap:wrap;gap:8px">
+          <h3>${esc(t("adv_title"))}</h3>
+          ${dnsBadge}
+        </div>
+        <p style="margin-bottom:12px;color:var(--muted);font-size:12.5px">${esc(t("adv_subtitle"))}</p>
+        ${dnsSt.lastError ? `<div class="badge fail" style="display:block;margin-bottom:10px;border-radius:8px;padding:8px">${esc(dnsSt.lastError)}</div>` : ""}
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px;margin-bottom:12px">
+          <label style="display:flex;flex-direction:column;gap:4px">
+            <span style="font-size:12px;color:var(--muted)">${esc(t("adv_prefer_family"))}</span>
+            <select id="advPreferFamily">
+              <option value="dual" ${preferFamily === "dual" ? "selected" : ""}>dual</option>
+              <option value="ipv4" ${preferFamily === "ipv4" ? "selected" : ""}>ipv4</option>
+              <option value="ipv6" ${preferFamily === "ipv6" ? "selected" : ""}>ipv6</option>
+              <option value="ipv4_only" ${preferFamily === "ipv4_only" ? "selected" : ""}>ipv4_only</option>
+              <option value="ipv6_only" ${preferFamily === "ipv6_only" ? "selected" : ""}>ipv6_only</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px">
+            <span style="font-size:12px;color:var(--muted)">${esc(t("adv_proxy_sni_mode"))}</span>
+            <select id="advProxySniMode">
+              <option value="auto" ${proxySniMode === "auto" ? "selected" : ""}>auto</option>
+              <option value="real" ${proxySniMode === "real" ? "selected" : ""}>real</option>
+              <option value="random" ${proxySniMode === "random" ? "selected" : ""}>random</option>
+              <option value="empty" ${proxySniMode === "empty" ? "selected" : ""}>empty</option>
+              <option value="fragment" ${proxySniMode === "fragment" ? "selected" : ""}>fragment</option>
+            </select>
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px">
+            <span style="font-size:12px;color:var(--muted)">${esc(t("adv_proxy_resp_timeout"))}</span>
+            <input id="advProxyRespTimeout" type="number" min="0" max="86400" value="${esc(respTimeout)}" />
+          </label>
+          <label style="display:flex;flex-direction:column;gap:4px">
+            <span style="font-size:12px;color:var(--muted)">${esc(t("adv_dns_listen"))}</span>
+            <input id="advDnsListen" value="${esc(dnsListen)}" placeholder="127.0.0.1:53" />
+          </label>
+        </div>
+        <div class="toolbar" style="margin-bottom:0;flex-wrap:wrap;gap:10px">
+          <label style="display:flex;align-items:center;gap:6px"><input id="advDnsEnabled" type="checkbox" ${dnsEnabled ? "checked" : ""} /> ${esc(t("adv_dns_enabled"))}</label>
+          <button class="btn btn-primary" id="btnSaveAdvanced">${esc(t("adv_save"))}</button>
+        </div>
+      </div>`;
+    }
     root.innerHTML = `
       <div class="card">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
@@ -1259,7 +1433,7 @@
           <button class="btn btn-primary" id="btnSaveWebUI">${esc(t("settings_save"))}</button>
           ${webuiCfg.authActive ? `<button class="btn btn-danger" id="btnSignOut">${esc(t("auth_signout"))}</button>` : ""}
         </div>
-      </div>`;
+      </div>${advCard}`;
     markDirtyOnInput(["wListen", "wToken", "wTlsCert", "wTlsKey", "wAllowLan", "wRequireAuth", "wClearToken"]);
     $("wAllowLan").onchange = () => {
       state.viewFormDirty = true;
@@ -1292,6 +1466,32 @@
         W.renderView();
       } catch (e) { toast(e.message, true); }
     };
+    if ($("btnSaveAdvanced")) {
+      markDirtyOnInput(["advPreferFamily", "advProxySniMode", "advProxyRespTimeout", "advDnsEnabled", "advDnsListen"]);
+      $("btnSaveAdvanced").onclick = async () => {
+        try {
+          const timeoutSec = parseStrictInt($("advProxyRespTimeout").value);
+          if (!Number.isInteger(timeoutSec) || timeoutSec < 0 || timeoutSec > 86400) {
+            toast(t("err_adv_timeout_range"), true);
+            return;
+          }
+          const dnsListen = ($("advDnsListen").value || "").trim() || "127.0.0.1:53";
+          await api("PATCH", "/api/v1/config", {
+            expectedVersion: state.snapshot?.configVersion,
+            preferFamily: $("advPreferFamily").value,
+            proxySniMode: $("advProxySniMode").value,
+            proxyResponseHeaderTimeoutSec: timeoutSec,
+            dnsServer: {
+              enabled: Boolean($("advDnsEnabled").checked),
+              listen: dnsListen,
+            },
+          });
+          state.viewFormDirty = false;
+          toast(t("toast_adv_saved"));
+          await loadSnapshot();
+        } catch (e) { toast(e.message, true); }
+      };
+    }
     if ($("btnSignOut")) {
       $("btnSignOut").onclick = () => {
         sessionStorage.removeItem("nh_webui_token");

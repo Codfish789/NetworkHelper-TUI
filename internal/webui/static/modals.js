@@ -46,10 +46,22 @@
         <td>${esc(c.newIp || "-")}</td>
       </tr>`).join("");
 
+    const skippedRules = asArray(plan.skippedRules).map((r) => String(r || "").trim()).filter(Boolean);
+    const skippedCount = Number(plan.skippedNoCandidate || 0) || skippedRules.length;
+    const planWarnings = asArray(plan.warnings).map((w) => String(w || "").trim()).filter(Boolean);
+    const skippedBanner = skippedCount > 0
+      ? `<div class="badge warn" id="previewSkippedBanner" style="display:block;margin-bottom:10px;border-radius:8px;padding:8px">${esc(t("preview_skipped_warn", { count: skippedCount }))}${skippedRules.length ? `: <code>${esc(skippedRules.join(", "))}</code>` : ""}</div>`
+      : "";
+    const warningsBanner = planWarnings.length > 0
+      ? `<div class="badge warn" id="previewWarningsBanner" style="display:block;margin-bottom:10px;border-radius:8px;padding:8px">${planWarnings.map((w) => esc(w)).join("<br/>")}</div>`
+      : "";
+
     $("modalBody").innerHTML = `
       <p style="margin-bottom:12px;color:var(--muted)">
         +<strong>${esc(sum.added)}</strong> · ~<strong>${esc(sum.replaced)}</strong> · -<strong>${esc(sum.removed)}</strong> · =<strong>${esc(sum.unchanged)}</strong>
       </p>
+      ${skippedBanner}
+      ${warningsBanner}
       <table><thead><tr><th>${esc(t("th_action"))}</th><th>${esc(t("th_domain"))}</th><th>${esc(t("th_current_ip"))}</th><th>${esc(t("th_planned_ip"))}</th></tr></thead><tbody>${rows || `<tr><td colspan="4">${esc(t("modal_no_changes"))}</td></tr>`}</tbody></table>
     `;
     $("modalFoot").innerHTML = `
@@ -212,10 +224,55 @@
       statusBadge = `<span class="badge ok">${esc(t("update_status_uptodate"))}</span>`;
     }
 
-    const latestText = info?.latestVersion ? `v${info.latestVersion}` : (info?.noReleaseYet ? "-" : "-");
+    const latestText = info?.latestVersion ? `v${info.latestVersion}` : "-";
     const safeReleaseUrl = (typeof info?.releaseUrl === "string" && info.releaseUrl.startsWith("https://github.com/Codfish789/NetworkHelper-TUI/releases/"))
       ? info.releaseUrl
       : "";
+
+    let coreSection = "";
+    const coreInfo = info?.core;
+    const coreErr = info?.coreError;
+    if (coreInfo || coreErr) {
+      const cCur = coreInfo?.currentVersion || state.snapshot?.info?.version || "";
+      const cCurText = cCur ? (cCur.startsWith("v") ? cCur : `v${cCur}`) : "—";
+      const cLatestText = coreInfo?.latestVersion ? `v${coreInfo.latestVersion}` : "-";
+      const safeCoreUrl = (typeof coreInfo?.releaseUrl === "string" && coreInfo.releaseUrl.startsWith("https://github.com/Codfish789/NetworkHelper-Core/releases/"))
+        ? coreInfo.releaseUrl
+        : "";
+      let cBadge = "";
+      let cExtra = "";
+      if (coreErr) {
+        cBadge = `<span class="badge fail">${esc(t("update_status_error"))}</span>`;
+        cExtra = `<p style="margin-top:6px;color:var(--danger);font-size:12px">${esc(coreErr)}</p>`;
+      } else if (coreInfo?.noReleaseYet) {
+        cBadge = `<span class="badge">${esc(t("update_status_none"))}</span>`;
+      } else if (coreInfo?.updateAvailable) {
+        cBadge = `<span class="badge warn">${esc(t("update_status_available"))}</span>`;
+        cExtra = `
+          <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <code class="update-cmd">nhctl core update apply</code>
+            ${safeCoreUrl ? `<a class="btn btn-sm" href="${esc(safeCoreUrl)}" target="_blank" rel="noopener noreferrer">${esc(t("update_open_release"))}</a>` : ""}
+          </div>
+        `;
+      } else {
+        cBadge = `<span class="badge ok">${esc(t("update_status_uptodate"))}</span>`;
+      }
+      coreSection = `
+        <hr style="border:none;border-top:1px solid var(--border);margin:14px 0" />
+        <div id="coreUpdateSection">
+          <div style="font-size:12px;font-weight:600;margin-bottom:6px">${esc(t("update_core_heading"))}</div>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+            <div>
+              <span style="color:var(--muted);font-size:12px">${esc(t("update_current_ver"))}:</span> <strong>${esc(cCurText)}</strong>
+              <span style="margin:0 8px;color:var(--muted)">·</span>
+              <span style="color:var(--muted);font-size:12px">${esc(t("update_latest_ver"))}:</span> <strong>${esc(cLatestText)}</strong>
+            </div>
+            ${cBadge}
+          </div>
+          ${cExtra}
+        </div>
+      `;
+    }
 
     $("modalBody").innerHTML = `
       <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
@@ -227,6 +284,7 @@
         ${statusBadge}
       </div>
       ${bodyExtra}
+      ${coreSection}
     `;
     $("modalFoot").innerHTML = `
       ${safeReleaseUrl ? `<a class="btn" href="${esc(safeReleaseUrl)}" target="_blank" rel="noopener noreferrer">${esc(t("update_open_release"))}</a>` : ""}
@@ -250,6 +308,17 @@
     };
   }
 
+  function openTextModal(title, subtitle, content) {
+    $("modalTitle").textContent = title;
+    $("modalBody").innerHTML = `
+      ${subtitle ? `<p style="margin-bottom:10px;color:var(--muted);font-size:12px">${esc(subtitle)}</p>` : ""}
+      <pre class="log-box" style="max-height:420px;overflow:auto;white-space:pre-wrap;word-break:break-word">${esc(content || "")}</pre>
+    `;
+    $("modalFoot").innerHTML = `<button class="btn btn-primary" id="btnCloseTextModal">${esc(t("modal_close"))}</button>`;
+    $("modalBackdrop").classList.remove("hidden");
+    $("btnCloseTextModal").onclick = closeModal;
+  }
+
   Object.assign(W, {
     closeModal,
     openAuthModal,
@@ -259,5 +328,6 @@
     openDeleteSubModal,
     openImportRulesModal,
     openUpdateModal,
+    openTextModal,
   });
 })();

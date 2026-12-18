@@ -1,0 +1,345 @@
+package main
+
+import (
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/Codfish789/NetworkHelper-TUI/internal/termutil"
+)
+
+const completionCommands = "tui webui status mode doctor health logs support-bundle probe apply restore hosts backups audit rules sub proxy redirect resolvers dns scheduler cf ip-update speed-test ca jobs metrics state service core update completion version help"
+
+const completionGlobalFlags = "--core-url --allow-insecure-core-url --core-ipc --secret-file --data-dir --core-bin --lang --timeout --json --webui-listen --allow-lan --webui-auth --webui-token-file --webui-tls-cert --webui-tls-key --help --version"
+
+func runCompletionCommand(args []string) int {
+	if len(args) != 1 {
+		fmt.Fprintln(os.Stderr, "usage: nhctl completion <bash|zsh|fish|powershell>")
+		return 2
+	}
+	shell := strings.ToLower(strings.TrimSpace(args[0]))
+	script, ok := renderCompletionScript(shell)
+	if !ok {
+		fmt.Fprintf(os.Stderr, "unsupported shell %q (use bash|zsh|fish|powershell)\n", termutil.Sanitize(shell))
+		return 2
+	}
+	fmt.Print(script)
+	return 0
+}
+
+func renderCompletionScript(shell string) (string, bool) {
+	switch shell {
+	case "bash":
+		return bashCompletionScript, true
+	case "zsh":
+		return zshCompletionScript, true
+	case "fish":
+		return fishCompletionScript, true
+	case "powershell", "pwsh":
+		return powershellCompletionScript, true
+	default:
+		return "", false
+	}
+}
+
+const bashCompletionScript = `# bash completion for nhctl
+_nhctl_completions() {
+    local cur prev cmd sub
+    COMPREPLY=()
+    cur="${COMP_WORDS[COMP_CWORD]}"
+    prev="${COMP_WORDS[COMP_CWORD-1]}"
+
+    local commands="` + completionCommands + `"
+    local global_flags="` + completionGlobalFlags + `"
+
+    if [[ ${cur} == -* ]]; then
+        COMPREPLY=( $(compgen -W "${global_flags} --fresh --speed --force --from-backup --initial --all --yes --out --id --cancel --listen --pubkey --show" -- "${cur}") )
+        return 0
+    fi
+
+    cmd=""
+    sub=""
+    local i w
+    for ((i=1; i < COMP_CWORD; i++)); do
+        w="${COMP_WORDS[i]}"
+        if [[ "${w}" == -* ]]; then
+            continue
+        fi
+        if [[ -z "${cmd}" ]]; then
+            cmd="${w}"
+        elif [[ -z "${sub}" ]]; then
+            sub="${w}"
+        fi
+    done
+
+    if [[ -z "${cmd}" ]]; then
+        COMPREPLY=( $(compgen -W "${commands}" -- "${cur}") )
+        return 0
+    fi
+
+    case "${cmd}" in
+        rules)
+            COMPREPLY=( $(compgen -W "list toggle group add rm reset import export" -- "${cur}") )
+            ;;
+        hosts)
+            COMPREPLY=( $(compgen -W "status raw set-raw add flush apply restore backups backup" -- "${cur}") )
+            ;;
+        backups|backup)
+            COMPREPLY=( $(compgen -W "list show restore" -- "${cur}") )
+            ;;
+        proxy)
+            if [[ "${sub}" == "sni-mode" ]]; then
+                COMPREPLY=( $(compgen -W "auto real random empty fragment" -- "${cur}") )
+            else
+                COMPREPLY=( $(compgen -W "status start stop restart sni-mode upstreams sni-cache" -- "${cur}") )
+            fi
+            ;;
+        ca)
+            COMPREPLY=( $(compgen -W "status init install remove rotate export" -- "${cur}") )
+            ;;
+        dns)
+            if [[ "${sub}" == "cache" ]]; then
+                COMPREPLY=( $(compgen -W "clear" -- "${cur}") )
+            else
+                COMPREPLY=( $(compgen -W "resolve cache" -- "${cur}") )
+            fi
+            ;;
+        state)
+            COMPREPLY=( $(compgen -W "reset" -- "${cur}") )
+            ;;
+        sub|subs|subscription|subscriptions)
+            COMPREPLY=( $(compgen -W "list add rm toggle preview sync sync-all" -- "${cur}") )
+            ;;
+        scheduler|sched)
+            COMPREPLY=( $(compgen -W "status start stop" -- "${cur}") )
+            ;;
+        ip-update)
+            COMPREPLY=( $(compgen -W "status start stop run config cf-ips" -- "${cur}") )
+            ;;
+        speed-test)
+            COMPREPLY=( $(compgen -W "status start stop run config" -- "${cur}") )
+            ;;
+        service)
+            COMPREPLY=( $(compgen -W "status install uninstall" -- "${cur}") )
+            ;;
+        webui|ui)
+            if [[ "${sub}" == "service" ]]; then
+                COMPREPLY=( $(compgen -W "status install uninstall" -- "${cur}") )
+            else
+                COMPREPLY=( $(compgen -W "service" -- "${cur}") )
+            fi
+            ;;
+        core)
+            if [[ "${sub}" == "update" ]]; then
+                COMPREPLY=( $(compgen -W "check apply" -- "${cur}") )
+            else
+                COMPREPLY=( $(compgen -W "status start stop restart path update" -- "${cur}") )
+            fi
+            ;;
+        update)
+            COMPREPLY=( $(compgen -W "check apply" -- "${cur}") )
+            ;;
+        completion)
+            COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "${cur}") )
+            ;;
+        redirect)
+            COMPREPLY=( $(compgen -W "status install remove" -- "${cur}") )
+            ;;
+        cf|cloudflare)
+            COMPREPLY=( $(compgen -W "status refresh custom" -- "${cur}") )
+            ;;
+        resolvers|resolver)
+            COMPREPLY=( $(compgen -W "list bench" -- "${cur}") )
+            ;;
+    esac
+}
+complete -F _nhctl_completions nhctl
+`
+
+const zshCompletionScript = `#compdef nhctl
+
+_nhctl() {
+  local -a commands subcommands
+  commands=(
+    'tui:Launch interactive terminal UI'
+    'webui:Start embedded WebUI or manage its service'
+    'status:Show Core status summary'
+    'mode:View or update acceleration modes'
+    'doctor:Run diagnostics'
+    'health:Run active hosts health check'
+    'logs:View or stream Core logs'
+    'support-bundle:Print redacted diagnostic bundle'
+    'probe:Probe enabled or specified rules'
+    'apply:Probe and apply optimal hosts entries'
+    'restore:Restore hosts entries'
+    'hosts:Inspect, edit, flush, apply, or restore hosts'
+    'backups:List, show, or restore hosts backups'
+    'audit:Show audit trail'
+    'rules:Manage acceleration rules'
+    'sub:Manage cloud rule subscriptions'
+    'proxy:Manage local anti-SNI proxy'
+    'redirect:Manage loopback port redirection'
+    'resolvers:List or benchmark DNS resolvers'
+    'dns:Resolve domains or clear DNS cache'
+    'scheduler:Manage background refresh scheduler'
+    'cf:Inspect or refresh CDN edge IP pools'
+    'ip-update:Manage automatic IP list updates'
+    'speed-test:Manage periodic download speed tests'
+    'ca:Manage and export local Root CA'
+    'jobs:List, inspect, or cancel async jobs'
+    'metrics:Print Prometheus metrics'
+    'state:Reset runtime state'
+    'service:Manage OS background Core service'
+    'core:Control or update networkhelper-core binary'
+    'update:Check or apply nhctl updates'
+    'completion:Generate shell completion script'
+    'version:Print nhctl version'
+    'help:Show usage help'
+  )
+
+  _arguments -C \
+    '--core-url[Core HTTP(S) origin URL]:url:' \
+    '--allow-insecure-core-url[Allow cleartext non-loopback HTTP Core URL]' \
+    '--core-ipc[Core Unix socket or Named Pipe path]:path:_files' \
+    '--secret-file[Core Bearer secret file]:file:_files' \
+    '--data-dir[Core data directory]:dir:_files -/' \
+    '--core-bin[Path to networkhelper-core binary]:file:_files' \
+    '--lang[UI language]:lang:(auto en-US zh-CN zh-TW ja-JP)' \
+    '--timeout[Default request timeout]:duration:' \
+    '--json[Emit JSON output]' \
+    '--webui-listen[WebUI listen address]:addr:' \
+    '--allow-lan[Allow non-loopback WebUI bind]' \
+    '--webui-auth[Require WebUI authentication]' \
+    '--webui-token-file[WebUI token file]:file:_files' \
+    '--webui-tls-cert[WebUI TLS cert file]:file:_files' \
+    '--webui-tls-key[WebUI TLS key file]:file:_files' \
+    '1: :->cmd' \
+    '2: :->sub' \
+    '*::arg:->args'
+
+  case "$state" in
+    cmd)
+      _describe 'command' commands
+      ;;
+    sub)
+      case "$words[1]" in
+        rules) _values 'action' list toggle group add rm reset import export ;;
+        hosts) _values 'action' status raw set-raw add flush apply restore backups backup ;;
+        backups|backup) _values 'action' list show restore ;;
+        proxy) _values 'action' status start stop restart sni-mode upstreams sni-cache ;;
+        ca) _values 'action' status init install remove rotate export ;;
+        dns) _values 'action' resolve cache ;;
+        state) _values 'action' reset ;;
+        sub|subs|subscription|subscriptions) _values 'action' list add rm toggle preview sync sync-all ;;
+        scheduler|sched) _values 'action' status start stop ;;
+        ip-update) _values 'action' status start stop run config cf-ips ;;
+        speed-test) _values 'action' status start stop run config ;;
+        service) _values 'action' status install uninstall ;;
+        webui|ui) _values 'action' service ;;
+        core) _values 'action' status start stop restart path update ;;
+        update) _values 'action' check apply ;;
+        completion) _values 'shell' bash zsh fish powershell ;;
+        redirect) _values 'action' status install remove ;;
+        cf|cloudflare) _values 'action' status refresh custom ;;
+        resolvers|resolver) _values 'action' list bench ;;
+      esac
+      ;;
+    args)
+      case "$words[1]:$words[2]" in
+        proxy:sni-mode) _values 'mode' auto real random empty fragment ;;
+        dns:cache) _values 'action' clear ;;
+        core:update) _values 'action' check apply ;;
+        webui:service|ui:service) _values 'action' status install uninstall ;;
+      esac
+      ;;
+  esac
+}
+
+compdef _nhctl nhctl
+`
+
+const fishCompletionScript = `# fish completion for nhctl
+complete -c nhctl -f
+complete -c nhctl -n '__fish_use_subcommand' -a '` + completionCommands + `'
+complete -c nhctl -n '__fish_seen_subcommand_from rules' -a 'list toggle group add rm reset import export'
+complete -c nhctl -n '__fish_seen_subcommand_from hosts' -a 'status raw set-raw add flush apply restore backups backup'
+complete -c nhctl -n '__fish_seen_subcommand_from backups backup' -a 'list show restore'
+complete -c nhctl -n '__fish_seen_subcommand_from proxy' -a 'status start stop restart sni-mode upstreams sni-cache'
+complete -c nhctl -n '__fish_seen_subcommand_from proxy; and __fish_seen_subcommand_from sni-mode' -a 'auto real random empty fragment'
+complete -c nhctl -n '__fish_seen_subcommand_from ca' -a 'status init install remove rotate export'
+complete -c nhctl -n '__fish_seen_subcommand_from dns' -a 'resolve cache'
+complete -c nhctl -n '__fish_seen_subcommand_from dns; and __fish_seen_subcommand_from cache' -a 'clear'
+complete -c nhctl -n '__fish_seen_subcommand_from state' -a 'reset'
+complete -c nhctl -n '__fish_seen_subcommand_from sub' -a 'list add rm toggle preview sync sync-all'
+complete -c nhctl -n '__fish_seen_subcommand_from scheduler' -a 'status start stop'
+complete -c nhctl -n '__fish_seen_subcommand_from ip-update' -a 'status start stop run config cf-ips'
+complete -c nhctl -n '__fish_seen_subcommand_from speed-test' -a 'status start stop run config'
+complete -c nhctl -n '__fish_seen_subcommand_from service' -a 'status install uninstall'
+complete -c nhctl -n '__fish_seen_subcommand_from webui' -a 'service'
+complete -c nhctl -n '__fish_seen_subcommand_from webui; and __fish_seen_subcommand_from service' -a 'status install uninstall'
+complete -c nhctl -n '__fish_seen_subcommand_from core' -a 'status start stop restart path update'
+complete -c nhctl -n '__fish_seen_subcommand_from core; and __fish_seen_subcommand_from update' -a 'check apply'
+complete -c nhctl -n '__fish_seen_subcommand_from update' -a 'check apply'
+complete -c nhctl -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish powershell'
+complete -c nhctl -n '__fish_seen_subcommand_from redirect' -a 'status install remove'
+complete -c nhctl -n '__fish_seen_subcommand_from cf' -a 'status refresh custom'
+complete -c nhctl -n '__fish_seen_subcommand_from resolvers' -a 'list bench'
+complete -c nhctl -l json -d 'Emit machine-readable JSON output'
+complete -c nhctl -l lang -r -a 'auto en-US zh-CN zh-TW ja-JP' -d 'UI language'
+complete -c nhctl -l core-url -r -d 'Core HTTP(S) origin URL'
+complete -c nhctl -l core-ipc -r -d 'Core Unix socket or Named Pipe path'
+complete -c nhctl -l data-dir -r -d 'Core data directory'
+complete -c nhctl -l timeout -r -d 'Default request timeout'
+complete -c nhctl -l yes -d 'Skip confirmation prompt'
+complete -c nhctl -l force -d 'Bypass drastic-drop protection'
+complete -c nhctl -l fresh -d 'Bypass cache'
+complete -c nhctl -l initial -d 'Restore initial hosts snapshot'
+complete -c nhctl -l help -d 'Show usage help'
+complete -c nhctl -l version -d 'Print version'
+`
+
+const powershellCompletionScript = `# PowerShell completion for nhctl
+Register-ArgumentCompleter -Native -CommandName nhctl -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $commands = @('tui','webui','status','mode','doctor','health','logs','support-bundle','probe','apply','restore','hosts','backups','audit','rules','sub','proxy','redirect','resolvers','dns','scheduler','cf','ip-update','speed-test','ca','jobs','metrics','state','service','core','update','completion','version','help')
+    $globalFlags = @('--core-url','--allow-insecure-core-url','--core-ipc','--secret-file','--data-dir','--core-bin','--lang','--timeout','--json','--webui-listen','--allow-lan','--webui-auth','--webui-token-file','--webui-tls-cert','--webui-tls-key','--help','--version','--fresh','--speed','--force','--from-backup','--initial','--all','--yes','--out','--id','--cancel','--listen','--pubkey','--show')
+    $tokens = @($commandAst.CommandElements | Select-Object -Skip 1 | ForEach-Object { $_.Extent.Text } | Where-Object { $_ -and $_ -notlike '-*' })
+    if ($wordToComplete -and $tokens.Count -gt 0 -and $tokens[-1] -eq $wordToComplete) {
+        if ($tokens.Count -eq 1) { $tokens = @() } else { $tokens = $tokens[0..($tokens.Count - 2)] }
+    }
+    $candidates = @()
+    if ($wordToComplete -like '-*') {
+        $candidates = $globalFlags
+    } elseif ($tokens.Count -eq 0) {
+        $candidates = $commands
+    } else {
+        $cmd = $tokens[0].ToLowerInvariant()
+        $sub = if ($tokens.Count -ge 2) { $tokens[1].ToLowerInvariant() } else { '' }
+        switch ($cmd) {
+            'rules'      { $candidates = @('list','toggle','group','add','rm','reset','import','export') }
+            'hosts'      { $candidates = @('status','raw','set-raw','add','flush','apply','restore','backups','backup') }
+            'backups'    { $candidates = @('list','show','restore') }
+            'backup'     { $candidates = @('list','show','restore') }
+            'proxy'      { $candidates = if ($sub -eq 'sni-mode') { @('auto','real','random','empty','fragment') } else { @('status','start','stop','restart','sni-mode','upstreams','sni-cache') } }
+            'ca'         { $candidates = @('status','init','install','remove','rotate','export') }
+            'dns'        { $candidates = if ($sub -eq 'cache') { @('clear') } else { @('resolve','cache') } }
+            'state'      { $candidates = @('reset') }
+            'sub'        { $candidates = @('list','add','rm','toggle','preview','sync','sync-all') }
+            'scheduler'  { $candidates = @('status','start','stop') }
+            'ip-update'  { $candidates = @('status','start','stop','run','config','cf-ips') }
+            'speed-test' { $candidates = @('status','start','stop','run','config') }
+            'service'    { $candidates = @('status','install','uninstall') }
+            'webui'      { $candidates = if ($sub -eq 'service') { @('status','install','uninstall') } else { @('service') } }
+            'core'       { $candidates = if ($sub -eq 'update') { @('check','apply') } else { @('status','start','stop','restart','path','update') } }
+            'update'     { $candidates = @('check','apply') }
+            'completion' { $candidates = @('bash','zsh','fish','powershell') }
+            'redirect'   { $candidates = @('status','install','remove') }
+            'cf'         { $candidates = @('status','refresh','custom') }
+            'resolvers'  { $candidates = @('list','bench') }
+        }
+    }
+    $candidates | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+    }
+}
+`

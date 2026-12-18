@@ -300,12 +300,12 @@ func TestTUIRulesAllEditProxyStopLockMultiCDNAndTokenRedaction(t *testing.T) {
 	var out bytes.Buffer
 
 	// Scripted session:
-	// 1 -> + (enable all) -> - (disable all) -> e (edit #1: keep name, keep group, keep domains, set staticIPs, set note) -> b
+	// 1 -> + (enable all) -> - (disable all) -> e (edit #1: keep name, group, domains; set staticIPs, note; set resolveDomains, forceCF, probeUrl, port) -> b
 	// 9 (Proxy) -> 2 (Stop MUST be locked while SNI Guard ON + Proxy running)
 	// u (IP Auto-Update) -> 7 (CDN provider fastly -> 151.101.1.69) -> b
 	// w (WebUI) -> 1 (Start with ephemeral token) -> r (redraw dashboard - MUST redact #token=) -> w -> 3 (explicit reveal!) -> q
 	input := strings.Join([]string{
-		"1", "+", "-", "e", "1", "", "", "", "1.2.3.4, 5.6.7.8", "updated-note", "b",
+		"1", "+", "-", "e", "1", "", "", "", "1.2.3.4, 5.6.7.8", "updated-note", "alt.example.com", "true", "https://example.com/probe", "8443", "b",
 		"9", "2",
 		"u", "7", "fastly", "151.101.1.69", "b",
 		"w", "1",
@@ -334,6 +334,18 @@ func TestTUIRulesAllEditProxyStopLockMultiCDNAndTokenRedaction(t *testing.T) {
 	}
 	if patchedRule.StaticIPs == nil || len(*patchedRule.StaticIPs) != 2 || patchedRule.Note == nil || *patchedRule.Note != "updated-note" {
 		t.Fatalf("expected rule edit patch with staticIPs and note, got %+v", patchedRule)
+	}
+	if patchedRule.ResolveDomains == nil || len(*patchedRule.ResolveDomains) != 1 || (*patchedRule.ResolveDomains)[0] != "alt.example.com" {
+		t.Fatalf("expected resolveDomains=[alt.example.com], got %+v", patchedRule.ResolveDomains)
+	}
+	if patchedRule.ForceCloudflare == nil || !*patchedRule.ForceCloudflare {
+		t.Fatalf("expected forceCloudflare=true, got %+v", patchedRule.ForceCloudflare)
+	}
+	if patchedRule.ProbeURL == nil || *patchedRule.ProbeURL != "https://example.com/probe" {
+		t.Fatalf("expected probeUrl, got %+v", patchedRule.ProbeURL)
+	}
+	if patchedRule.Port == nil || *patchedRule.Port != 8443 {
+		t.Fatalf("expected port=8443, got %+v", patchedRule.Port)
 	}
 	if proxyStopCalled {
 		t.Fatalf("expected Proxy Stop to be locked when SNI Guard is enabled and Proxy is running")

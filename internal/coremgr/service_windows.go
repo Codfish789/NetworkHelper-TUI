@@ -19,6 +19,8 @@ import (
 )
 
 const windowsTaskName = "NetworkHelper-Core"
+const windowsWebUITaskName = "NetworkHelper-WebUI"
+const windowsDesktopServiceName = "NetworkHelperService"
 const defaultWindowsCoreIPC = `\\.\pipe\networkhelper-core`
 const createNoWindow = 0x08000000
 const detachedProcess = 0x00000008
@@ -180,16 +182,33 @@ func createProtectedTaskXMLFile(dir, xmlDoc string) (string, error) {
 
 var (
 	queryWindowsTaskStateFn = queryWindowsTaskState
+	detectDesktopServiceFn  = detectDesktopService
 	windowsTaskStopPollStep = 250 * time.Millisecond
 )
 
-func queryWindowsTaskState(ctx context.Context) (string, bool) {
+const desktopServiceConflictWarning = "Desktop SCM service NetworkHelperService is already installed; reuse or stop/uninstall it instead of installing a duplicate scheduled task."
+
+// DetectDesktopService reports whether NetworkHelper Desktop's Windows SCM service (NetworkHelperService) is installed.
+func DetectDesktopService(ctx context.Context) bool {
+	return detectDesktopServiceFn(ctx)
+}
+
+func detectDesktopService(ctx context.Context) bool {
+	scBin, err := ResolveSystemBinary("sc")
+	if err != nil {
+		return false
+	}
+	_, qerr := runHidden(ctx, scBin, "query", windowsDesktopServiceName)
+	return qerr == nil
+}
+
+func queryWindowsTaskStateByName(ctx context.Context, taskName string) (string, bool) {
 	psBin, perr := ResolveSystemBinary("powershell")
 	if perr != nil {
 		return "", false
 	}
 	psOut, serr := runHidden(ctx, psBin, "-NoProfile", "-NonInteractive", "-Command",
-		fmt.Sprintf("(Get-ScheduledTask -TaskName '%s' -ErrorAction SilentlyContinue).State", windowsTaskName))
+		fmt.Sprintf("(Get-ScheduledTask -TaskName '%s' -ErrorAction SilentlyContinue).State", taskName))
 	if serr != nil {
 		return "", false
 	}
@@ -197,15 +216,87 @@ func queryWindowsTaskState(ctx context.Context) (string, bool) {
 	return state, state != ""
 }
 
-func waitWindowsTaskNotRunning(ctx context.Context, timeout time.Duration) error {
+func queryWindowsTaskState(ctx context.Context) (string, bool) {
+	return queryWindowsTaskStateByName(ctx, windowsTaskName)
+}
+
+// BuildWebUIWindowsTaskXML generates a hardened Windows Task Scheduler 1.2 XML definition for `nhctl webui`.
+func BuildWebUIWindowsTaskXML(opts WebUIServiceOptions) (string, error) {
+	listen := strings.TrimSpace(opts.Listen)
+	if listen == "" {
+		listen = DefaultWebUIListen
+	}
+	if err := ValidateLoopbackListen(listen); err != nil {
+		return "", err
+	}
+	for _, pair := range [][2]string{
+		{"nhctlBinary", opts.NhctlBinary},
+		{"listen", listen},
+		{"dataDir", opts.DataDir},
+	} {
+		if pair[1] == "" {
+			continue
+		}
+		if err := ValidateWindowsTaskArg(pair[0], pair[1]); err != nil {
+			return "", err
+		}
+	}
+	args := fmt.Sprintf(`--webui-listen "%s"`, listen)
+	if strings.TrimSpace(opts.DataDir) != "" {
+		args += fmt.Sprintf(` --data-dir "%s"`, opts.DataDir)
+	}
+	args += " webui"
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>NetworkHelper Embedded WebUI Service</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <BootTrigger>
+      <Enabled>true</Enabled>
+    </BootTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>S-1-5-18</UserId>
+      <RunLevel>HighestAvailable</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>true</Hidden>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <RestartOnFailure>
+      <Interval>PT1M</Interval>
+      <Count>999</Count>
+    </RestartOnFailure>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>&quot;%s&quot;</Command>
+      <Arguments>%s</Arguments>
+    </Exec>
+  </Actions>
+</Task>
+`, escapeXML(opts.NhctlBinary), escapeXML(args)), nil
+}
+
+func waitWindowsTaskNotRunningByName(ctx context.Context, taskName string, timeout time.Duration, queryFn func(context.Context) (string, bool)) error {
 	deadline := time.Now().Add(timeout)
 	for {
-		state, ok := queryWindowsTaskStateFn(ctx)
+		state, ok := queryFn(ctx)
 		if !ok || !strings.EqualFold(state, "Running") {
 			return nil
 		}
 		if time.Now().After(deadline) {
-			return fmt.Errorf("previous %s task instance remained Running after %s", windowsTaskName, timeout)
+			return fmt.Errorf("previous %s task instance remained Running after %s", taskName, timeout)
 		}
 		step := windowsTaskStopPollStep
 		if step <= 0 {
@@ -221,11 +312,18 @@ func waitWindowsTaskNotRunning(ctx context.Context, timeout time.Duration) error
 	}
 }
 
+func waitWindowsTaskNotRunning(ctx context.Context, timeout time.Duration) error {
+	return waitWindowsTaskNotRunningByName(ctx, windowsTaskName, timeout, queryWindowsTaskStateFn)
+}
+
 func platformServiceStatus(ctx context.Context) ServiceStatus {
 	st := ServiceStatus{
 		Platform: "windows",
 		Manager:  "windows-task",
 		UnitPath: windowsTaskName,
+	}
+	if detectDesktopServiceFn(ctx) {
+		st.Warning = desktopServiceConflictWarning
 	}
 	schtasksBin, err := ResolveSystemBinary("schtasks")
 	if err != nil {
@@ -250,10 +348,8 @@ func platformServiceStatus(ctx context.Context) ServiceStatus {
 
 func platformInstallService(ctx context.Context, opts LaunchOptions) error {
 	// Detect if Desktop's NetworkHelperService is already registered in SCM to avoid conflicts.
-	if scBin, err := ResolveSystemBinary("sc"); err == nil {
-		if _, qerr := runHidden(ctx, scBin, "query", "NetworkHelperService"); qerr == nil {
-			return fmt.Errorf("NetworkHelperService (Desktop SYSTEM service) is already installed; uninstall it first to avoid conflicts")
-		}
+	if detectDesktopServiceFn(ctx) {
+		return fmt.Errorf("NetworkHelperService (Desktop SYSTEM service) is already installed; reuse or stop/uninstall it instead of starting a duplicate scheduled task")
 	}
 	schtasksBin, err := ResolveSystemBinary("schtasks")
 	if err != nil {
@@ -295,6 +391,104 @@ func platformUninstallService(ctx context.Context) error {
 	}
 	_, _ = runHidden(ctx, schtasksBin, "/End", "/TN", windowsTaskName)
 	out, err := runHidden(ctx, schtasksBin, "/Delete", "/F", "/TN", windowsTaskName)
+	if err != nil {
+		return fmt.Errorf("schtasks delete failed: %w (%s)", err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
+func platformStartService(ctx context.Context) error {
+	schtasksBin, err := ResolveSystemBinary("schtasks")
+	if err != nil {
+		return err
+	}
+	if out, err := runHidden(ctx, schtasksBin, "/Run", "/TN", windowsTaskName); err != nil {
+		return fmt.Errorf("schtasks run failed: %w (%s)", err, strings.TrimSpace(out))
+	}
+	return nil
+}
+
+func platformStopService(ctx context.Context) error {
+	schtasksBin, err := ResolveSystemBinary("schtasks")
+	if err != nil {
+		return err
+	}
+	if out, err := runHidden(ctx, schtasksBin, "/End", "/TN", windowsTaskName); err != nil {
+		if state, ok := queryWindowsTaskStateFn(ctx); !ok || !strings.EqualFold(state, "Running") {
+			return nil
+		}
+		return fmt.Errorf("schtasks end failed: %w (%s)", err, strings.TrimSpace(out))
+	}
+	return waitWindowsTaskNotRunning(ctx, 10*time.Second)
+}
+
+func platformWebUIServiceStatus(ctx context.Context) ServiceStatus {
+	st := ServiceStatus{
+		Platform: "windows",
+		Manager:  "windows-task",
+		UnitPath: windowsWebUITaskName,
+	}
+	schtasksBin, err := ResolveSystemBinary("schtasks")
+	if err != nil {
+		st.Detail = err.Error()
+		return st
+	}
+	if _, qerr := runHidden(ctx, schtasksBin, "/Query", "/TN", windowsWebUITaskName, "/XML"); qerr != nil {
+		st.Installed = false
+		st.Detail = "not installed"
+		return st
+	}
+	st.Installed = true
+	if state, ok := queryWindowsTaskStateByName(ctx, windowsWebUITaskName); ok {
+		st.Running = strings.EqualFold(state, "Running")
+		st.Detail = fmt.Sprintf("Windows Task Scheduler (%s)", state)
+		return st
+	}
+	st.Detail = "registered in Windows Task Scheduler (SYSTEM/highest privileges)"
+	return st
+}
+
+func platformInstallWebUIService(ctx context.Context, opts WebUIServiceOptions) error {
+	schtasksBin, err := ResolveSystemBinary("schtasks")
+	if err != nil {
+		return err
+	}
+	if err := verifyAndHardenServiceDataDir(opts.DataDir); err != nil {
+		return err
+	}
+	xmlDoc, err := BuildWebUIWindowsTaskXML(opts)
+	if err != nil {
+		return err
+	}
+	tmpPath, err := createProtectedTaskXMLFile(opts.DataDir, xmlDoc)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmpPath)
+
+	out, err := runHidden(ctx, schtasksBin, "/Create", "/F", "/TN", windowsWebUITaskName, "/XML", tmpPath)
+	if err != nil {
+		return fmt.Errorf("schtasks create failed (Administrator privileges required): %w (%s)", err, strings.TrimSpace(out))
+	}
+	_, _ = runHidden(ctx, schtasksBin, "/End", "/TN", windowsWebUITaskName)
+	if err := waitWindowsTaskNotRunningByName(ctx, windowsWebUITaskName, 10*time.Second, func(c context.Context) (string, bool) {
+		return queryWindowsTaskStateByName(c, windowsWebUITaskName)
+	}); err != nil {
+		return err
+	}
+	if runOut, rerr := runHidden(ctx, schtasksBin, "/Run", "/TN", windowsWebUITaskName); rerr != nil {
+		return fmt.Errorf("schtasks run failed: %w (%s)", rerr, strings.TrimSpace(runOut))
+	}
+	return nil
+}
+
+func platformUninstallWebUIService(ctx context.Context) error {
+	schtasksBin, err := ResolveSystemBinary("schtasks")
+	if err != nil {
+		return err
+	}
+	_, _ = runHidden(ctx, schtasksBin, "/End", "/TN", windowsWebUITaskName)
+	out, err := runHidden(ctx, schtasksBin, "/Delete", "/F", "/TN", windowsWebUITaskName)
 	if err != nil {
 		return fmt.Errorf("schtasks delete failed: %w (%s)", err, strings.TrimSpace(out))
 	}

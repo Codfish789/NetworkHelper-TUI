@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +27,17 @@ type ServiceStatus struct {
 	DataDir    string `json:"dataDir,omitempty"`
 	UnitPath   string `json:"unitPath,omitempty"`
 	Detail     string `json:"detail,omitempty"`
+	Warning    string `json:"warning,omitempty"`
+}
+
+// DefaultWebUIListen is the default loopback bind address for the embedded WebUI service.
+const DefaultWebUIListen = "127.0.0.1:35567"
+
+// WebUIServiceOptions specifies how to register `nhctl webui` as an OS background service.
+type WebUIServiceOptions struct {
+	NhctlBinary string
+	Listen      string
+	DataDir     string
 }
 
 // LaunchOptions specifies how to launch or register NetworkHelper-Core.
@@ -384,6 +396,116 @@ func UninstallService(ctx context.Context) (ServiceStatus, error) {
 	return StatusService(ctx), nil
 }
 
+// StartService starts an installed OS-managed NetworkHelper-Core service.
+func StartService(ctx context.Context) error {
+	return platformStartService(ctx)
+}
+
+// StopService stops a running OS-managed NetworkHelper-Core service.
+func StopService(ctx context.Context) error {
+	return platformStopService(ctx)
+}
+
+// ValidateLoopbackListen verifies that addr is a valid host:port bound strictly to loopback.
+func ValidateLoopbackListen(addr string) error {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return fmt.Errorf("invalid listen address %q: %w", addr, err)
+	}
+	if portStr == "" {
+		return fmt.Errorf("invalid listen address %q: missing port", addr)
+	}
+	var port int
+	if _, err := fmt.Sscanf(portStr, "%d", &port); err != nil || port < 1 || port > 65535 || fmt.Sprintf("%d", port) != portStr {
+		return fmt.Errorf("invalid listen port %q in %q", portStr, addr)
+	}
+	h := strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.EqualFold(h, "localhost") {
+		return nil
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return nil
+	}
+	return fmt.Errorf("webui service listen address %q must bind to loopback (127.0.0.1, ::1, or localhost)", addr)
+}
+
+// StatusWebUIService queries the OS service manager state for the embedded WebUI service.
+func StatusWebUIService(ctx context.Context) ServiceStatus {
+	return platformWebUIServiceStatus(ctx)
+}
+
+// InstallWebUIService registers and starts `nhctl webui` as an OS background service bound to loopback.
+func InstallWebUIService(ctx context.Context, opts WebUIServiceOptions) (ServiceStatus, error) {
+	if runtime.GOOS == "windows" {
+		for _, pair := range [][2]string{
+			{"nhctlBinary", opts.NhctlBinary},
+			{"dataDir", opts.DataDir},
+		} {
+			trimmed := strings.TrimSpace(pair[1])
+			if strings.HasPrefix(trimmed, `\\`) || strings.HasPrefix(trimmed, "//") {
+				return StatusWebUIService(ctx), fmt.Errorf("refusing UNC or device path for %s: %s", pair[0], pair[1])
+			}
+		}
+	}
+	binInput := strings.TrimSpace(opts.NhctlBinary)
+	if binInput == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return StatusWebUIService(ctx), fmt.Errorf("resolve nhctl executable: %w", err)
+		}
+		binInput = exe
+	}
+	bin, err := resolveRegularNonSymlink(binInput)
+	if err != nil {
+		return StatusWebUIService(ctx), fmt.Errorf("nhctl binary invalid: %w", err)
+	}
+	if err := verifyServiceBinarySafe(bin); err != nil {
+		return StatusWebUIService(ctx), err
+	}
+	opts.NhctlBinary = bin
+
+	listen := strings.TrimSpace(opts.Listen)
+	if listen == "" {
+		listen = DefaultWebUIListen
+	}
+	if err := ValidateLoopbackListen(listen); err != nil {
+		return StatusWebUIService(ctx), err
+	}
+	opts.Listen = listen
+
+	dataDir := strings.TrimSpace(opts.DataDir)
+	if dataDir == "" {
+		dataDir = DefaultSystemDataDir()
+	}
+	absData, err := filepath.Abs(dataDir)
+	if err != nil {
+		return StatusWebUIService(ctx), err
+	}
+	opts.DataDir = absData
+
+	for _, pair := range [][2]string{
+		{"nhctlBinary", opts.NhctlBinary},
+		{"listen", opts.Listen},
+		{"dataDir", opts.DataDir},
+	} {
+		if err := ValidateServiceArg(pair[0], pair[1]); err != nil {
+			return StatusWebUIService(ctx), err
+		}
+	}
+	if err := platformInstallWebUIService(ctx, opts); err != nil {
+		return StatusWebUIService(ctx), err
+	}
+	return StatusWebUIService(ctx), nil
+}
+
+// UninstallWebUIService removes the OS background service registration for `nhctl webui`.
+func UninstallWebUIService(ctx context.Context) (ServiceStatus, error) {
+	if err := platformUninstallWebUIService(ctx); err != nil {
+		return StatusWebUIService(ctx), err
+	}
+	return StatusWebUIService(ctx), nil
+}
+
 func escapeSystemdArg(s string) string {
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, `"`, `\"`)
@@ -483,4 +605,96 @@ func BuildLaunchdPlist(coreBin, dataDir, listen, ipc string) (string, error) {
 </dict>
 </plist>
 `, escBin, escData, extra.String(), escData, escData), nil
+}
+
+// BuildWebUISystemdUnit renders a hardened systemd unit file for `nhctl webui`.
+func BuildWebUISystemdUnit(nhctlBin, listen, dataDir string) (string, error) {
+	for _, pair := range [][2]string{
+		{"nhctlBin", nhctlBin}, {"listen", listen}, {"dataDir", dataDir},
+	} {
+		if err := ValidateServiceArg(pair[0], pair[1]); err != nil {
+			return "", err
+		}
+	}
+	if strings.TrimSpace(listen) == "" {
+		listen = DefaultWebUIListen
+	}
+	if err := ValidateLoopbackListen(listen); err != nil {
+		return "", err
+	}
+	args := fmt.Sprintf("%s --webui-listen %s", escapeSystemdArg(nhctlBin), escapeSystemdArg(listen))
+	if strings.TrimSpace(dataDir) != "" {
+		args += fmt.Sprintf(" --data-dir %s", escapeSystemdArg(dataDir))
+	}
+	args += " webui"
+	return fmt.Sprintf(`[Unit]
+Description=NetworkHelper Embedded WebUI Service
+After=network-online.target networkhelper-core.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%s
+Restart=on-failure
+RestartSec=3
+UMask=0077
+PrivateTmp=true
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
+`, args), nil
+}
+
+// BuildWebUILaunchdPlist renders an XML-escaped macOS launchd LaunchDaemon plist for `nhctl webui`.
+func BuildWebUILaunchdPlist(nhctlBin, listen, dataDir string) (string, error) {
+	for _, pair := range [][2]string{
+		{"nhctlBin", nhctlBin}, {"listen", listen}, {"dataDir", dataDir},
+	} {
+		if err := ValidateServiceArg(pair[0], pair[1]); err != nil {
+			return "", err
+		}
+	}
+	if strings.TrimSpace(listen) == "" {
+		listen = DefaultWebUIListen
+	}
+	if err := ValidateLoopbackListen(listen); err != nil {
+		return "", err
+	}
+	var extra strings.Builder
+	if strings.TrimSpace(dataDir) != "" {
+		extra.WriteString(fmt.Sprintf("    <string>--data-dir</string>\n    <string>%s</string>\n", escapeXML(dataDir)))
+	}
+	logDir := dataDir
+	if strings.TrimSpace(logDir) == "" {
+		logDir = "/var/log"
+	}
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>org.networkhelper.webui</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>%s</string>
+    <string>--webui-listen</string>
+    <string>%s</string>
+%s    <string>webui</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>Umask</key>
+  <integer>63</integer>
+  <key>ExitTimeOut</key>
+  <integer>15</integer>
+  <key>StandardOutPath</key>
+  <string>%s/webui-service.log</string>
+  <key>StandardErrorPath</key>
+  <string>%s/webui-service.log</string>
+</dict>
+</plist>
+`, escapeXML(nhctlBin), escapeXML(listen), extra.String(), escapeXML(logDir), escapeXML(logDir)), nil
 }

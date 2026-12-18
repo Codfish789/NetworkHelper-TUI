@@ -6,6 +6,8 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -17,7 +19,7 @@ import (
 
 func isValidProxySNIMode(mode string) bool {
 	switch mode {
-	case "auto", "real", "random", "empty":
+	case "auto", "real", "random", "empty", "fragment":
 		return true
 	default:
 		return false
@@ -108,6 +110,9 @@ func runProxyCommand(ctx context.Context, cli *client.Client, args []string, asJ
 			termutil.Sanitize(snap.DisplayProxySNIMode()),
 			snap.Proxy.RestartRequired,
 			snap.Proxy.HTTPSRequests, snap.Proxy.TunneledConns, snap.Proxy.CertCacheSize)
+		if snap.Proxy.HTTPListenError != "" {
+			fmt.Printf("HTTP Error      : %s\n", termutil.Sanitize(snap.Proxy.HTTPListenError))
+		}
 		if snap.Proxy.LastError != "" {
 			fmt.Printf("Last Error      : %s\n", termutil.Sanitize(snap.Proxy.LastError))
 		}
@@ -154,12 +159,12 @@ func runProxyCommand(ctx context.Context, cli *client.Client, args []string, asJ
 
 	case "sni-mode", "sni":
 		if len(rest) != 1 {
-			fmt.Fprintln(os.Stderr, "usage: nhctl proxy sni-mode <auto|real|random|empty>")
+			fmt.Fprintln(os.Stderr, "usage: nhctl proxy sni-mode <auto|real|random|empty|fragment>")
 			return 2
 		}
 		mode := strings.ToLower(strings.TrimSpace(rest[0]))
 		if !isValidProxySNIMode(mode) {
-			fmt.Fprintf(os.Stderr, "invalid proxy SNI mode %q (use auto|real|random|empty)\n", rest[0])
+			fmt.Fprintf(os.Stderr, "invalid proxy SNI mode %q (use auto|real|random|empty|fragment)\n", rest[0])
 			return 2
 		}
 		snap, err := cli.Snapshot(ctx)
@@ -189,8 +194,63 @@ func runProxyCommand(ctx context.Context, cli *client.Client, args []string, asJ
 		}
 		return 0
 
+	case "upstreams":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected proxy upstreams arguments: %v\n", rest)
+			return 2
+		}
+		res, err := cli.ProxyUpstreams(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "proxy upstreams error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(res)
+			return 0
+		}
+		if len(res.Upstreams) == 0 {
+			fmt.Println("No proxy upstream mappings.")
+			return 0
+		}
+		hosts := make([]string, 0, len(res.Upstreams))
+		for h := range res.Upstreams {
+			hosts = append(hosts, h)
+		}
+		sort.Strings(hosts)
+		for _, h := range hosts {
+			fmt.Printf("%-36s -> %s\n", termutil.Sanitize(h), termutil.Sanitize(strings.Join(res.Upstreams[h], ", ")))
+		}
+		return 0
+
+	case "sni-cache":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected proxy sni-cache arguments: %v\n", rest)
+			return 2
+		}
+		res, err := cli.ProxySNICache(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "proxy sni-cache error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(res)
+			return 0
+		}
+		if len(res.Entries) == 0 {
+			fmt.Println("Proxy SNI cache is empty.")
+			return 0
+		}
+		for _, e := range res.Entries {
+			exp := "-"
+			if !e.ExpiresAt.IsZero() {
+				exp = e.ExpiresAt.Format(time.RFC3339)
+			}
+			fmt.Printf("%-36s %-10s expires=%s\n", termutil.Sanitize(e.Host), termutil.Sanitize(e.Mode), exp)
+		}
+		return 0
+
 	default:
-		fmt.Fprintf(os.Stderr, "unknown proxy action: %s (use status|start|stop|restart|sni-mode)\n", termutil.Sanitize(action))
+		fmt.Fprintf(os.Stderr, "unknown proxy action: %s (use status|start|stop|restart|sni-mode|upstreams|sni-cache)\n", termutil.Sanitize(action))
 		return 2
 	}
 }
@@ -1183,8 +1243,66 @@ func runCACommand(ctx context.Context, cli *client.Client, args []string, asJSON
 		}
 		printJSON(st)
 		return 0
+	case "export":
+		fs := flag.NewFlagSet("ca export", flag.ContinueOnError)
+		outPath := fs.String("out", "", "Optional destination file path for Root CA PEM certificate")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if fs.NArg() > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ca export arguments: %v\n", fs.Args())
+			return 2
+		}
+		pemBytes, err := cli.DownloadCACert(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ca export error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		dest := strings.TrimSpace(*outPath)
+		if dest == "" {
+			writeRawOrSanitizedStdout(pemBytes)
+			return 0
+		}
+		if info, lerr := os.Lstat(dest); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			fmt.Fprintf(os.Stderr, "ca export error: refusing to overwrite symlink %s\n", termutil.Sanitize(dest))
+			return 1
+		}
+		absDest, aerr := filepath.Abs(dest)
+		if aerr != nil {
+			fmt.Fprintf(os.Stderr, "ca export error: %s\n", termutil.Sanitize(aerr.Error()))
+			return 1
+		}
+		tmp, terr := os.CreateTemp(filepath.Dir(absDest), ".nh-ca-*.pem.tmp")
+		if terr != nil {
+			fmt.Fprintf(os.Stderr, "ca export error: %s\n", termutil.Sanitize(terr.Error()))
+			return 1
+		}
+		tmpPath := tmp.Name()
+		if _, werr := tmp.Write(pemBytes); werr != nil {
+			_ = tmp.Close()
+			_ = os.Remove(tmpPath)
+			fmt.Fprintf(os.Stderr, "ca export error: %s\n", termutil.Sanitize(werr.Error()))
+			return 1
+		}
+		_ = tmp.Chmod(0o644)
+		if cerr := tmp.Close(); cerr != nil {
+			_ = os.Remove(tmpPath)
+			fmt.Fprintf(os.Stderr, "ca export error: %s\n", termutil.Sanitize(cerr.Error()))
+			return 1
+		}
+		if rerr := os.Rename(tmpPath, absDest); rerr != nil {
+			_ = os.Remove(tmpPath)
+			fmt.Fprintf(os.Stderr, "ca export error: %s\n", termutil.Sanitize(rerr.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(map[string]any{"exported": true, "path": absDest, "bytes": len(pemBytes)})
+		} else {
+			fmt.Printf("Exported Root CA PEM to %s (%d B).\n", termutil.Sanitize(absDest), len(pemBytes))
+		}
+		return 0
 	default:
-		fmt.Fprintf(os.Stderr, "unknown ca action: %s (use status|init|install|remove|rotate)\n", termutil.Sanitize(action))
+		fmt.Fprintf(os.Stderr, "unknown ca action: %s (use status|init|install|remove|rotate|export)\n", termutil.Sanitize(action))
 		return 2
 	}
 }
@@ -1204,6 +1322,9 @@ func runServiceCommand(ctx context.Context, g globalOpts, seen map[string]bool, 
 	case "status":
 		st := coremgr.StatusService(ctx)
 		printJSON(st)
+		if st.Warning != "" {
+			fmt.Fprintf(os.Stderr, "warning: %s\n", termutil.Sanitize(st.Warning))
+		}
 	case "install":
 		svcDataDir := ""
 		if seen["data-dir"] {
@@ -1237,12 +1358,81 @@ func runServiceCommand(ctx context.Context, g globalOpts, seen map[string]bool, 
 	return 0
 }
 
+func runWebUIServiceCommand(ctx context.Context, g globalOpts, seen map[string]bool, subArgs []string) int {
+	action := "status"
+	var rest []string
+	if len(subArgs) > 0 && !strings.HasPrefix(subArgs[0], "-") {
+		action = strings.ToLower(strings.TrimSpace(subArgs[0]))
+		rest = subArgs[1:]
+	} else {
+		rest = subArgs
+	}
+	switch action {
+	case "status":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected webui service status arguments: %v\n", rest)
+			return 2
+		}
+		printJSON(coremgr.StatusWebUIService(ctx))
+		return 0
+	case "install":
+		fs := flag.NewFlagSet("webui service install", flag.ContinueOnError)
+		listenFlag := fs.String("listen", "", "Loopback listen address for WebUI service (default 127.0.0.1:35567)")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if fs.NArg() > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected webui service install arguments: %v\n", fs.Args())
+			return 2
+		}
+		listen := strings.TrimSpace(*listenFlag)
+		if listen == "" && seen["webui-listen"] {
+			listen = strings.TrimSpace(g.webuiListen)
+		}
+		if listen == "" {
+			listen = webui.DefaultListen
+		}
+		svcDataDir := ""
+		if seen["data-dir"] {
+			svcDataDir = g.dataDir
+		}
+		st, err := coremgr.InstallWebUIService(ctx, coremgr.WebUIServiceOptions{
+			Listen:  listen,
+			DataDir: svcDataDir,
+		})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "webui service install error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(st)
+		return 0
+	case "uninstall", "remove":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected webui service uninstall arguments: %v\n", rest)
+			return 2
+		}
+		st, err := coremgr.UninstallWebUIService(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "webui service uninstall error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		printJSON(st)
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "unknown webui service action: %s (use status|install|uninstall)\n", termutil.Sanitize(action))
+		return 2
+	}
+}
+
 func runCoreCommand(ctx context.Context, cli *client.Client, g globalOpts, subArgs []string) int {
 	action := "status"
 	var rest []string
 	if len(subArgs) > 0 {
 		action = strings.ToLower(strings.TrimSpace(subArgs[0]))
 		rest = subArgs[1:]
+	}
+	if action == "update" {
+		return runCoreUpdateCommand(ctx, cli, g, rest)
 	}
 	if len(rest) > 0 {
 		fmt.Fprintf(os.Stderr, "unexpected core arguments: %v\n", rest)
@@ -1364,7 +1554,7 @@ func runCoreCommand(ctx context.Context, cli *client.Client, g globalOpts, subAr
 		}
 
 	default:
-		fmt.Fprintf(os.Stderr, "unknown core action: %s (use status|start|stop|restart|path)\n", termutil.Sanitize(action))
+		fmt.Fprintf(os.Stderr, "unknown core action: %s (use status|start|stop|restart|path|update)\n", termutil.Sanitize(action))
 		return 2
 	}
 	return 0

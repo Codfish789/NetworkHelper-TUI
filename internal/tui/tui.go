@@ -287,6 +287,10 @@ func (a *App) Run(ctx context.Context) error {
 			a.showAuditLogs(ctx)
 		case "w":
 			a.menuWebUI(ctx)
+		case "v", "update":
+			a.menuUpdate(ctx)
+		case "b", "bundle", "support-bundle":
+			a.showSupportBundle(ctx)
 		case "g":
 			a.lang = i18n.Next(a.lang)
 			a.setClientLanguage(string(a.lang))

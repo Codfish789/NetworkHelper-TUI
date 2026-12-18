@@ -35,10 +35,15 @@ func (a *App) menuRules(ctx context.Context) {
 			if r.Enabled {
 				mark = "[x]"
 			}
-			fmt.Fprintf(a.out, "  %2d) %s %-24s %-16s %s\n", i+1, mark,
+			tag := ""
+			if r.Builtin {
+				tag = " [builtin]"
+			}
+			fmt.Fprintf(a.out, "  %2d) %s %-24s %-16s %s%s\n", i+1, mark,
 				truncate(sanitizeTerminalText(r.ID), 24),
 				truncate(sanitizeTerminalText(r.Group), 16),
-				truncate(sanitizeTerminalText(strings.Join(r.Domains, ", ")), 38))
+				truncate(sanitizeTerminalText(strings.Join(r.Domains, ", ")), 34),
+				tag)
 		}
 		fmt.Fprintln(a.out, "\n"+i18n.T(a.lang, "rules_cmds"))
 		cmd, ok := a.prompt(ctx, "rules> ")
@@ -131,6 +136,22 @@ func (a *App) menuRules(ctx context.Context) {
 			if !ok {
 				return
 			}
+			resolveDomsRaw, ok := a.prompt(ctx, i18n.T(a.lang, "rules_add_resolve_domains"))
+			if !ok {
+				return
+			}
+			forceCFRaw, ok := a.prompt(ctx, i18n.T(a.lang, "rules_add_force_cf"))
+			if !ok {
+				return
+			}
+			probeURL, ok := a.prompt(ctx, i18n.T(a.lang, "rules_add_probe_url"))
+			if !ok {
+				return
+			}
+			portRaw, ok := a.prompt(ctx, i18n.T(a.lang, "rules_add_port"))
+			if !ok {
+				return
+			}
 			if id == "" || domsRaw == "" {
 				continue
 			}
@@ -138,14 +159,36 @@ func (a *App) menuRules(ctx context.Context) {
 			if len(doms) == 0 {
 				continue
 			}
+			forceCF := false
+			if forceCFRaw != "" {
+				if v, valid := parseBoolInput(forceCFRaw); valid {
+					forceCF = v
+				} else {
+					fmt.Fprintf(a.out, "Invalid boolean for forceCloudflare: %q\n", sanitizeTerminalText(forceCFRaw))
+					continue
+				}
+			}
+			port := 0
+			if portRaw != "" {
+				p, perr := strconv.Atoi(strings.TrimSpace(portRaw))
+				if perr != nil || p < 0 || p > 65535 {
+					fmt.Fprintf(a.out, "Invalid port: %q (must be 0-65535)\n", sanitizeTerminalText(portRaw))
+					continue
+				}
+				port = p
+			}
 			if _, err := a.currentClient().UpsertRule(ctx, client.Rule{
-				ID:        id,
-				Name:      name,
-				Group:     group,
-				Enabled:   true,
-				Domains:   doms,
-				StaticIPs: splitCSVTrimmed(staticIPsRaw),
-				Note:      note,
+				ID:              id,
+				Name:            name,
+				Group:           group,
+				Enabled:         true,
+				Domains:         doms,
+				ResolveDomains:  splitCSVTrimmed(resolveDomsRaw),
+				StaticIPs:       splitCSVTrimmed(staticIPsRaw),
+				Port:            port,
+				ProbeURL:        strings.TrimSpace(probeURL),
+				ForceCloudflare: forceCF,
+				Note:            note,
 			}); err != nil {
 				a.printOpFailed(err)
 			} else {
@@ -194,6 +237,22 @@ func (a *App) menuRules(ctx context.Context) {
 			if !ok {
 				return
 			}
+			resolveIn, ok := a.prompt(ctx, fmt.Sprintf("%s [%s] ('-' clear): ", strings.TrimSuffix(strings.TrimSpace(i18n.T(a.lang, "rules_add_resolve_domains")), ":"), sanitizeTerminalText(strings.Join(target.ResolveDomains, ", "))))
+			if !ok {
+				return
+			}
+			forceCFIn, ok := a.prompt(ctx, fmt.Sprintf("%s [%v]: ", strings.TrimSuffix(strings.TrimSpace(i18n.T(a.lang, "rules_add_force_cf")), ":"), target.ForceCloudflare))
+			if !ok {
+				return
+			}
+			probeURLIn, ok := a.prompt(ctx, fmt.Sprintf("%s [%s] ('-' clear): ", strings.TrimSuffix(strings.TrimSpace(i18n.T(a.lang, "rules_add_probe_url")), ":"), sanitizeTerminalText(target.ProbeURL)))
+			if !ok {
+				return
+			}
+			portIn, ok := a.prompt(ctx, fmt.Sprintf("%s [%d] ('0' default): ", strings.TrimSuffix(strings.TrimSpace(i18n.T(a.lang, "rules_add_port")), ":"), target.Port))
+			if !ok {
+				return
+			}
 			patch := client.RulePatch{}
 			if nameIn != "" {
 				v := nameIn
@@ -223,10 +282,66 @@ func (a *App) menuRules(ctx context.Context) {
 				v := noteIn
 				patch.Note = &v
 			}
+			if resolveIn == "-" {
+				empty := []string{}
+				patch.ResolveDomains = &empty
+			} else if resolveIn != "" {
+				rd := splitCSVTrimmed(resolveIn)
+				patch.ResolveDomains = &rd
+			}
+			if forceCFIn != "" {
+				v, valid := parseBoolInput(forceCFIn)
+				if !valid {
+					fmt.Fprintf(a.out, "Invalid boolean for forceCloudflare: %q\n", sanitizeTerminalText(forceCFIn))
+					continue
+				}
+				patch.ForceCloudflare = &v
+			}
+			if probeURLIn == "-" {
+				empty := ""
+				patch.ProbeURL = &empty
+			} else if probeURLIn != "" {
+				v := strings.TrimSpace(probeURLIn)
+				patch.ProbeURL = &v
+			}
+			if portIn != "" {
+				p, perr := strconv.Atoi(strings.TrimSpace(portIn))
+				if perr != nil || p < 0 || p > 65535 {
+					fmt.Fprintf(a.out, "Invalid port: %q (must be 0-65535)\n", sanitizeTerminalText(portIn))
+					continue
+				}
+				patch.Port = &p
+			}
 			if _, err := a.currentClient().PatchRule(ctx, target.ID, patch); err != nil {
 				a.printOpFailed(err)
 			} else {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "rules_saved", sanitizeTerminalText(target.ID)))
+			}
+		case "r", "reset":
+			pick, ok := a.prompt(ctx, i18n.T(a.lang, "rules_reset_prompt"))
+			if !ok {
+				return
+			}
+			pick = strings.TrimSpace(pick)
+			if pick == "" {
+				continue
+			}
+			if pick == "*" || strings.EqualFold(pick, "all") {
+				if res, rerr := a.currentClient().ResetBuiltinRules(ctx); rerr != nil {
+					a.printOpFailed(rerr)
+				} else {
+					fmt.Fprintln(a.out, i18n.T(a.lang, "rules_reset_all_ok", len(res.Rules)))
+				}
+				continue
+			}
+			targetID := pick
+			if idx, ierr := strconv.Atoi(pick); ierr == nil && idx >= 1 && idx <= len(resp.Rules) {
+				targetID = resp.Rules[idx-1].ID
+			}
+			if _, rerr := a.currentClient().ResetRule(ctx, targetID); rerr != nil {
+				a.printOpFailed(rerr)
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "rules_reset_ok", sanitizeTerminalText(targetID)))
 			}
 		case "d":
 			id, ok := a.prompt(ctx, i18n.T(a.lang, "rules_del_prompt"))

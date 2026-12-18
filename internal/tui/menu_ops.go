@@ -5,13 +5,25 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Codfish789/NetworkHelper-TUI/internal/buildinfo"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/client"
+	"github.com/Codfish789/NetworkHelper-TUI/internal/coremgr"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/i18n"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/termutil"
+	"github.com/Codfish789/NetworkHelper-TUI/internal/updater"
+)
+
+var (
+	tuiCheckUpdateFn     = updater.CheckLatest
+	tuiApplyUpdateFn     = updater.ApplyChecked
+	tuiCheckCoreUpdateFn = updater.CheckLatestCore
+	tuiApplyCoreUpdateFn = updater.ApplyCoreChecked
 )
 
 func formatTUIApplyOutcomeDetails(out client.ApplyOutcome) string {
@@ -101,6 +113,28 @@ func (a *App) runProbeOrPreview(ctx context.Context, withPreview bool) {
 	}
 	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "preview_header", sanitizeTerminalText(plan.PlanID), plan.ExpiresAt.Format(time.RFC3339)))
 	fmt.Fprintln(a.out, i18n.T(a.lang, "preview_summary", plan.Summary.Added, plan.Summary.Replaced, plan.Summary.Removed, plan.Summary.Unchanged))
+	if plan.SkippedNoCandidate > 0 || len(plan.SkippedRules) > 0 {
+		cnt := plan.SkippedNoCandidate
+		if cnt <= 0 {
+			cnt = len(plan.SkippedRules)
+		}
+		sanitized := make([]string, 0, len(plan.SkippedRules))
+		for _, r := range plan.SkippedRules {
+			if s := sanitizeTerminalText(strings.TrimSpace(r)); s != "" {
+				sanitized = append(sanitized, s)
+			}
+		}
+		if len(sanitized) > 0 {
+			fmt.Fprintf(a.out, "  [!] %s: %s\n", i18n.T(a.lang, "preview_skipped", cnt), strings.Join(sanitized, ", "))
+		} else {
+			fmt.Fprintf(a.out, "  [!] %s\n", i18n.T(a.lang, "preview_skipped", cnt))
+		}
+	}
+	for _, w := range plan.Warnings {
+		if s := sanitizeTerminalText(strings.TrimSpace(w)); s != "" {
+			fmt.Fprintf(a.out, "  [!] %s\n", s)
+		}
+	}
 	for _, ch := range plan.Changes {
 		if ch.Action == "unchanged" {
 			continue
@@ -587,4 +621,214 @@ func (a *App) showAuditLogs(ctx context.Context) {
 			sanitizeTerminalText(e.Actor),
 			sanitizeTerminalText(e.Detail))
 	}
+}
+
+func (a *App) menuUpdate(ctx context.Context) {
+	for {
+		fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "update_header"))
+		fmt.Fprintln(a.out, i18n.T(a.lang, "update_menu"))
+		c, ok := a.prompt(ctx, "update> ")
+		if !ok || strings.EqualFold(c, "b") || c == "" {
+			return
+		}
+		switch strings.TrimSpace(c) {
+		case "1":
+			res, err := tuiCheckUpdateFn(ctx, buildinfo.Version)
+			if err != nil {
+				a.printOpFailed(err)
+			} else if res.NoReleaseYet {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "update_none", "nhctl", sanitizeTerminalText(res.CurrentVersion)))
+			} else if res.UpdateAvailable {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "update_available", "nhctl", sanitizeTerminalText(res.CurrentVersion), sanitizeTerminalText(res.LatestVersion)))
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "update_uptodate", "nhctl", sanitizeTerminalText(res.CurrentVersion)))
+			}
+		case "2":
+			check, err := tuiCheckUpdateFn(ctx, buildinfo.Version)
+			if err != nil {
+				a.printOpFailed(err)
+				continue
+			}
+			if check.NoReleaseYet {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "update_none", "nhctl", sanitizeTerminalText(check.CurrentVersion)))
+				continue
+			}
+			if !check.UpdateAvailable {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "update_uptodate", "nhctl", sanitizeTerminalText(check.CurrentVersion)))
+				continue
+			}
+			ans, ok := a.prompt(ctx, i18n.T(a.lang, "update_confirm", "nhctl", sanitizeTerminalText(check.CurrentVersion), sanitizeTerminalText(check.LatestVersion)))
+			if !ok || !strings.EqualFold(strings.TrimSpace(ans), "y") {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "canceled"))
+				continue
+			}
+			res, aerr := tuiApplyUpdateFn(ctx, check, updater.ApplyOptions{CurrentVersion: buildinfo.Version})
+			if aerr != nil {
+				a.printOpFailed(aerr)
+			} else {
+				fmt.Fprintln(a.out, sanitizeTerminalText(res.Message))
+			}
+		case "3":
+			snap, err := a.currentClient().Snapshot(ctx)
+			if err != nil || strings.TrimSpace(snap.Info.Version) == "" {
+				if err == nil {
+					err = fmt.Errorf("Core did not report a version")
+				}
+				a.printOpFailed(err)
+				continue
+			}
+			res, err := tuiCheckCoreUpdateFn(ctx, snap.Info.Version)
+			if err != nil {
+				a.printOpFailed(err)
+			} else if res.NoReleaseYet {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "update_none", "networkhelper-core", sanitizeTerminalText(res.CurrentVersion)))
+			} else if res.UpdateAvailable {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "update_available", "networkhelper-core", sanitizeTerminalText(res.CurrentVersion), sanitizeTerminalText(res.LatestVersion)))
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "update_uptodate", "networkhelper-core", sanitizeTerminalText(res.CurrentVersion)))
+			}
+		case "4":
+			snap, err := a.currentClient().Snapshot(ctx)
+			if err != nil || strings.TrimSpace(snap.Info.Version) == "" {
+				if err == nil {
+					err = fmt.Errorf("Core did not report a version")
+				}
+				a.printOpFailed(err)
+				continue
+			}
+			svc := coremgr.StatusService(ctx)
+			wasSvc := svc.Installed && svc.Running
+			var targetBin string
+			if wasSvc {
+				targetBin, err = coremgr.FindCoreBinaryForService(a.coreBin)
+			} else {
+				targetBin, err = coremgr.FindCoreBinary(a.coreBin)
+			}
+			if err != nil {
+				a.printOpFailed(err)
+				continue
+			}
+			check, err := tuiCheckCoreUpdateFn(ctx, snap.Info.Version)
+			if err != nil {
+				a.printOpFailed(err)
+				continue
+			}
+			if check.NoReleaseYet {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "update_none", "networkhelper-core", sanitizeTerminalText(check.CurrentVersion)))
+				continue
+			}
+			if !check.UpdateAvailable {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "update_uptodate", "networkhelper-core", sanitizeTerminalText(check.CurrentVersion)))
+				continue
+			}
+			ans, ok := a.prompt(ctx, i18n.T(a.lang, "update_confirm", "networkhelper-core", sanitizeTerminalText(check.CurrentVersion), sanitizeTerminalText(check.LatestVersion)))
+			if !ok || !strings.EqualFold(strings.TrimSpace(ans), "y") {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "canceled"))
+				continue
+			}
+			origBytes, _ := os.ReadFile(targetBin)
+			if wasSvc {
+				if serr := coremgr.StopService(ctx); serr != nil {
+					a.printOpFailed(serr)
+					continue
+				}
+			} else {
+				_ = a.currentClient().ShutdownCore(ctx)
+				t := time.NewTimer(500 * time.Millisecond)
+				select {
+				case <-ctx.Done():
+					t.Stop()
+					return
+				case <-t.C:
+				}
+			}
+			restart := func() error {
+				if wasSvc {
+					return coremgr.StartService(ctx)
+				}
+				_, rerr := coremgr.StartDetached(coremgr.LaunchOptions{
+					CoreBinary: targetBin,
+					DataDir:    a.dataDir,
+					ControlIPC: a.coreIPC,
+				})
+				return rerr
+			}
+			res, aerr := tuiApplyCoreUpdateFn(ctx, check, updater.ApplyOptions{
+				CurrentVersion:   snap.Info.Version,
+				TargetExecutable: targetBin,
+			})
+			if aerr != nil {
+				if len(origBytes) > 0 {
+					_ = os.WriteFile(targetBin, origBytes, 0o755)
+				}
+				_ = restart()
+				a.printOpFailed(aerr)
+				continue
+			}
+			if rerr := restart(); rerr != nil {
+				if len(origBytes) > 0 {
+					_ = os.WriteFile(targetBin, origBytes, 0o755)
+					_ = restart()
+				}
+				a.printOpFailed(fmt.Errorf("restart failed (rolled back): %w", rerr))
+				continue
+			}
+			fmt.Fprintln(a.out, sanitizeTerminalText(res.Message))
+		}
+	}
+}
+
+func (a *App) showSupportBundle(ctx context.Context) {
+	bundle, err := a.currentClient().SupportBundle(ctx)
+	if err != nil {
+		a.printOpFailed(err)
+		return
+	}
+	raw, err := json.MarshalIndent(bundle, "", "  ")
+	if err != nil {
+		a.printOpFailed(err)
+		return
+	}
+	dest, ok := a.prompt(ctx, i18n.T(a.lang, "bundle_save_prompt"))
+	if !ok {
+		return
+	}
+	dest = strings.TrimSpace(dest)
+	if dest == "" {
+		fmt.Fprintf(a.out, "\n%s\n", termutil.SanitizeMultiline(string(raw)))
+		return
+	}
+	if info, lerr := os.Lstat(dest); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+		a.printOpFailed(fmt.Errorf("refusing to overwrite symlink %s", dest))
+		return
+	}
+	absDest, err := filepath.Abs(dest)
+	if err != nil {
+		a.printOpFailed(err)
+		return
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(absDest), ".nh-bundle-*.json.tmp")
+	if err != nil {
+		a.printOpFailed(err)
+		return
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(append(raw, '\n')); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		a.printOpFailed(err)
+		return
+	}
+	_ = tmp.Chmod(0o600)
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		a.printOpFailed(err)
+		return
+	}
+	if err := os.Rename(tmpPath, absDest); err != nil {
+		_ = os.Remove(tmpPath)
+		a.printOpFailed(err)
+		return
+	}
+	fmt.Fprintln(a.out, i18n.T(a.lang, "bundle_saved", sanitizeTerminalText(absDest), len(raw)))
 }

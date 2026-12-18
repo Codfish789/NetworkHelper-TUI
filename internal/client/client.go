@@ -24,7 +24,10 @@ import (
 const (
 	maxDescriptorBytes        = 32 * 1024
 	maxResponseBytes          = 16 << 20
-	maxExportYAMLBytes        = 8 << 20
+	maxExportYAMLBytes        = 16 << 20
+	maxLogDownloadBytes       = 16 << 20
+	maxMetricsBytes           = 4 << 20
+	maxCACertBytes            = 1 << 20
 	maxSSEEventBytes          = 4 << 20
 	logBackfillLimit          = 2000
 	defaultRequestTimeout     = 30 * time.Second
@@ -596,9 +599,64 @@ func (c *Client) doWithTimeout(ctx context.Context, timeout time.Duration, metho
 	return nil
 }
 
+func (c *Client) doRaw(ctx context.Context, timeout time.Duration, method, path, accept string, limit int64) ([]byte, error) {
+	if c.cfgErr != nil {
+		return nil, c.cfgErr
+	}
+	reqCtx, cancel := withRequestDeadline(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, method, c.baseURL+path, nil)
+	if err != nil {
+		return nil, err
+	}
+	if accept != "" {
+		req.Header.Set("Accept", accept)
+	}
+	if method != http.MethodGet && method != http.MethodHead {
+		req.Header.Set("X-NH-Control", "1")
+	}
+	if c.cfg.Secret != "" {
+		req.Header.Set("Authorization", "Bearer "+c.cfg.Secret)
+	}
+	if lang := c.currentLanguage(); lang != "" {
+		req.Header.Set("Accept-Language", lang)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		var env ErrorEnvelope
+		if json.Unmarshal(errBody, &env) == nil && env.Error.Code != "" {
+			env.Error.Status = resp.StatusCode
+			return nil, c.decorateUnauthorized(&env.Error)
+		}
+		msg := strings.TrimSpace(string(errBody))
+		if msg == "" {
+			msg = http.StatusText(resp.StatusCode)
+		}
+		return nil, c.decorateUnauthorized(&APIError{Code: "HTTP_ERROR", Message: msg, Status: resp.StatusCode})
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > limit {
+		return nil, fmt.Errorf("Core API response exceeded %d byte limit", limit)
+	}
+	return raw, nil
+}
+
 func (c *Client) Snapshot(ctx context.Context) (Snapshot, error) {
 	var out Snapshot
 	return out, c.do(ctx, http.MethodGet, "/api/v1/snapshot", nil, &out)
+}
+
+func (c *Client) ListJobs(ctx context.Context) ([]JobSnapshot, error) {
+	var out []JobSnapshot
+	return out, c.do(ctx, http.MethodGet, "/api/v1/jobs", nil, &out)
 }
 
 func (c *Client) GetJob(ctx context.Context, id string) (JobSnapshot, error) {
@@ -622,6 +680,14 @@ func (c *Client) StartProbe(ctx context.Context, ruleIDs []string, fresh, withSp
 	return out, err
 }
 
+func (c *Client) StartProbeWithRequest(ctx context.Context, req ProbeJobRequest) (JobSnapshot, error) {
+	if strings.TrimSpace(req.Source) == "" {
+		req.Source = "nhctl"
+	}
+	var out JobSnapshot
+	return out, c.do(ctx, http.MethodPost, "/api/v1/jobs/probe", req, &out)
+}
+
 func (c *Client) StartPreview(ctx context.Context, ruleIDs []string, fresh, withSpeed bool) (JobSnapshot, error) {
 	var out JobSnapshot
 	err := c.do(ctx, http.MethodPost, "/api/v1/apply/previews", map[string]any{
@@ -631,6 +697,14 @@ func (c *Client) StartPreview(ctx context.Context, ruleIDs []string, fresh, with
 		"source":    "nhctl",
 	}, &out)
 	return out, err
+}
+
+func (c *Client) StartPreviewWithRequest(ctx context.Context, req ProbeJobRequest) (JobSnapshot, error) {
+	if strings.TrimSpace(req.Source) == "" {
+		req.Source = "nhctl"
+	}
+	var out JobSnapshot
+	return out, c.do(ctx, http.MethodPost, "/api/v1/apply/previews", req, &out)
 }
 
 func (c *Client) CommitPreview(ctx context.Context, planID string) (ApplyOutcome, error) {
@@ -649,9 +723,26 @@ func (c *Client) StartApply(ctx context.Context, ruleIDs []string, fresh, withSp
 	return out, err
 }
 
+func (c *Client) StartApplyWithRequest(ctx context.Context, req ProbeJobRequest) (JobSnapshot, error) {
+	if strings.TrimSpace(req.Source) == "" {
+		req.Source = "nhctl"
+	}
+	var out JobSnapshot
+	return out, c.do(ctx, http.MethodPost, "/api/v1/hosts/apply", req, &out)
+}
+
 func (c *Client) RestoreHosts(ctx context.Context, fromBackup bool) (ApplyOutcome, error) {
+	return c.RestoreHostsWithOptions(ctx, RestoreRequest{FromBackup: fromBackup})
+}
+
+func (c *Client) RestoreHostsWithOptions(ctx context.Context, req RestoreRequest) (ApplyOutcome, error) {
 	var out ApplyOutcome
-	return out, c.do(ctx, http.MethodPost, "/api/v1/hosts/restore", map[string]any{"fromBackup": fromBackup}, &out)
+	return out, c.do(ctx, http.MethodPost, "/api/v1/hosts/restore", req, &out)
+}
+
+func (c *Client) FlushHosts(ctx context.Context) (FlushResult, error) {
+	var out FlushResult
+	return out, c.do(ctx, http.MethodPost, "/api/v1/hosts/flush", map[string]any{}, &out)
 }
 
 func (c *Client) HostsRaw(ctx context.Context) (HostsRawDocument, error) {
@@ -692,6 +783,16 @@ func (c *Client) PatchRule(ctx context.Context, id string, p RulePatch) (RulesRe
 func (c *Client) DeleteRule(ctx context.Context, id string) (RulesResponse, error) {
 	var out RulesResponse
 	return out, c.do(ctx, http.MethodDelete, "/api/v1/rules/"+url.PathEscape(id), nil, &out)
+}
+
+func (c *Client) ResetRule(ctx context.Context, id string) (RulesResponse, error) {
+	var out RulesResponse
+	return out, c.do(ctx, http.MethodPost, "/api/v1/rules/"+url.PathEscape(id)+"/reset", map[string]any{}, &out)
+}
+
+func (c *Client) ResetBuiltinRules(ctx context.Context) (RulesResponse, error) {
+	var out RulesResponse
+	return out, c.do(ctx, http.MethodPost, "/api/v1/rules/reset-builtins", map[string]any{}, &out)
 }
 
 func (c *Client) ToggleGroup(ctx context.Context, group string, enabled bool) (GroupToggleResponse, error) {
@@ -766,6 +867,34 @@ func (c *Client) ProxyStop(ctx context.Context) (ProxyStatus, error) {
 func (c *Client) ProxyRestart(ctx context.Context) (ProxyStatus, error) {
 	var out ProxyStatus
 	return out, c.do(ctx, http.MethodPost, "/api/v1/proxy/restart", map[string]any{}, &out)
+}
+
+func (c *Client) ProxyUpstreams(ctx context.Context) (ProxyUpstreamsResponse, error) {
+	var out ProxyUpstreamsResponse
+	return out, c.do(ctx, http.MethodGet, "/api/v1/proxy/upstreams", nil, &out)
+}
+
+func (c *Client) ProxySNICache(ctx context.Context) (ProxySNICacheResponse, error) {
+	var out ProxySNICacheResponse
+	return out, c.do(ctx, http.MethodGet, "/api/v1/proxy/sni-cache", nil, &out)
+}
+
+func (c *Client) DownloadCACert(ctx context.Context) ([]byte, error) {
+	return c.doRaw(ctx, c.requestTimeout(), http.MethodGet, "/api/v1/ca/cert", "application/x-pem-file", maxCACertBytes)
+}
+
+func (c *Client) ResolveDNS(ctx context.Context, domain string, fresh bool) (DNSResolveResponse, error) {
+	q := url.Values{}
+	q.Set("domain", strings.TrimSpace(domain))
+	if fresh {
+		q.Set("fresh", "true")
+	}
+	var out DNSResolveResponse
+	return out, c.do(ctx, http.MethodGet, "/api/v1/dns/resolve?"+q.Encode(), nil, &out)
+}
+
+func (c *Client) ClearDNSCache(ctx context.Context) error {
+	return c.do(ctx, http.MethodPost, "/api/v1/dns/cache/clear", map[string]any{}, nil)
 }
 
 func (c *Client) CAInit(ctx context.Context) (CAStatus, error) {
@@ -857,9 +986,19 @@ func (c *Client) SyncSubscription(ctx context.Context, id string, req Subscripti
 	return out, c.doWithTimeout(ctx, c.longRequestTimeout(), http.MethodPost, "/api/v1/subscriptions/"+url.PathEscape(id)+"/sync", req, &out)
 }
 
+func (c *Client) SyncSubscriptionAsync(ctx context.Context, id string, req SubscriptionSyncRequest) (JobSnapshot, error) {
+	var out JobSnapshot
+	return out, c.do(ctx, http.MethodPost, "/api/v1/subscriptions/"+url.PathEscape(id)+"/sync?async=true", req, &out)
+}
+
 func (c *Client) SyncAllSubscriptions(ctx context.Context, req SubscriptionSyncRequest) ([]SubscriptionSyncResult, error) {
 	var out []SubscriptionSyncResult
 	return out, c.doWithTimeout(ctx, c.longRequestTimeout(), http.MethodPost, "/api/v1/subscriptions/sync-all", req, &out)
+}
+
+func (c *Client) SyncAllSubscriptionsAsync(ctx context.Context, req SubscriptionSyncRequest) (JobSnapshot, error) {
+	var out JobSnapshot
+	return out, c.do(ctx, http.MethodPost, "/api/v1/subscriptions/sync-all?async=true", req, &out)
 }
 
 func (c *Client) IPAutoUpdateStatus(ctx context.Context) (IPAutoUpdateStatus, error) {
@@ -882,6 +1021,11 @@ func (c *Client) IPAutoUpdateRunNow(ctx context.Context) (IPAutoUpdateStatus, er
 	return out, c.doWithTimeout(ctx, c.longRequestTimeout(), http.MethodPost, "/api/v1/ip-update/run", map[string]any{}, &out)
 }
 
+func (c *Client) IPAutoUpdateRunAsync(ctx context.Context) (JobSnapshot, error) {
+	var out JobSnapshot
+	return out, c.do(ctx, http.MethodPost, "/api/v1/ip-update/run?async=true", map[string]any{}, &out)
+}
+
 func (c *Client) SpeedTestStatus(ctx context.Context) (SpeedTestScheduleStatus, error) {
 	var out SpeedTestScheduleStatus
 	return out, c.do(ctx, http.MethodGet, "/api/v1/speed-test/status", nil, &out)
@@ -898,8 +1042,12 @@ func (c *Client) SpeedTestStop(ctx context.Context) (SpeedTestScheduleStatus, er
 }
 
 func (c *Client) SpeedTestRun(ctx context.Context) (JobSnapshot, error) {
+	return c.SpeedTestRunWithRequest(ctx, SpeedTestRunRequest{Source: "nhctl"})
+}
+
+func (c *Client) SpeedTestRunWithRequest(ctx context.Context, req SpeedTestRunRequest) (JobSnapshot, error) {
 	var out JobSnapshot
-	return out, c.do(ctx, http.MethodPost, "/api/v1/speed-test/run", map[string]any{}, &out)
+	return out, c.do(ctx, http.MethodPost, "/api/v1/speed-test/run", req, &out)
 }
 
 func (c *Client) Doctor(ctx context.Context) (DoctorReport, error) {
@@ -944,6 +1092,27 @@ func (c *Client) LogsWithQuery(ctx context.Context, query LogsQuery) ([]LogEntry
 
 func (c *Client) ClearLogs(ctx context.Context) error {
 	return c.do(ctx, http.MethodDelete, "/api/v1/logs", nil, nil)
+}
+
+func (c *Client) DownloadLogFile(ctx context.Context, fileName string) ([]byte, error) {
+	p := "/api/v1/logs/download"
+	if name := strings.TrimSpace(fileName); name != "" {
+		p += "?file=" + url.QueryEscape(name)
+	}
+	return c.doRaw(ctx, c.longRequestTimeout(), http.MethodGet, p, "text/plain", maxLogDownloadBytes)
+}
+
+func (c *Client) ResetState(ctx context.Context) (StateResetResponse, error) {
+	var out StateResetResponse
+	return out, c.do(ctx, http.MethodPost, "/api/v1/state/reset", map[string]any{}, &out)
+}
+
+func (c *Client) Metrics(ctx context.Context) (string, error) {
+	raw, err := c.doRaw(ctx, c.requestTimeout(), http.MethodGet, "/api/v1/metrics", "text/plain", maxMetricsBytes)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
 }
 
 // IsValidHostsHostname enforces NetworkHelper-Core's raw hosts hostname validation rules:
@@ -1213,6 +1382,206 @@ func (c *Client) StreamLogEventsWithOptions(ctx context.Context, opts StreamLogs
 	return io.ErrUnexpectedEOF
 }
 
+// StreamEvents subscribes to GET /api/v1/events starting after cursor and invokes handler for each event.
+func (c *Client) StreamEvents(ctx context.Context, cursor int64, handler func(EventEnvelope) error) error {
+	return c.StreamEventsWithOptions(ctx, cursor, true, handler)
+}
+
+// StreamEventsWithOptions subscribes to GET /api/v1/events with optional log filtering (?includeLogs=false).
+// When includeLogs is false, skipped sequence numbers do not trigger synthetic sequence-gap resync_required events.
+func (c *Client) StreamEventsWithOptions(ctx context.Context, cursor int64, includeLogs bool, handler func(EventEnvelope) error) error {
+	q := url.Values{}
+	if cursor > 0 {
+		q.Set("cursor", strconv.FormatInt(cursor, 10))
+	}
+	if !includeLogs {
+		q.Set("includeLogs", "false")
+	}
+	p := "/api/v1/events"
+	if len(q) > 0 {
+		p += "?" + q.Encode()
+	}
+	return c.streamSSE(ctx, p, cursor, includeLogs, handler)
+}
+
+// StreamLogs subscribes to the dedicated log-only SSE stream GET /api/v1/logs/stream.
+func (c *Client) StreamLogs(ctx context.Context, cursor int64, handler func(EventEnvelope) error) error {
+	p := "/api/v1/logs/stream"
+	if cursor > 0 {
+		p += "?cursor=" + strconv.FormatInt(cursor, 10)
+	}
+	return c.streamSSE(ctx, p, cursor, true, handler)
+}
+
+func (c *Client) streamSSE(ctx context.Context, path string, cursor int64, detectSeqGap bool, handler func(EventEnvelope) error) error {
+	if c.cfgErr != nil {
+		return c.cfgErr
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Cache-Control", "no-cache")
+	if cursor > 0 {
+		req.Header.Set("Last-Event-ID", strconv.FormatInt(cursor, 10))
+	}
+	if c.cfg.Secret != "" {
+		req.Header.Set("Authorization", "Bearer "+c.cfg.Secret)
+	}
+	if lang := c.currentLanguage(); lang != "" {
+		req.Header.Set("Accept-Language", lang)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+		var env ErrorEnvelope
+		if json.Unmarshal(errBody, &env) == nil && env.Error.Code != "" {
+			env.Error.Status = resp.StatusCode
+			return c.decorateUnauthorized(&env.Error)
+		}
+		msg := strings.TrimSpace(string(errBody))
+		if msg == "" {
+			msg = http.StatusText(resp.StatusCode)
+		}
+		return c.decorateUnauthorized(&APIError{Code: "HTTP_ERROR", Message: msg, Status: resp.StatusCode})
+	}
+	ct := resp.Header.Get("Content-Type")
+	mediaType, _, parseErr := mime.ParseMediaType(ct)
+	if parseErr != nil || !strings.EqualFold(mediaType, "text/event-stream") {
+		return fmt.Errorf("unexpected SSE content-type %q", ct)
+	}
+
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64*1024), maxSSEEventBytes)
+	var (
+		dataLines []string
+		dataBytes int
+		eventType string
+		eventID   int64
+		hasID     bool
+		lastSeq   = cursor
+		hasSeq    = cursor > 0
+	)
+	dispatch := func() error {
+		if len(dataLines) == 0 {
+			eventType = ""
+			eventID = 0
+			hasID = false
+			dataBytes = 0
+			return nil
+		}
+		raw := strings.Join(dataLines, "\n")
+		dataLines = dataLines[:0]
+		dataBytes = 0
+		evType := strings.TrimSpace(eventType)
+		evID := eventID
+		evHasID := hasID
+		eventType = ""
+		eventID = 0
+		hasID = false
+
+		var ev EventEnvelope
+		if json.Unmarshal([]byte(raw), &ev) != nil {
+			return nil
+		}
+		if ev.Type == "" && evType != "" {
+			ev.Type = evType
+		}
+		if ev.Seq == 0 && evHasID && evID > 0 {
+			ev.Seq = evID
+		}
+		if ev.Type == "resync_required" {
+			if ev.Seq > lastSeq {
+				lastSeq = ev.Seq
+			}
+			if ev.Seq > 0 {
+				hasSeq = true
+			}
+			if handler != nil {
+				return handler(ev)
+			}
+			return nil
+		}
+		if ev.Seq > 0 {
+			if detectSeqGap && hasSeq && ev.Seq > lastSeq+1 && handler != nil {
+				resyncEv := EventEnvelope{
+					InstanceID: ev.InstanceID,
+					Generation: ev.Generation,
+					Seq:        ev.Seq - 1,
+					Type:       "resync_required",
+					Timestamp:  ev.Timestamp,
+					Payload: map[string]any{
+						"reason":      "sequence_gap",
+						"expectedSeq": lastSeq + 1,
+						"receivedSeq": ev.Seq,
+					},
+				}
+				if herr := handler(resyncEv); herr != nil {
+					return herr
+				}
+			}
+			if ev.Seq > lastSeq {
+				lastSeq = ev.Seq
+			}
+			hasSeq = true
+		}
+		if handler != nil {
+			return handler(ev)
+		}
+		return nil
+	}
+	for sc.Scan() {
+		line := strings.TrimSuffix(sc.Text(), "\r")
+		if line == "" {
+			if err := dispatch(); err != nil {
+				return err
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			continue
+		}
+		field, val, found := strings.Cut(line, ":")
+		if !found {
+			field = line
+			val = ""
+		} else {
+			val = strings.TrimPrefix(val, " ")
+		}
+		switch field {
+		case "id":
+			if parsed, perr := strconv.ParseInt(strings.TrimSpace(val), 10, 64); perr == nil && parsed > 0 {
+				eventID = parsed
+				hasID = true
+			}
+		case "event":
+			eventType = val
+		case "data":
+			addBytes := len(val)
+			if len(dataLines) > 0 {
+				addBytes++
+			}
+			if dataBytes+addBytes > maxSSEEventBytes {
+				return fmt.Errorf("SSE event payload exceeded %d byte limit", maxSSEEventBytes)
+			}
+			dataBytes += addBytes
+			dataLines = append(dataLines, val)
+		}
+	}
+	if err := dispatch(); err != nil {
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return sc.Err()
+}
+
 func (c *Client) ShutdownCore(ctx context.Context) error {
 	return c.do(ctx, http.MethodPost, "/api/v1/shutdown", map[string]any{}, nil)
 }
@@ -1220,6 +1589,11 @@ func (c *Client) ShutdownCore(ctx context.Context) error {
 func (c *Client) HostsBackups(ctx context.Context) ([]HostsBackupInfo, error) {
 	var out []HostsBackupInfo
 	return out, c.do(ctx, http.MethodGet, "/api/v1/hosts/backups", nil, &out)
+}
+
+func (c *Client) GetHostsBackup(ctx context.Context, backupID string) (HostsBackupDocument, error) {
+	var out HostsBackupDocument
+	return out, c.do(ctx, http.MethodGet, "/api/v1/hosts/backups/"+url.PathEscape(backupID), nil, &out)
 }
 
 func (c *Client) RestoreBackupByID(ctx context.Context, backupID string) (ApplyOutcome, error) {

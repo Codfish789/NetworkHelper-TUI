@@ -178,6 +178,9 @@ func (a *App) menuProxyAndCA(ctx context.Context) {
 	}
 	stopLocked := snap.Modes.SNIGuard && snap.Proxy.Running
 	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "proxy_header", snap.Proxy.Running, sanitizeTerminalText(snap.Proxy.Listen), sanitizeTerminalText(snap.DisplayProxySNIMode())))
+	if snap.Proxy.HTTPListenError != "" {
+		fmt.Fprintf(a.out, "  [!] HTTP listen error: %s\n", sanitizeTerminalText(snap.Proxy.HTTPListenError))
+	}
 	if snap.Proxy.RestartRequired {
 		fmt.Fprintln(a.out, "  [!] "+i18n.T(a.lang, "proxy_restart_notice"))
 	}
@@ -244,9 +247,9 @@ func (a *App) menuProxyAndCA(ctx context.Context) {
 		}
 		mode := strings.ToLower(strings.TrimSpace(modeRaw))
 		switch mode {
-		case "auto", "real", "random", "empty":
+		case "auto", "real", "random", "empty", "fragment":
 		default:
-			fmt.Fprintf(a.out, "Invalid proxy SNI mode: %q (use auto|real|random|empty)\n", sanitizeTerminalText(modeRaw))
+			fmt.Fprintf(a.out, "Invalid proxy SNI mode: %q (use auto|real|random|empty|fragment)\n", sanitizeTerminalText(modeRaw))
 			return
 		}
 		if _, perr := a.currentClient().PatchConfig(ctx, map[string]any{

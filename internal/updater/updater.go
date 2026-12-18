@@ -3,11 +3,15 @@ package updater
 import (
 	"bufio"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -30,8 +34,16 @@ const (
 	DefaultRepoReleasesPath      = "/Codfish789/NetworkHelper-TUI/releases/"
 	DefaultRepoAPIReleasesPrefix = "/repos/Codfish789/NetworkHelper-TUI/releases"
 
+	CoreRepoName              = "NetworkHelper-Core"
+	CoreLatestReleaseURL      = "https://api.github.com/repos/Codfish789/NetworkHelper-Core/releases/latest"
+	CoreRepoReleasesPath      = "/Codfish789/NetworkHelper-Core/releases/"
+	CoreRepoAPIReleasesPrefix = "/repos/Codfish789/NetworkHelper-Core/releases"
+
+	UpdatePubKeyEnv = "NH_UPDATE_PUBKEY"
+
 	MaxReleaseJSONBytes = 2 << 20   // 2 MiB
 	MaxChecksumsBytes   = 1 << 20   // 1 MiB
+	MaxSignatureBytes   = 4 << 10   // 4 KiB
 	MaxBinaryBytes      = 100 << 20 // 100 MiB
 	MaxRedirects        = 5
 	maxReleaseNotesLen  = 4096
@@ -42,6 +54,18 @@ var (
 	ErrChecksumMismatch = errors.New("downloaded binary SHA-256 checksum mismatch")
 	// ErrUntrustedURL is returned when an initial or redirected URL violates the HTTPS GitHub allowlist.
 	ErrUntrustedURL = errors.New("untrusted update URL rejected")
+	// ErrSignatureMissing is returned when Ed25519 verification is configured but SHA256SUMS.txt.sig is absent.
+	ErrSignatureMissing = errors.New("release SHA256SUMS.txt.sig signature missing")
+	// ErrSignatureInvalid is returned when SHA256SUMS.txt fails Ed25519 signature verification.
+	ErrSignatureInvalid = errors.New("release SHA256SUMS.txt Ed25519 signature verification failed")
+
+	// PinnedPublicKey is an optional compile-time Ed25519 public key (hex, base64, or PKIX PEM)
+	// injected via -ldflags "-X github.com/Codfish789/NetworkHelper-TUI/internal/updater.PinnedPublicKey=...".
+	// Left empty by default so unsigned releases continue to verify via SHA-256 until signing is enabled.
+	PinnedPublicKey = ""
+	// CorePinnedPublicKey is an optional separate compile-time Ed25519 public key for NetworkHelper-Core releases.
+	// Falls back to PinnedPublicKey when empty.
+	CorePinnedPublicKey = ""
 )
 
 var defaultAllowedHosts = map[string]bool{
@@ -70,18 +94,20 @@ func (v SemVer) String() string {
 
 // CheckResult describes the outcome of checking GitHub Releases for a newer version.
 type CheckResult struct {
-	CurrentVersion  string `json:"currentVersion"`
-	LatestVersion   string `json:"latestVersion,omitempty"`
-	UpdateAvailable bool   `json:"updateAvailable"`
-	NoReleaseYet    bool   `json:"noReleaseYet,omitempty"`
-	ReleaseURL      string `json:"releaseUrl,omitempty"`
-	ReleaseNotes    string `json:"releaseNotes,omitempty"`
-	PublishedAt     string `json:"publishedAt,omitempty"`
-	AssetName       string `json:"assetName,omitempty"`
-	AssetURL        string `json:"assetUrl,omitempty"`
-	AssetSize       int64  `json:"assetSize,omitempty"`
-	ChecksumsURL    string `json:"checksumsUrl,omitempty"`
-	SHA256Available bool   `json:"sha256Available"`
+	CurrentVersion     string `json:"currentVersion"`
+	LatestVersion      string `json:"latestVersion,omitempty"`
+	UpdateAvailable    bool   `json:"updateAvailable"`
+	NoReleaseYet       bool   `json:"noReleaseYet,omitempty"`
+	ReleaseURL         string `json:"releaseUrl,omitempty"`
+	ReleaseNotes       string `json:"releaseNotes,omitempty"`
+	PublishedAt        string `json:"publishedAt,omitempty"`
+	AssetName          string `json:"assetName,omitempty"`
+	AssetURL           string `json:"assetUrl,omitempty"`
+	AssetSize          int64  `json:"assetSize,omitempty"`
+	ChecksumsURL       string `json:"checksumsUrl,omitempty"`
+	SHA256Available    bool   `json:"sha256Available"`
+	SignatureURL       string `json:"signatureUrl,omitempty"`
+	SignatureAvailable bool   `json:"signatureAvailable,omitempty"`
 }
 
 // ApplyOptions configures an ApplyUpdate run.
@@ -90,28 +116,35 @@ type ApplyOptions struct {
 	TargetExecutable string // Optional override; defaults to current os.Executable().
 	GOOS             string // Optional override; defaults to runtime.GOOS.
 	GOARCH           string // Optional override; defaults to runtime.GOARCH.
+	PublicKey        string // Optional Ed25519 public key (hex, base64, or PKIX PEM); overrides NH_UPDATE_PUBKEY and pinned key.
 }
 
 // ApplyResult describes the outcome of applying a self-update.
 type ApplyResult struct {
-	PreviousVersion string `json:"previousVersion"`
-	UpdatedVersion  string `json:"updatedVersion"`
-	Updated         bool   `json:"updated"`
-	NoReleaseYet    bool   `json:"noReleaseYet,omitempty"`
-	ExecutablePath  string `json:"executablePath,omitempty"`
-	AssetName       string `json:"assetName,omitempty"`
-	SHA256          string `json:"sha256,omitempty"`
-	ReleaseURL      string `json:"releaseUrl,omitempty"`
-	Message         string `json:"message,omitempty"`
+	PreviousVersion   string `json:"previousVersion"`
+	UpdatedVersion    string `json:"updatedVersion"`
+	Updated           bool   `json:"updated"`
+	NoReleaseYet      bool   `json:"noReleaseYet,omitempty"`
+	ExecutablePath    string `json:"executablePath,omitempty"`
+	AssetName         string `json:"assetName,omitempty"`
+	SHA256            string `json:"sha256,omitempty"`
+	SignatureVerified bool   `json:"signatureVerified,omitempty"`
+	ReleaseURL        string `json:"releaseUrl,omitempty"`
+	Message           string `json:"message,omitempty"`
 }
 
 // client holds internal update transport & policy settings; test overrides are strictly unexported.
 type client struct {
-	latestURL         string
-	allowedHosts      map[string]bool
-	allowInsecureHTTP bool
-	transport         http.RoundTripper
-	userAgent         string
+	latestURL             string
+	repoReleasesPath      string
+	repoAPIReleasesPrefix string
+	binaryPrefix          string
+	pinnedPublicKey       string
+	isCore                bool
+	allowedHosts          map[string]bool
+	allowInsecureHTTP     bool
+	transport             http.RoundTripper
+	userAgent             string
 }
 
 func defaultClient(currentVersion string) *client {
@@ -120,19 +153,155 @@ func defaultClient(currentVersion string) *client {
 		uaVer = "unknown"
 	}
 	return &client{
-		latestURL:    DefaultLatestReleaseURL,
-		allowedHosts: defaultAllowedHosts,
-		userAgent:    "NetworkHelper-TUI/" + uaVer,
+		latestURL:             DefaultLatestReleaseURL,
+		repoReleasesPath:      DefaultRepoReleasesPath,
+		repoAPIReleasesPrefix: DefaultRepoAPIReleasesPrefix,
+		binaryPrefix:          "nhctl",
+		allowedHosts:          defaultAllowedHosts,
+		userAgent:             "NetworkHelper-TUI/" + uaVer,
 	}
 }
 
-// ExpectedAssetName returns the canonical release binary filename for (goos, goarch).
-func ExpectedAssetName(goos, goarch string) string {
+func defaultCoreClient(currentVersion string) *client {
+	uaVer := strings.TrimSpace(currentVersion)
+	if uaVer == "" {
+		uaVer = "unknown"
+	}
+	return &client{
+		latestURL:             CoreLatestReleaseURL,
+		repoReleasesPath:      CoreRepoReleasesPath,
+		repoAPIReleasesPrefix: CoreRepoAPIReleasesPrefix,
+		binaryPrefix:          "networkhelper-core",
+		isCore:                true,
+		allowedHosts:          defaultAllowedHosts,
+		userAgent:             "NetworkHelper-TUI/" + uaVer,
+	}
+}
+
+func (c *client) effectiveReleasesPath() string {
+	if strings.TrimSpace(c.repoReleasesPath) != "" {
+		return c.repoReleasesPath
+	}
+	return DefaultRepoReleasesPath
+}
+
+func (c *client) effectiveAPIPrefix() string {
+	if strings.TrimSpace(c.repoAPIReleasesPrefix) != "" {
+		return c.repoAPIReleasesPrefix
+	}
+	return DefaultRepoAPIReleasesPrefix
+}
+
+func (c *client) effectiveBinaryPrefix() string {
+	if strings.TrimSpace(c.binaryPrefix) != "" {
+		return c.binaryPrefix
+	}
+	return "nhctl"
+}
+
+func (c *client) resolvePublicKey(explicit string) string {
+	if k := strings.TrimSpace(explicit); k != "" {
+		return k
+	}
+	if k := strings.TrimSpace(os.Getenv(UpdatePubKeyEnv)); k != "" {
+		return k
+	}
+	if k := strings.TrimSpace(c.pinnedPublicKey); k != "" {
+		return k
+	}
+	if c.isCore {
+		if k := strings.TrimSpace(CorePinnedPublicKey); k != "" {
+			return k
+		}
+	}
+	return strings.TrimSpace(PinnedPublicKey)
+}
+
+func expectedAssetNameForPrefix(prefix, goos, goarch string) string {
 	ext := ""
 	if strings.EqualFold(goos, "windows") {
 		ext = ".exe"
 	}
-	return fmt.Sprintf("nhctl-%s-%s%s", strings.ToLower(strings.TrimSpace(goos)), strings.ToLower(strings.TrimSpace(goarch)), ext)
+	return fmt.Sprintf("%s-%s-%s%s", prefix, strings.ToLower(strings.TrimSpace(goos)), strings.ToLower(strings.TrimSpace(goarch)), ext)
+}
+
+// ExpectedAssetName returns the canonical nhctl release binary filename for (goos, goarch).
+func ExpectedAssetName(goos, goarch string) string {
+	return expectedAssetNameForPrefix("nhctl", goos, goarch)
+}
+
+// ExpectedCoreAssetName returns the canonical networkhelper-core release binary filename for (goos, goarch).
+func ExpectedCoreAssetName(goos, goarch string) string {
+	return expectedAssetNameForPrefix("networkhelper-core", goos, goarch)
+}
+
+// ParseEd25519PublicKey parses a 32-byte Ed25519 public key encoded as hex, base64, or PKIX PEM.
+func ParseEd25519PublicKey(raw string) (ed25519.PublicKey, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, errors.New("empty Ed25519 public key")
+	}
+	if strings.Contains(s, "BEGIN ") {
+		block, _ := pem.Decode([]byte(s))
+		if block == nil {
+			return nil, errors.New("invalid PEM-encoded Ed25519 public key")
+		}
+		pubAny, err := x509.ParsePKIXPublicKey(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse PKIX Ed25519 public key: %w", err)
+		}
+		pub, ok := pubAny.(ed25519.PublicKey)
+		if !ok || len(pub) != ed25519.PublicKeySize {
+			return nil, errors.New("PEM key is not an Ed25519 public key")
+		}
+		return pub, nil
+	}
+	if len(s) == ed25519.PublicKeySize*2 {
+		if b, err := hex.DecodeString(s); err == nil && len(b) == ed25519.PublicKeySize {
+			return ed25519.PublicKey(b), nil
+		}
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if b, err := enc.DecodeString(s); err == nil && len(b) == ed25519.PublicKeySize {
+			return ed25519.PublicKey(b), nil
+		}
+	}
+	return nil, errors.New("Ed25519 public key must be 32 bytes encoded as hex, base64, or PKIX PEM")
+}
+
+// ParseEd25519Signature parses a 64-byte raw Ed25519 signature encoded as hex or base64.
+func ParseEd25519Signature(raw []byte) ([]byte, error) {
+	s := strings.TrimSpace(string(raw))
+	if s == "" {
+		return nil, errors.New("empty Ed25519 signature")
+	}
+	if len(s) == ed25519.SignatureSize*2 {
+		if b, err := hex.DecodeString(s); err == nil && len(b) == ed25519.SignatureSize {
+			return b, nil
+		}
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if b, err := enc.DecodeString(s); err == nil && len(b) == ed25519.SignatureSize {
+			return b, nil
+		}
+	}
+	return nil, errors.New("Ed25519 signature must be 64 bytes encoded as hex or base64")
+}
+
+// VerifyEd25519Signature verifies a raw Ed25519 signature (hex or base64) over message using pubKeyStr.
+func VerifyEd25519Signature(message, sigRaw []byte, pubKeyStr string) error {
+	pub, err := ParseEd25519PublicKey(pubKeyStr)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrSignatureInvalid, err)
+	}
+	sig, err := ParseEd25519Signature(sigRaw)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrSignatureInvalid, err)
+	}
+	if !ed25519.Verify(pub, message, sig) {
+		return ErrSignatureInvalid
+	}
+	return nil
 }
 
 func isASCIIOnlyDigits(s string) bool {
@@ -314,9 +483,14 @@ func CompareSemVer(a, b SemVer) int {
 	return 0
 }
 
-// ValidateGitHubURL enforces the strict HTTPS-only GitHub host & repository path allowlist.
+// ValidateGitHubURL enforces the strict HTTPS-only GitHub host & NetworkHelper-TUI repository path allowlist.
 func ValidateGitHubURL(rawURL string) (*url.URL, error) {
-	return validateURLWithPolicy(rawURL, defaultAllowedHosts, false)
+	return validateURLWithRepoPolicy(rawURL, defaultAllowedHosts, false, DefaultRepoReleasesPath, DefaultRepoAPIReleasesPrefix)
+}
+
+// ValidateCoreGitHubURL enforces the strict HTTPS-only GitHub host & NetworkHelper-Core repository path allowlist.
+func ValidateCoreGitHubURL(rawURL string) (*url.URL, error) {
+	return validateURLWithRepoPolicy(rawURL, defaultAllowedHosts, false, CoreRepoReleasesPath, CoreRepoAPIReleasesPrefix)
 }
 
 func hasUnsafeURLPath(u *url.URL) bool {
@@ -333,6 +507,16 @@ func hasUnsafeURLPath(u *url.URL) bool {
 }
 
 func validateURLWithPolicy(rawURL string, allowedHosts map[string]bool, allowInsecureHTTP bool) (*url.URL, error) {
+	return validateURLWithRepoPolicy(rawURL, allowedHosts, allowInsecureHTTP, DefaultRepoReleasesPath, DefaultRepoAPIReleasesPrefix)
+}
+
+func validateURLWithRepoPolicy(rawURL string, allowedHosts map[string]bool, allowInsecureHTTP bool, repoReleasesPath, repoAPIReleasesPrefix string) (*url.URL, error) {
+	if repoReleasesPath == "" {
+		repoReleasesPath = DefaultRepoReleasesPath
+	}
+	if repoAPIReleasesPrefix == "" {
+		repoAPIReleasesPrefix = DefaultRepoAPIReleasesPrefix
+	}
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n\x00") {
 		return nil, fmt.Errorf("%w: empty or malformed URL", ErrUntrustedURL)
@@ -357,13 +541,13 @@ func validateURLWithPolicy(rawURL string, allowedHosts map[string]bool, allowIns
 			return nil, fmt.Errorf("%w: non-standard HTTPS port %q rejected", ErrUntrustedURL, port)
 		}
 		if host == "github.com" {
-			if hasUnsafeURLPath(u) || !strings.HasPrefix(u.Path, DefaultRepoReleasesPath) {
-				return nil, fmt.Errorf("%w: github.com path %q must be scoped under %s", ErrUntrustedURL, u.Path, DefaultRepoReleasesPath)
+			if hasUnsafeURLPath(u) || !strings.HasPrefix(u.Path, repoReleasesPath) {
+				return nil, fmt.Errorf("%w: github.com path %q must be scoped under %s", ErrUntrustedURL, u.Path, repoReleasesPath)
 			}
 		}
 		if host == "api.github.com" {
-			if hasUnsafeURLPath(u) || !strings.HasPrefix(u.Path, DefaultRepoAPIReleasesPrefix) {
-				return nil, fmt.Errorf("%w: api.github.com path %q must be scoped under %s", ErrUntrustedURL, u.Path, DefaultRepoAPIReleasesPrefix)
+			if hasUnsafeURLPath(u) || !strings.HasPrefix(u.Path, repoAPIReleasesPrefix) {
+				return nil, fmt.Errorf("%w: api.github.com path %q must be scoped under %s", ErrUntrustedURL, u.Path, repoAPIReleasesPrefix)
 			}
 		}
 	}
@@ -371,17 +555,18 @@ func validateURLWithPolicy(rawURL string, allowedHosts map[string]bool, allowIns
 }
 
 // validateInitialReleaseURL restricts initial release HTML, asset, and checksum URLs to
-// https://github.com/Codfish789/NetworkHelper-TUI/releases/ in production (while CheckRedirect
+// https://github.com/<owner>/<repo>/releases/ in production (while CheckRedirect
 // continues to allow redirects to GitHub CDN hosts such as objects.githubusercontent.com).
 func (c *client) validateInitialReleaseURL(rawURL string) (*url.URL, error) {
-	u, err := validateURLWithPolicy(rawURL, c.allowedHosts, c.allowInsecureHTTP)
+	relPath := c.effectiveReleasesPath()
+	u, err := validateURLWithRepoPolicy(rawURL, c.allowedHosts, c.allowInsecureHTTP, relPath, c.effectiveAPIPrefix())
 	if err != nil {
 		return nil, err
 	}
 	if !c.allowInsecureHTTP {
 		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
-		if host != "github.com" || hasUnsafeURLPath(u) || !strings.HasPrefix(u.Path, DefaultRepoReleasesPath) {
-			return nil, fmt.Errorf("%w: initial release URL %q must be under https://github.com%s", ErrUntrustedURL, rawURL, DefaultRepoReleasesPath)
+		if host != "github.com" || hasUnsafeURLPath(u) || !strings.HasPrefix(u.Path, relPath) {
+			return nil, fmt.Errorf("%w: initial release URL %q must be under https://github.com%s", ErrUntrustedURL, rawURL, relPath)
 		}
 	}
 	return u, nil
@@ -408,6 +593,8 @@ func (c *client) httpClient(timeout time.Duration) *http.Client {
 	}
 	allowed := c.allowedHosts
 	allowHTTP := c.allowInsecureHTTP
+	relPath := c.effectiveReleasesPath()
+	apiPrefix := c.effectiveAPIPrefix()
 	ua := c.userAgent
 	return &http.Client{
 		Transport: tr,
@@ -416,7 +603,7 @@ func (c *client) httpClient(timeout time.Duration) *http.Client {
 			if len(via) >= MaxRedirects {
 				return fmt.Errorf("%w: exceeded maximum of %d redirects", ErrUntrustedURL, MaxRedirects)
 			}
-			if _, err := validateURLWithPolicy(req.URL.String(), allowed, allowHTTP); err != nil {
+			if _, err := validateURLWithRepoPolicy(req.URL.String(), allowed, allowHTTP, relPath, apiPrefix); err != nil {
 				return fmt.Errorf("redirect blocked: %w", err)
 			}
 			if len(via) > 0 && !strings.EqualFold(req.URL.Hostname(), via[len(via)-1].URL.Hostname()) {
@@ -453,6 +640,11 @@ func CheckLatest(ctx context.Context, currentVersion string) (CheckResult, error
 	return defaultClient(currentVersion).checkLatestForPlatform(ctx, currentVersion, runtime.GOOS, runtime.GOARCH)
 }
 
+// CheckLatestCore queries GitHub Releases for the latest stable NetworkHelper-Core release.
+func CheckLatestCore(ctx context.Context, currentVersion string) (CheckResult, error) {
+	return defaultCoreClient(currentVersion).checkLatestForPlatform(ctx, currentVersion, runtime.GOOS, runtime.GOARCH)
+}
+
 func (c *client) checkLatestForPlatform(ctx context.Context, currentVersion, goos, goarch string) (CheckResult, error) {
 	curClean := strings.TrimPrefix(strings.TrimPrefix(strings.TrimSpace(currentVersion), "v"), "V")
 	curSV, err := ParseSemVer(currentVersion)
@@ -461,10 +653,10 @@ func (c *client) checkLatestForPlatform(ctx context.Context, currentVersion, goo
 	}
 	res := CheckResult{
 		CurrentVersion: curSV.String(),
-		AssetName:      ExpectedAssetName(goos, goarch),
+		AssetName:      expectedAssetNameForPrefix(c.effectiveBinaryPrefix(), goos, goarch),
 	}
 
-	u, err := validateURLWithPolicy(c.latestURL, c.allowedHosts, c.allowInsecureHTTP)
+	u, err := validateURLWithRepoPolicy(c.latestURL, c.allowedHosts, c.allowInsecureHTTP, c.effectiveReleasesPath(), c.effectiveAPIPrefix())
 	if err != nil {
 		return res, err
 	}
@@ -537,6 +729,11 @@ func (c *client) checkLatestForPlatform(ctx context.Context, currentVersion, goo
 				res.ChecksumsURL = validSums.String()
 				res.SHA256Available = true
 			}
+		case "SHA256SUMS.txt.sig":
+			if validSig, verr := c.validateInitialReleaseURL(asset.BrowserDownloadURL); verr == nil {
+				res.SignatureURL = validSig.String()
+				res.SignatureAvailable = true
+			}
 		}
 	}
 	return res, nil
@@ -600,6 +797,21 @@ func ApplyChecked(ctx context.Context, check CheckResult, opts ApplyOptions) (Ap
 		curVer = strings.TrimSpace(check.CurrentVersion)
 	}
 	return defaultClient(curVer).applyChecked(ctx, check, opts)
+}
+
+// ApplyCoreUpdate checks for a newer stable NetworkHelper-Core release, verifies SHA-256
+// (and optional Ed25519 signature when configured), and atomically replaces the target Core binary.
+func ApplyCoreUpdate(ctx context.Context, opts ApplyOptions) (ApplyResult, error) {
+	return defaultCoreClient(opts.CurrentVersion).applyUpdate(ctx, opts)
+}
+
+// ApplyCoreChecked downloads, verifies, and atomically installs an already-fetched Core CheckResult.
+func ApplyCoreChecked(ctx context.Context, check CheckResult, opts ApplyOptions) (ApplyResult, error) {
+	curVer := strings.TrimSpace(opts.CurrentVersion)
+	if curVer == "" {
+		curVer = strings.TrimSpace(check.CurrentVersion)
+	}
+	return defaultCoreClient(curVer).applyChecked(ctx, check, opts)
 }
 
 func (c *client) applyUpdate(ctx context.Context, opts ApplyOptions) (ApplyResult, error) {
@@ -671,7 +883,7 @@ func (c *client) applyChecked(ctx context.Context, check CheckResult, opts Apply
 	}
 	res.UpdatedVersion = latestSV.String()
 
-	expectedAsset := ExpectedAssetName(goos, goarch)
+	expectedAsset := expectedAssetNameForPrefix(c.effectiveBinaryPrefix(), goos, goarch)
 	assetName := strings.TrimSpace(check.AssetName)
 	if assetName == "" {
 		assetName = expectedAsset
@@ -695,6 +907,19 @@ func (c *client) applyChecked(ctx context.Context, check CheckResult, opts Apply
 	sumsBytes, err := c.fetchBytes(ctx, check.ChecksumsURL, MaxChecksumsBytes, 30*time.Second)
 	if err != nil {
 		return res, fmt.Errorf("download SHA256SUMS.txt: %w", err)
+	}
+	if pubKey := c.resolvePublicKey(opts.PublicKey); pubKey != "" {
+		if strings.TrimSpace(check.SignatureURL) == "" {
+			return res, fmt.Errorf("release v%s: %w (fail-closed)", res.UpdatedVersion, ErrSignatureMissing)
+		}
+		sigBytes, serr := c.fetchBytes(ctx, check.SignatureURL, MaxSignatureBytes, 30*time.Second)
+		if serr != nil {
+			return res, fmt.Errorf("download SHA256SUMS.txt.sig: %w", serr)
+		}
+		if verr := VerifyEd25519Signature(sumsBytes, sigBytes, pubKey); verr != nil {
+			return res, verr
+		}
+		res.SignatureVerified = true
 	}
 	expectedHex, err := ParseSHA256Sums(string(sumsBytes), assetName)
 	if err != nil {
@@ -725,7 +950,7 @@ func (c *client) applyChecked(ctx context.Context, check CheckResult, opts Apply
 
 	res.Updated = true
 	res.SHA256 = expectedHex
-	res.Message = fmt.Sprintf("updated nhctl v%s -> v%s", res.PreviousVersion, res.UpdatedVersion)
+	res.Message = fmt.Sprintf("updated %s v%s -> v%s", c.effectiveBinaryPrefix(), res.PreviousVersion, res.UpdatedVersion)
 	return res, nil
 }
 
@@ -808,7 +1033,7 @@ func (c *client) downloadAndHashToTemp(ctx context.Context, rawURL, destDir stri
 		return "", nil, fmt.Errorf("release binary exceeds maximum allowed size (%d > %d bytes)", resp.ContentLength, MaxBinaryBytes)
 	}
 
-	tmp, err := os.CreateTemp(destDir, ".nhctl-update-*.tmp")
+	tmp, err := os.CreateTemp(destDir, "."+c.effectiveBinaryPrefix()+"-update-*.tmp")
 	if err != nil {
 		return "", nil, fmt.Errorf("create temp update file in %s: %w", destDir, err)
 	}

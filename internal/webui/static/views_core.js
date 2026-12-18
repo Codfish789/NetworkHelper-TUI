@@ -25,7 +25,10 @@
         <td><code>${esc(b.id)}</code></td>
         <td>${esc(formatTimestamp(b.createdAt) || "-")}</td>
         <td>${esc(Number(b.sizeBytes || 0))} B</td>
-        <td><button class="btn btn-sm" data-restore-backup="${esc(b.id)}">${esc(t("backups_restore_btn"))}</button></td>
+        <td style="white-space:nowrap">
+          <button class="btn btn-sm" data-view-backup="${esc(b.id)}">${esc(t("backups_view_btn"))}</button>
+          <button class="btn btn-sm" data-restore-backup="${esc(b.id)}">${esc(t("backups_restore_btn"))}</button>
+        </td>
       </tr>`).join("");
     root.innerHTML = `
       <div class="card">
@@ -48,7 +51,10 @@
         <div class="card"><div class="kpi-label">${esc(t("kpi_scheduler"))}</div><div class="kpi-value">${esc(snapshot.scheduler.running ? t("status_running") : t("status_stopped"))}</div><div class="kpi-sub">${esc(t("sched_sub", { runs: snapshot.scheduler.runCount, health: snapshot.scheduler.healthCount }))}</div></div>
       </div>
       <div class="card">
-        <h3 style="margin-bottom:12px">${esc(t("active_hosts_title"))}</h3>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:8px">
+          <h3>${esc(t("active_hosts_title"))}</h3>
+          <button class="btn btn-sm" id="btnHostsFlush">${esc(t("hosts_flush_btn"))}</button>
+        </div>
         <table><thead><tr><th>${esc(t("th_domain"))}</th><th>${esc(t("th_ip"))}</th><th>${esc(t("th_rule"))}</th></tr></thead><tbody>${entryRows || `<tr><td colspan="3" style="color:var(--muted)">${esc(t("empty_hosts"))}</td></tr>`}</tbody></table>
       </div>
       <div class="card" id="hostsRawCard">
@@ -214,6 +220,25 @@
         toast(e.message, true);
       }
     };
+    if ($("btnHostsFlush")) {
+      $("btnHostsFlush").onclick = async () => {
+        try {
+          const res = await api("POST", "/api/v1/hosts/flush", {});
+          const st = res?.status || "ok";
+          toast(t("toast_hosts_flushed", { status: st }), st === "failed");
+        } catch (e) { toast(e.message, true); }
+      };
+    }
+    root.querySelectorAll("[data-view-backup]").forEach((b) => {
+      b.onclick = async () => {
+        const id = b.dataset.viewBackup;
+        try {
+          const doc = await api("GET", `/api/v1/hosts/backups/${encodeURIComponent(id)}`);
+          const sub = `${formatTimestamp(doc?.createdAt) || "-"} · ${Number(doc?.sizeBytes || 0)} B`;
+          if (W.openTextModal) W.openTextModal(t("backups_view_title", { id }), sub, doc?.content || "");
+        } catch (e) { toast(e.message, true); }
+      };
+    });
     root.querySelectorAll("[data-restore-backup]").forEach((b) => {
       b.onclick = async () => {
         const id = b.dataset.restoreBackup;
@@ -244,11 +269,12 @@
       return `
       <tr>
         <td><input type="checkbox" ${r.enabled ? "checked" : ""} data-toggle-rule="${esc(r.id)}" /></td>
-        <td><strong>${esc(r.name)}</strong><div style="font-size:11px;color:var(--muted)">${esc(r.id)}</div></td>
+        <td><strong>${esc(r.name)}</strong>${r.builtin ? ` <span class="badge" style="font-size:10px">${esc(t("rules_builtin_badge"))}</span>` : ""}<div style="font-size:11px;color:var(--muted)">${esc(r.id)}</div></td>
         <td>${esc(r.group)}</td>
         <td><code>${esc(doms.slice(0, 3).join(", "))}${doms.length > 3 ? ` +${esc(doms.length - 3)}` : ""}</code></td>
-        <td>
+        <td style="white-space:nowrap">
           <button class="btn btn-sm" data-edit-rule="${esc(r.id)}">${esc(t("rules_edit_btn"))}</button>
+          ${r.builtin ? `<button class="btn btn-sm" data-reset-rule="${esc(r.id)}">${esc(t("rules_reset_btn"))}</button>` : ""}
           <button class="btn btn-sm btn-danger" data-del-rule="${esc(r.id)}">${esc(t("rules_del_btn"))}</button>
         </td>
       </tr>`;
@@ -260,6 +286,7 @@
           <div style="display:flex;gap:8px;flex-wrap:wrap">
             <button class="btn btn-sm" id="btnRulesEnableAll">${esc(t("rules_enable_all"))}</button>
             <button class="btn btn-sm" id="btnRulesDisableAll">${esc(t("rules_disable_all"))}</button>
+            <button class="btn btn-sm" id="btnRulesResetAll">${esc(t("rules_reset_all_btn"))}</button>
             <button class="btn" id="btnRuleImport">${esc(t("rules_import_btn"))}</button>
             <button class="btn" id="btnRuleExport">${esc(t("rules_export_btn"))}</button>
           </div>
@@ -269,14 +296,18 @@
           <input id="ruleName" placeholder="${esc(t("rules_ph_name"))}" style="width:150px" />
           <input id="ruleGroup" placeholder="${esc(t("rules_ph_group"))}" style="width:130px" />
           <input id="ruleDomains" placeholder="${esc(t("rules_ph_domains"))}" style="flex:1;min-width:220px" />
+          <input id="ruleResolveDomains" placeholder="${esc(t("rules_ph_resolve_domains"))}" style="width:200px" />
           <input id="ruleStaticIPs" placeholder="${esc(t("rules_ph_static_ips"))}" style="width:200px" />
+          <input id="ruleProbeUrl" placeholder="${esc(t("rules_ph_probe_url"))}" style="width:200px" />
+          <input id="rulePort" type="number" min="0" max="65535" placeholder="${esc(t("rules_ph_port"))}" style="width:95px" />
+          <label style="display:flex;align-items:center;gap:5px;font-size:12px"><input id="ruleForceCF" type="checkbox" /> ${esc(t("rules_force_cf"))}</label>
           <input id="ruleNote" placeholder="${esc(t("rules_ph_note"))}" style="width:160px" />
           <button class="btn btn-primary" id="btnRuleSave">${esc(t("rules_save_btn"))}</button>
         </div>
         <div class="toolbar">${grpBtns}</div>
         <table><thead><tr><th>${esc(t("th_on"))}</th><th>${esc(t("th_rule"))}</th><th>${esc(t("th_group"))}</th><th>${esc(t("th_domains"))}</th><th>${esc(t("th_actions"))}</th></tr></thead><tbody>${rows}</tbody></table>
       </div>`;
-    markDirtyOnInput(["ruleId", "ruleName", "ruleGroup", "ruleDomains", "ruleStaticIPs", "ruleNote"]);
+    markDirtyOnInput(["ruleId", "ruleName", "ruleGroup", "ruleDomains", "ruleResolveDomains", "ruleStaticIPs", "ruleProbeUrl", "rulePort", "ruleForceCF", "ruleNote"]);
     $("btnRulesEnableAll").onclick = async () => {
       try {
         await api("POST", "/api/v1/rules/group-toggle", { group: "*", enabled: true });
@@ -289,6 +320,14 @@
         await api("POST", "/api/v1/rules/group-toggle", { group: "*", enabled: false });
         await loadSnapshot();
         toast(t("toast_rules_all_disabled"));
+      } catch (e) { toast(e.message, true); }
+    };
+    $("btnRulesResetAll").onclick = async () => {
+      if (!confirm(t("rules_reset_all_confirm"))) return;
+      try {
+        await api("POST", "/api/v1/rules/reset-builtins", {});
+        toast(t("toast_rules_reset_all"));
+        await loadSnapshot();
       } catch (e) { toast(e.message, true); }
     };
     $("btnRuleImport").onclick = W.openImportRulesModal;
@@ -304,13 +343,22 @@
         const name = $("ruleName").value.trim();
         const group = $("ruleGroup").value.trim() || "Custom";
         const doms = $("ruleDomains").value.split(",").map((s) => s.trim()).filter(Boolean);
+        const resolveDomains = ($("ruleResolveDomains")?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
         const staticIPs = $("ruleStaticIPs").value.split(",").map((s) => s.trim()).filter(Boolean);
+        const probeUrl = ($("ruleProbeUrl")?.value || "").trim();
+        const rawPort = String($("rulePort")?.value ?? "").trim();
+        const port = rawPort === "" ? 0 : Number(rawPort);
+        if (!Number.isInteger(port) || port < 0 || port > 65535) {
+          toast("Invalid port (0-65535)", true);
+          return;
+        }
+        const forceCloudflare = Boolean($("ruleForceCF")?.checked);
         const note = $("ruleNote").value.trim();
         const existing = rules.find((x) => x.id === id);
         if (existing) {
-          await api("PATCH", `/api/v1/rules/${encodeURIComponent(id)}`, { name, group, domains: doms, staticIPs, note });
+          await api("PATCH", `/api/v1/rules/${encodeURIComponent(id)}`, { name, group, domains: doms, resolveDomains, staticIPs, probeUrl, port, forceCloudflare, note });
         } else {
-          await api("POST", "/api/v1/rules", { id, name, group, enabled: true, domains: doms, staticIPs, note });
+          await api("POST", "/api/v1/rules", { id, name, group, enabled: true, domains: doms, resolveDomains, staticIPs, probeUrl, port, forceCloudflare, note });
         }
         state.viewFormDirty = false;
         toast(t("toast_rule_saved"));
@@ -333,10 +381,25 @@
         $("ruleName").value = r.name || "";
         $("ruleGroup").value = r.group || "";
         $("ruleDomains").value = asArray(r.domains).join(", ");
+        if ($("ruleResolveDomains")) $("ruleResolveDomains").value = asArray(r.resolveDomains).join(", ");
         $("ruleStaticIPs").value = asArray(r.staticIPs).join(", ");
+        if ($("ruleProbeUrl")) $("ruleProbeUrl").value = r.probeUrl || "";
+        if ($("rulePort")) $("rulePort").value = r.port ? String(r.port) : "";
+        if ($("ruleForceCF")) $("ruleForceCF").checked = Boolean(r.forceCloudflare);
         $("ruleNote").value = r.note || "";
         state.viewFormDirty = true;
         $("ruleName").focus();
+      };
+    });
+    root.querySelectorAll("[data-reset-rule]").forEach((b) => {
+      b.onclick = async () => {
+        const id = b.dataset.resetRule;
+        if (!confirm(t("rules_reset_confirm", { id }))) return;
+        try {
+          await api("POST", `/api/v1/rules/${encodeURIComponent(id)}/reset`, {});
+          toast(t("toast_rule_reset", { id }));
+          await loadSnapshot();
+        } catch (e) { toast(e.message, true); }
       };
     });
     root.querySelectorAll("[data-del-rule]").forEach((b) => {
@@ -501,18 +564,53 @@
 
   function renderResolversView(root) {
     const rows = asArray(state.resolverBench).map((n) => `<tr><td>${esc(n.name)}</td><td>${esc(String(n.type || "").toUpperCase())}</td><td><code>${esc(n.address)}</code></td><td><span class="badge ${n.success ? "ok" : "fail"}">${n.success ? "OK" : "FAIL"}</span></td><td>${esc(fmtMs(n.latencyMs))}</td><td>${esc(asArray(n.ips).join(", ") || n.error || "-")}</td></tr>`).join("");
+    const dnsRes = state.dnsResolveResult;
+    const dnsResHtml = dnsRes
+      ? `<div id="dnsResolveOutput" style="margin-top:10px;font-size:13px">
+          <span class="badge ok">${esc(dnsRes.domain || "")}</span>
+          <span style="margin-left:8px;color:var(--muted)">${esc(Number(dnsRes.durationMs || 0))} ms${dnsRes.systemFallback ? " · system fallback" : ""}</span>
+          <div style="margin-top:6px"><code>${esc(asArray(dnsRes.ips).join(", ") || "-")}</code></div>
+        </div>`
+      : `<div id="dnsResolveOutput" style="margin-top:8px;color:var(--muted);font-size:12px"></div>`;
     root.innerHTML = `
-      <div class="card">
+      <div class="card" style="margin-bottom:14px">
         <div class="toolbar">
           <input id="benchDomain" value="store.steampowered.com" />
           <button class="btn btn-primary" id="btnRunBench">${esc(t("resolvers_bench_btn"))}</button>
         </div>
         <table><thead><tr><th>${esc(t("th_name"))}</th><th>${esc(t("th_type"))}</th><th>${esc(t("th_address"))}</th><th>${esc(t("th_status"))}</th><th>${esc(t("th_latency"))}</th><th>${esc(t("th_result_err"))}</th></tr></thead><tbody>${rows || `<tr><td colspan="6" style="color:var(--muted)">${esc(t("resolvers_empty"))}</td></tr>`}</tbody></table>
+      </div>
+      <div class="card">
+        <h3 style="margin-bottom:10px">${esc(t("dns_resolve_title"))}</h3>
+        <div class="toolbar" style="margin-bottom:0;flex-wrap:wrap;gap:8px">
+          <input id="dnsResolveDomain" placeholder="${esc(t("dns_resolve_ph"))}" style="min-width:220px;flex:1" />
+          <label style="display:flex;align-items:center;gap:5px;font-size:12px"><input id="dnsResolveFresh" type="checkbox" /> ${esc(t("dns_resolve_fresh"))}</label>
+          <button class="btn btn-primary" id="btnDnsResolve">${esc(t("dns_resolve_btn"))}</button>
+          <button class="btn" id="btnDnsCacheClear">${esc(t("dns_cache_clear_btn"))}</button>
+        </div>
+        ${dnsResHtml}
       </div>`;
     $("btnRunBench").onclick = async () => {
       try {
         await api("POST", "/api/v1/jobs/resolvers", { domain: $("benchDomain").value, source: "webui" });
         toast(t("toast_bench_started"));
+      } catch (e) { toast(e.message, true); }
+    };
+    $("btnDnsResolve").onclick = async () => {
+      const domain = ($("dnsResolveDomain")?.value || "").trim();
+      if (!domain) return;
+      const fresh = Boolean($("dnsResolveFresh")?.checked);
+      const q = new URLSearchParams({ domain });
+      if (fresh) q.set("fresh", "true");
+      try {
+        state.dnsResolveResult = await api("GET", `/api/v1/dns/resolve?${q.toString()}`);
+        W.renderView();
+      } catch (e) { toast(e.message, true); }
+    };
+    $("btnDnsCacheClear").onclick = async () => {
+      try {
+        await api("POST", "/api/v1/dns/cache/clear", {});
+        toast(t("toast_dns_cache_cleared"));
       } catch (e) { toast(e.message, true); }
     };
   }

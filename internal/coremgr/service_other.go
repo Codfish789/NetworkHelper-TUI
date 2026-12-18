@@ -21,3 +21,23 @@ func platformInstallService(_ context.Context, _ LaunchOptions) error {
 func platformUninstallService(_ context.Context) error {
 	return fmt.Errorf("OS service removal is unsupported on this platform")
 }
+
+func platformStartService(_ context.Context) error {
+	return fmt.Errorf("OS service control is unsupported on this platform")
+}
+
+func platformStopService(_ context.Context) error {
+	return fmt.Errorf("OS service control is unsupported on this platform")
+}
+
+func platformWebUIServiceStatus(_ context.Context) ServiceStatus {
+	return ServiceStatus{Platform: "other", Manager: "unsupported", Detail: "unsupported OS"}
+}
+
+func platformInstallWebUIService(_ context.Context, _ WebUIServiceOptions) error {
+	return fmt.Errorf("OS service installation is unsupported on this platform")
+}
+
+func platformUninstallWebUIService(_ context.Context) error {
+	return fmt.Errorf("OS service removal is unsupported on this platform")
+}

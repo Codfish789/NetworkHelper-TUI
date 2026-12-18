@@ -149,7 +149,7 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 		}
 		domList := splitCSV(*domains)
 		if strings.TrimSpace(*id) == "" || len(domList) == 0 {
-			fmt.Fprintln(os.Stderr, "usage: nhctl rules add --id <id> --domains <d1,d2> [--name ...] [--group Custom] [--static-ips ...]")
+			fmt.Fprintln(os.Stderr, "usage: nhctl rules add --id <id> --domains <d1,d2> [--name ...] [--group Custom] [--resolve-domains <d1,d2>] [--static-ips <ip1,ip2>] [--port <n>] [--probe-url <url>] [--force-cloudflare] [--note ...] [--enabled=true|false]")
 			return 2
 		}
 		rule := client.Rule{
@@ -174,6 +174,46 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 			printJSON(resp)
 		} else {
 			fmt.Printf("Saved rule %s (%d total, v%d).\n", termutil.Sanitize(rule.ID), len(resp.Rules), resp.Version)
+		}
+		return 0
+
+	case "reset":
+		fs := flag.NewFlagSet("rules reset", flag.ContinueOnError)
+		resetAll := fs.Bool("all", false, "Reset all built-in rules to defaults")
+		if err := fs.Parse(reorderBoolFlagsFirst(rest, map[string]bool{"all": true})); err != nil {
+			return 2
+		}
+		if *resetAll {
+			if fs.NArg() > 0 {
+				fmt.Fprintln(os.Stderr, "usage: nhctl rules reset <id|--all>")
+				return 2
+			}
+			resp, err := cli.ResetBuiltinRules(ctx)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "rules reset error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
+			}
+			if asJSON {
+				printJSON(resp)
+			} else {
+				fmt.Printf("Reset all built-in rules (%d total, v%d).\n", len(resp.Rules), resp.Version)
+			}
+			return 0
+		}
+		if fs.NArg() != 1 || strings.TrimSpace(fs.Arg(0)) == "" {
+			fmt.Fprintln(os.Stderr, "usage: nhctl rules reset <id|--all>")
+			return 2
+		}
+		id := strings.TrimSpace(fs.Arg(0))
+		resp, err := cli.ResetRule(ctx, id)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "rules reset error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(resp)
+		} else {
+			fmt.Printf("Reset built-in rule %s (%d total, v%d).\n", termutil.Sanitize(id), len(resp.Rules), resp.Version)
 		}
 		return 0
 
@@ -255,7 +295,7 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 		return 0
 
 	default:
-		fmt.Fprintf(os.Stderr, "unknown rules action: %s (use list|toggle|group|add|rm|import|export)\n", termutil.Sanitize(action))
+		fmt.Fprintf(os.Stderr, "unknown rules action: %s (use list|toggle|group|add|rm|reset|import|export)\n", termutil.Sanitize(action))
 		return 2
 	}
 }

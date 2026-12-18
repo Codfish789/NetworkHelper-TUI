@@ -93,6 +93,8 @@ func canonicalCommandName(raw string) string {
 		return "update"
 	case "resolver":
 		return "resolvers"
+	case "job":
+		return "jobs"
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}
@@ -204,6 +206,31 @@ var subcommandValueFlagsByScope = map[[2]string]map[string]bool{
 	},
 	{"speed-test", "config"}: {
 		"interval": true,
+	},
+	{"jobs", ""}: {
+		"id":     true,
+		"cancel": true,
+	},
+	{"ca", "export"}: {
+		"out": true,
+	},
+	{"backups", ""}: {
+		"show": true,
+	},
+	{"hosts", "backups"}: {
+		"show": true,
+	},
+	{"hosts", "backup"}: {
+		"show": true,
+	},
+	{"update", "apply"}: {
+		"pubkey": true,
+	},
+	{"core", "update"}: {
+		"pubkey": true,
+	},
+	{"webui", "service"}: {
+		"listen": true,
 	},
 }
 

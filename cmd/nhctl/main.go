@@ -78,9 +78,14 @@ func parseBoolStrict(label, raw string) (bool, error) {
 	}
 }
 
-func isWebUIOrTUICommand(cmd string) bool {
+func isWebUIOrTUICommand(cmd string, subArgs []string) bool {
 	switch cmd {
-	case "webui", "ui", "tui", "i":
+	case "webui", "ui":
+		if len(subArgs) > 0 && strings.EqualFold(strings.TrimSpace(subArgs[0]), "service") {
+			return false
+		}
+		return true
+	case "tui", "i":
 		return true
 	default:
 		return false
@@ -166,6 +171,10 @@ func run(args []string) int {
 		return 0
 	}
 
+	if parsed.cmd == "completion" {
+		return runCompletionCommand(parsed.subArgs)
+	}
+
 	if g.timeout <= 0 {
 		fmt.Fprintf(os.Stderr, "flag error: --timeout must be > 0 (got %s)\n", g.timeout)
 		return 2
@@ -191,7 +200,7 @@ func run(args []string) int {
 
 	var persistedWebCfg, effectiveWebCfg webui.Config
 	var webCfgPath string
-	if isWebUIOrTUICommand(cmd) {
+	if isWebUIOrTUICommand(cmd, subArgs) {
 		var werr error
 		persistedWebCfg, effectiveWebCfg, webCfgPath, werr = loadWebUIConfigs(g, seen)
 		if werr != nil {
@@ -240,6 +249,9 @@ func run(args []string) int {
 		return 0
 
 	case "webui", "ui":
+		if len(subArgs) > 0 && strings.EqualFold(strings.TrimSpace(subArgs[0]), "service") {
+			return runWebUIServiceCommand(ctx, g, seen, subArgs[1:])
+		}
 		return runWebUICommand(ctx, prov, persistedWebCfg, effectiveWebCfg, webCfgPath, subArgs)
 
 	case "status":
@@ -292,6 +304,18 @@ func run(args []string) int {
 
 	case "resolvers", "resolver":
 		return runResolversCommand(ctx, cli, subArgs, g.asJSON)
+
+	case "dns":
+		return runDNSCommand(ctx, cli, subArgs, g.asJSON)
+
+	case "jobs", "job":
+		return runJobsCommand(ctx, cli, subArgs, g.asJSON)
+
+	case "metrics":
+		return runMetricsCommand(ctx, cli, subArgs)
+
+	case "state":
+		return runStateCommand(ctx, cli, subArgs, g.asJSON)
 
 	case "scheduler", "sched":
 		return runSchedulerCommand(ctx, cli, subArgs, g.asJSON)

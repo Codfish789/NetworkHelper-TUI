@@ -41,6 +41,11 @@
     hostsRawDraft: null,
     hostsRawFeedback: null,
     doctorReport: null,
+    jobsList: [],
+    metricsText: null,
+    dnsResolveResult: null,
+    proxyUpstreams: null,
+    proxySniCache: null,
     logsList: [],
     logsHydrated: false,
     logsReqSeq: 0,
@@ -70,6 +75,10 @@
     sseReconnectTimer: null,
     sseBackoffMs: 1500,
     sseConnSeq: 0,
+    logSse: null,
+    logSseReconnectTimer: null,
+    logSseBackoffMs: 1500,
+    logSseConnSeq: 0,
     navSeq: 0,
     navAbort: null,
     viewFormDirty: false,
@@ -348,7 +357,20 @@
     return active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT";
   }
 
+  function closeLogSSE() {
+    state.logSseConnSeq++;
+    if (state.logSseReconnectTimer) {
+      clearTimeout(state.logSseReconnectTimer);
+      state.logSseReconnectTimer = null;
+    }
+    if (state.logSse) {
+      state.logSse.close();
+      state.logSse = null;
+    }
+  }
+
   function closeSSE() {
+    closeLogSSE();
     state.sseConnSeq++;
     if (state.sseReconnectTimer) {
       clearTimeout(state.sseReconnectTimer);
@@ -380,6 +402,11 @@
     state.hostsRawDraft = null;
     state.hostsRawFeedback = null;
     state.doctorReport = null;
+    state.jobsList = [];
+    state.metricsText = null;
+    state.dnsResolveResult = null;
+    state.proxyUpstreams = null;
+    state.proxySniCache = null;
     state.logsList = [];
     state.logsHydrated = false;
     state.logFilterLevel = "";
@@ -479,7 +506,7 @@
     }
     const dot = $("updateAvailableDot");
     if (dot) {
-      if (state.updateInfo?.updateAvailable) {
+      if (state.updateInfo?.updateAvailable || state.updateInfo?.core?.updateAvailable) {
         dot.classList.remove("hidden");
       } else {
         dot.classList.add("hidden");
@@ -566,6 +593,12 @@
       if (s && !details.some((d) => d.includes(s))) {
         details.push(`state error: ${s}`);
       }
+    }
+    const skippedRules = asArray(out?.skippedRules).map((r) => String(r || "").trim()).filter(Boolean);
+    const skippedCount = Number(out?.skippedNoCandidate || 0) || skippedRules.length;
+    if (skippedCount > 0 && !details.some((d) => d.toLowerCase().includes("skipped"))) {
+      const suffix = skippedRules.length ? `: ${skippedRules.join(", ")}` : "";
+      details.push(`skipped ${skippedCount} rule(s) with no candidate${suffix}`);
     }
     return details;
   }
@@ -973,13 +1006,77 @@
     }
   }
 
+  function handleLogEntry(entry) {
+    if (!entry || typeof entry !== "object") return;
+    const dup = typeof entry.seq === "number" && entry.seq > 0 && state.logsList.some((x) => x && x.seq === entry.seq);
+    if (!dup) {
+      state.logsList.push(entry);
+      if (state.logsList.length > 1000) state.logsList.splice(0, state.logsList.length - 1000);
+    }
+    if (state.activeView === "logs" && state.logsTab === "live") {
+      if (W.updateLogsOutput) W.updateLogsOutput();
+      else if (W.renderView) W.renderView();
+    }
+  }
+
+  function scheduleLogSSEReconnect() {
+    if (state.logSseReconnectTimer) return;
+    if (state.activeView !== "logs" || state.logsTab !== "live") return;
+    if (state.webuiCfg.authActive && !token()) return;
+    const delay = state.logSseBackoffMs;
+    state.logSseBackoffMs = Math.min(state.logSseBackoffMs * 2, 30000);
+    state.logSseReconnectTimer = setTimeout(() => {
+      state.logSseReconnectTimer = null;
+      connectLogSSE();
+    }, delay);
+  }
+
+  async function connectLogSSE() {
+    closeLogSSE();
+    if (state.activeView !== "logs" || state.logsTab !== "live") return;
+    const seq = ++state.logSseConnSeq;
+    let url = "/api/v1/logs/stream";
+    if (state.webuiCfg.authActive) {
+      if (!token()) return;
+      try {
+        const ticketRes = await api("POST", "/webui/sse-ticket", {});
+        if (seq !== state.logSseConnSeq) return;
+        url += `?ticket=${encodeURIComponent(ticketRes.ticket)}`;
+      } catch {
+        if (seq !== state.logSseConnSeq) return;
+        scheduleLogSSEReconnect();
+        return;
+      }
+    }
+    if (seq !== state.logSseConnSeq) return;
+    const es = new EventSource(url);
+    state.logSse = es;
+    es.onopen = () => {
+      if (seq !== state.logSseConnSeq) { es.close(); return; }
+      state.logSseBackoffMs = 1500;
+    };
+    es.onerror = () => {
+      if (seq !== state.logSseConnSeq) { es.close(); return; }
+      es.close();
+      if (state.logSse === es) state.logSse = null;
+      scheduleLogSSEReconnect();
+    };
+    es.addEventListener("log.entry", (ev) => {
+      if (seq !== state.logSseConnSeq) { es.close(); return; }
+      try {
+        const env = JSON.parse(ev.data);
+        if (env && env.payload) handleLogEntry(env.payload);
+      } catch {}
+    });
+  }
+
   async function connectSSE() {
     closeSSE();
     const seq = ++state.sseConnSeq;
     const cursor = state.lastEventCursor !== null
       ? state.lastEventCursor
       : (typeof state.snapshot?.eventCursor === "number" ? state.snapshot.eventCursor : 0);
-    let url = `/api/v1/events?cursor=${encodeURIComponent(String(cursor))}`;
+    let url = `/api/v1/events?cursor=${encodeURIComponent(String(cursor))}&includeLogs=false`;
     if (state.webuiCfg.authActive) {
       if (!token()) return;
       try {
@@ -1095,16 +1192,7 @@
           return;
         }
         if (env.type === "log.entry" && env.payload) {
-          const entry = env.payload;
-          const dup = typeof entry.seq === "number" && entry.seq > 0 && state.logsList.some((x) => x && x.seq === entry.seq);
-          if (!dup) {
-            state.logsList.push(entry);
-            if (state.logsList.length > 1000) state.logsList.splice(0, state.logsList.length - 1000);
-          }
-          if (state.activeView === "logs" && state.logsTab === "live") {
-            if (W.updateLogsOutput) W.updateLogsOutput();
-            else if (W.renderView) W.renderView();
-          }
+          handleLogEntry(env.payload);
           return;
         }
         if (env.type === "logs.cleared") {
@@ -1134,6 +1222,9 @@
     ].forEach((evType) => {
       es.addEventListener(evType, handle);
     });
+    if (state.activeView === "logs" && state.logsTab === "live") {
+      connectLogSSE();
+    }
   }
 
   Object.assign(W, {
@@ -1164,6 +1255,8 @@
     markDirtyOnInput,
     isUserEditingForm,
     closeSSE,
+    closeLogSSE,
+    connectLogSSE,
     clearSessionState,
     api,
     loadWebUIConfig,
