@@ -14,6 +14,42 @@ import (
 	"github.com/Codfish789/NetworkHelper-TUI/internal/termutil"
 )
 
+func formatTUIApplyOutcomeDetails(out client.ApplyOutcome) string {
+	raw := out.OutcomeDetails()
+	if len(raw) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(raw))
+	for _, d := range raw {
+		if s := sanitizeTerminalText(d); s != "" {
+			parts = append(parts, s)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (a *App) printApplyOutcome(out client.ApplyOutcome, okLine string) {
+	details := formatTUIApplyOutcomeDetails(out)
+	if !out.HostsCommitted {
+		if details != "" {
+			a.printOpFailed(fmt.Errorf("hosts not committed: %s", details))
+		} else {
+			a.printOpFailed(fmt.Errorf("hosts not committed"))
+		}
+		return
+	}
+	fmt.Fprintln(a.out, okLine)
+	if !out.Success || out.PartialSuccess {
+		if details != "" {
+			fmt.Fprintf(a.out, "WARNING: hosts committed with errors: %s\n", details)
+		} else {
+			fmt.Fprintln(a.out, "WARNING: hosts committed, but operation reported partial failure.")
+		}
+	} else if details != "" {
+		fmt.Fprintf(a.out, "WARNING: %s\n", details)
+	}
+}
+
 func (a *App) runProbeOrPreview(ctx context.Context, withPreview bool) {
 	freshStr, ok := a.prompt(ctx, i18n.T(a.lang, "probe_fresh_prompt"))
 	if !ok {
@@ -84,7 +120,7 @@ func (a *App) runProbeOrPreview(ctx context.Context, withPreview bool) {
 		if err != nil {
 			a.printOpFailed(err)
 		} else {
-			fmt.Fprintln(a.out, i18n.T(a.lang, "preview_committed", out.EntryCount, sanitizeTerminalText(out.Flush.Status), out.Flush.Successes, out.Flush.Attempts))
+			a.printApplyOutcome(out, i18n.T(a.lang, "preview_committed", out.EntryCount, sanitizeTerminalText(out.Flush.Status), out.Flush.Successes, out.Flush.Attempts))
 		}
 	} else {
 		fmt.Fprintln(a.out, i18n.T(a.lang, "canceled"))
@@ -199,7 +235,7 @@ func (a *App) menuRestore(ctx context.Context) {
 		if err != nil {
 			a.printOpFailed(err)
 		} else {
-			fmt.Fprintln(a.out, i18n.T(a.lang, "restore_done", sanitizeTerminalText(out.Flush.Status)))
+			a.printApplyOutcome(out, i18n.T(a.lang, "restore_done", sanitizeTerminalText(out.Flush.Status)))
 		}
 	case "3":
 		backups, err := a.currentClient().HostsBackups(ctx)
@@ -226,7 +262,7 @@ func (a *App) menuRestore(ctx context.Context) {
 		if err != nil {
 			a.printOpFailed(err)
 		} else {
-			fmt.Fprintln(a.out, i18n.T(a.lang, "restore_done", sanitizeTerminalText(out.Flush.Status)))
+			a.printApplyOutcome(out, i18n.T(a.lang, "restore_done", sanitizeTerminalText(out.Flush.Status)))
 		}
 	case "4":
 		a.menuHostsManual(ctx)
@@ -320,7 +356,7 @@ func (a *App) menuHostsManual(ctx context.Context) {
 			if werr != nil {
 				a.printOpFailed(werr)
 			} else {
-				fmt.Fprintln(a.out, i18n.T(a.lang, "hosts_raw_saved", sanitizeTerminalText(addr.String()), sanitizeTerminalText(domain), sanitizeTerminalText(out.Flush.Status)))
+				a.printApplyOutcome(out, i18n.T(a.lang, "hosts_raw_saved", sanitizeTerminalText(addr.String()), sanitizeTerminalText(domain), sanitizeTerminalText(out.Flush.Status)))
 			}
 		}
 	}

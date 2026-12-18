@@ -43,7 +43,7 @@ func TestValidateUnixSocketPathOwnershipAndSafety(t *testing.T) {
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	conn, err := dialIPC(ctx, sockPath)
+	conn, err := dialIPC(ctx, sockPath, false)
 	if err != nil {
 		t.Fatalf("expected dialIPC against own Unix socket to pass peer UID verification, got err=%v", err)
 	}
@@ -62,6 +62,12 @@ func TestValidateUnixSocketPathOwnershipAndSafety(t *testing.T) {
 	}
 	if err := verifyUnixPeerUID(sockPath, -1, false, 1000); err != nil {
 		t.Fatalf("expected unsupported platform check to succeed gracefully, got %v", err)
+	}
+	if err := verifyUnixPeerUIDWithPolicy(sockPath, 0, true, 1000, true); err != nil {
+		t.Fatalf("expected root peer UID 0 to be accepted when systemOnly=true, got %v", err)
+	}
+	if err := verifyUnixPeerUIDWithPolicy(sockPath, 1000, true, 1000, true); err == nil {
+		t.Fatalf("expected non-root peer UID 1000 to be rejected when systemOnly=true")
 	}
 
 	// Symlink to socket must be rejected.

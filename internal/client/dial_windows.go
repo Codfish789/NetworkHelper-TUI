@@ -30,9 +30,10 @@ const (
 )
 
 var (
-	modKernel32   = windows.NewLazySystemDLL("kernel32.dll")
-	procReadFile  = modKernel32.NewProc("ReadFile")
-	procWriteFile = modKernel32.NewProc("WriteFile")
+	modKernel32                     = windows.NewLazySystemDLL("kernel32.dll")
+	procReadFile                    = modKernel32.NewProc("ReadFile")
+	procWriteFile                   = modKernel32.NewProc("WriteFile")
+	procGetNamedPipeServerProcessId = modKernel32.NewProc("GetNamedPipeServerProcessId")
 )
 
 func validatePipePath(pipePath string) (string, error) {
@@ -56,23 +57,118 @@ func currentProcessUserSID() (*windows.SID, error) {
 	return tu.User.Sid, nil
 }
 
-func isAllowedPipeOwnerSID(owner *windows.SID, currentUser *windows.SID) bool {
+func isSystemServicePipePath(pipePath string) bool {
+	lower := strings.ToLower(strings.TrimSpace(pipePath))
+	if !strings.HasPrefix(lower, `\\.\pipe\`) {
+		return false
+	}
+	name := lower[len(`\\.\pipe\`):]
+	return name == "networkhelper-core" ||
+		strings.HasPrefix(name, "networkhelper-core-") ||
+		strings.HasPrefix(name, "networkhelper-core.") ||
+		name == "networkhelper-service" ||
+		strings.HasPrefix(name, "networkhelper-service-")
+}
+
+func shouldRequirePrivilegedPipe(pipePath string, systemOnly bool) bool {
+	return systemOnly || (isElevatedWindowsFn() && isSystemServicePipePath(pipePath))
+}
+
+func isAllowedPipeOwnerSID(owner *windows.SID, currentUser *windows.SID, requirePrivileged bool) bool {
 	if owner == nil || !owner.IsValid() {
 		return false
 	}
-	switch owner.String() {
-	case "S-1-5-18", "S-1-5-32-544": // NT AUTHORITY\SYSTEM, BUILTIN\Administrators
+	if isAdminOrSystemSID(owner) {
 		return true
 	}
-	if currentUser != nil && currentUser.IsValid() && owner.Equals(currentUser) {
+	if requirePrivileged {
+		return false
+	}
+	return currentUser != nil && currentUser.IsValid() && owner.Equals(currentUser)
+}
+
+func isPrivilegedServerIdentity(userSID *windows.SID, groups []windows.SIDAndAttributes, elevated bool) bool {
+	if userSID != nil && userSID.IsValid() && userSID.String() == "S-1-5-18" {
 		return true
+	}
+	if !elevated {
+		return false
+	}
+	for _, g := range groups {
+		if g.Sid != nil && g.Sid.IsValid() && g.Sid.String() == "S-1-5-32-544" && g.Attributes&windows.SE_GROUP_ENABLED != 0 {
+			return true
+		}
 	}
 	return false
 }
 
-// verifyPipeServerOwner checks the kernel object owner of an opened named pipe handle to defeat
-// multi-user Windows pipe-squatting attacks before any Bearer secret is transmitted.
-func verifyPipeServerOwner(h windows.Handle, pipePath string) error {
+func isPrivilegedServerToken(tok windows.Token) (bool, error) {
+	tu, err := tok.GetTokenUser()
+	if err != nil {
+		return false, fmt.Errorf("query server token user: %w", err)
+	}
+	tg, err := tok.GetTokenGroups()
+	if err != nil {
+		return false, fmt.Errorf("query server token groups: %w", err)
+	}
+	return isPrivilegedServerIdentity(tu.User.Sid, tg.AllGroups(), tok.IsElevated()), nil
+}
+
+func getNamedPipeServerProcessID(h windows.Handle) (uint32, error) {
+	var pid uint32
+	r1, _, e1 := syscall.SyscallN(
+		procGetNamedPipeServerProcessId.Addr(),
+		uintptr(h),
+		uintptr(unsafe.Pointer(&pid)),
+	)
+	if r1 == 0 {
+		if e1 != 0 {
+			return 0, e1
+		}
+		return 0, syscall.EINVAL
+	}
+	return pid, nil
+}
+
+func verifyPipeServerProcess(h windows.Handle, pipePath string) error {
+	pid, err := getNamedPipeServerProcessID(h)
+	if err != nil {
+		return fmt.Errorf("query named pipe server process ID for %s: %w", pipePath, err)
+	}
+	procH, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			// An unprivileged or non-SeDebug caller cannot open SYSTEM/protected processes;
+			// kernel object ownership (SYSTEM/Administrators) was already verified above, whereas
+			// an unelevated same-user spoofer always allows PROCESS_QUERY_LIMITED_INFORMATION.
+			return nil
+		}
+		return fmt.Errorf("open named pipe server process %d for %s: %w", pid, pipePath, err)
+	}
+	defer windows.CloseHandle(procH)
+
+	var tok windows.Token
+	if err := windows.OpenProcessToken(procH, windows.TOKEN_QUERY, &tok); err != nil {
+		if errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+			return nil
+		}
+		return fmt.Errorf("open token for named pipe server process %d (%s): %w", pid, pipePath, err)
+	}
+	defer tok.Close()
+
+	ok, err := isPrivilegedServerToken(tok)
+	if err != nil {
+		return fmt.Errorf("verify named pipe server token for %s (pid %d): %w", pipePath, pid, err)
+	}
+	if !ok {
+		return fmt.Errorf("refusing named pipe %s served by unprivileged or non-elevated process (pid %d; expected SYSTEM or elevated Administrators)", pipePath, pid)
+	}
+	return nil
+}
+
+// verifyPipeServerOwner checks the kernel object owner (and, when privileged ownership is required,
+// the server process token) of an opened named pipe handle before any Bearer secret is transmitted.
+func verifyPipeServerOwner(h windows.Handle, pipePath string, systemOnly bool) error {
 	sd, err := windows.GetSecurityInfo(h, windows.SE_KERNEL_OBJECT, windows.OWNER_SECURITY_INFORMATION)
 	if err != nil {
 		return fmt.Errorf("query named pipe owner for %s: %w", pipePath, err)
@@ -81,17 +177,27 @@ func verifyPipeServerOwner(h windows.Handle, pipePath string) error {
 	if err != nil || owner == nil || !owner.IsValid() {
 		return fmt.Errorf("unable to determine named pipe owner for %s", pipePath)
 	}
-	curUser, err := currentProcessUserSID()
-	if err != nil {
-		return fmt.Errorf("query current process user SID: %w", err)
+	requirePrivileged := shouldRequirePrivilegedPipe(pipePath, systemOnly)
+	var curUser *windows.SID
+	if !requirePrivileged {
+		curUser, err = currentProcessUserSID()
+		if err != nil {
+			return fmt.Errorf("query current process user SID: %w", err)
+		}
 	}
-	if !isAllowedPipeOwnerSID(owner, curUser) {
+	if !isAllowedPipeOwnerSID(owner, curUser, requirePrivileged) {
+		if requirePrivileged {
+			return fmt.Errorf("refusing privileged named pipe %s owned by non-privileged principal %s (expected SYSTEM or Administrators)", pipePath, owner.String())
+		}
 		return fmt.Errorf("refusing named pipe %s owned by untrusted principal %s (expected SYSTEM, Administrators, or current user)", pipePath, owner.String())
+	}
+	if requirePrivileged {
+		return verifyPipeServerProcess(h, pipePath)
 	}
 	return nil
 }
 
-func dialIPC(ctx context.Context, pipePath string) (net.Conn, error) {
+func dialIPC(ctx context.Context, pipePath string, systemOnly bool) (net.Conn, error) {
 	cleanPath, err := validatePipePath(pipePath)
 	if err != nil {
 		return nil, err
@@ -123,7 +229,7 @@ func dialIPC(ctx context.Context, pipePath string) (net.Conn, error) {
 			0,
 		)
 		if err == nil {
-			if verr := verifyPipeServerOwner(h, cleanPath); verr != nil {
+			if verr := verifyPipeServerOwner(h, cleanPath, systemOnly); verr != nil {
 				_ = windows.CloseHandle(h)
 				return nil, verr
 			}

@@ -319,6 +319,14 @@ input, select, textarea {
   font-size: 12.5px;
 }
 
+.conflict-banner-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 .hidden { display: none !important; }
 .modal-backdrop {
   position: fixed; inset: 0; background: rgba(0,0,0,.65);

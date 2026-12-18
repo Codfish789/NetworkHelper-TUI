@@ -1,6 +1,6 @@
 (() => {
   const W = window.NH_WEBUI;
-  const { state, $, t, esc, isValidTimestamp, formatTimestamp, isValidHostsIP, isValidHostsDomain, downloadFile, asArray, fmtMs, toast, api, loadHostsRaw, applyHostsRawFeedbackDOM, handleHostsApplyOutcome, loadSnapshot, markDirtyOnInput } = W;
+  const { state, $, t, esc, isValidTimestamp, formatTimestamp, isValidHostsIP, isValidHostsDomain, downloadFile, asArray, fmtMs, toast, api, hasAnyDirtyForm, loadHostsRaw, applyHostsRawFeedbackDOM, handleHostsApplyOutcome, loadSnapshot, markDirtyOnInput } = W;
 
   function renderOverviewView(root) {
     const snapshot = state.snapshot;
@@ -81,7 +81,15 @@
     if ($("hostsRawContent")) {
       $("hostsRawContent").value = state.hostsRawDraft !== null ? state.hostsRawDraft : (rawDoc?.content || "");
     }
-    markDirtyOnInput(["hostsQuickIp", "hostsQuickDomain", "hostsRawContent"]);
+    markDirtyOnInput(["hostsQuickIp", "hostsQuickDomain"]);
+    if ($("hostsRawContent")) {
+      const markHostsRawDirty = () => {
+        state.hostsRawDirty = true;
+        state.viewFormDirty = true;
+      };
+      $("hostsRawContent").addEventListener("input", markHostsRawDirty);
+      $("hostsRawContent").addEventListener("change", markHostsRawDirty);
+    }
     const setHostsRawFeedback = (msg, levelOrErr) => {
       if (!msg) {
         applyHostsRawFeedbackDOM(null);
@@ -113,7 +121,8 @@
     $("btnHostsRawLoad").onclick = async () => {
       try {
         const doc = await loadHostsRaw();
-        state.viewFormDirty = false;
+        state.hostsRawDirty = false;
+        state.viewFormDirty = hasAnyDirtyForm();
         setHostsRawFeedback("", false);
         if ($("hostsRawContent")) $("hostsRawContent").value = doc?.content || "";
         toast(t("toast_hosts_raw_loaded"));
@@ -157,6 +166,7 @@
       if (ta) ta.value = prefix + `${ip} ${domain}${sep}`;
       if ($("hostsQuickIp")) $("hostsQuickIp").value = "";
       if ($("hostsQuickDomain")) $("hostsQuickDomain").value = "";
+      state.hostsRawDirty = true;
       state.viewFormDirty = true;
       setHostsRawFeedback(t("hosts_raw_quick_added", { ip, domain }), false);
     };

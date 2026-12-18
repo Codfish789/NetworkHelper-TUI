@@ -2069,3 +2069,246 @@ test("Logs query sequencing discards delayed full and incremental fetchLogs afte
   await Promise.all([manualFull, manualInc]);
   assert.deepEqual(Array.from(W.state.logsList, (e) => e.message), ["live-after-manual-clear"]);
 });
+
+test("resync_required clears stale logs immediately and prevents concurrent loadSnapshot from superseding replace:true hydration", async () => {
+  const logFetches = [];
+  const snapResolvers = [];
+  const { window, elements, sseListeners } = createMockEnv({
+    fetchImpl: async (url) => {
+      if (url.startsWith("/api/v1/logs")) {
+        return new Promise((resolve) => logFetches.push({ url, resolve }));
+      }
+      if (url === "/api/v1/snapshot") {
+        return new Promise((resolve) => snapResolvers.push(resolve));
+      }
+      return { ok: true, status: 200, text: async () => "{}" };
+    },
+  });
+  const W = window.NH_WEBUI;
+  const root = elements.get("viewContainer");
+  W.state.activeView = "logs";
+  W.state.logsTab = "live";
+  W.state.logsHydrated = true;
+  W.state.logsList = [
+    { seq: 1, level: "warn", component: "core", message: "stale-cleared-1" },
+    { seq: 2, level: "error", component: "core", message: "stale-cleared-2" },
+  ];
+  W.state.snapshot = {
+    configVersion: 1,
+    eventCursor: 10,
+    info: { version: "1.5.0", os: "linux", arch: "amd64", instanceId: "inst-resync" },
+    modes: { hostsOptimize: true, sniGuard: false, effectiveMode: "hosts_optimize" },
+    hosts: { path: "/etc/hosts", mode: "ip", entryCount: 0, writable: true, entries: [] },
+    logging: { level: "info", fileEnabled: false, ringCount: 2, ringCap: 2000, components: ["core"] },
+    rules: [],
+    groups: [],
+  };
+  await W.connectSSE();
+  W.renderLogsView(root);
+
+  const onResync = sseListeners.get("resync_required");
+  await onResync({ data: JSON.stringify({ instanceId: "inst-resync", type: "resync_required", seq: 40 }) });
+
+  // Stale logs must be cleared immediately and a single replace:true (limit=1000) fetch started.
+  assert.deepEqual(Array.from(W.state.logsList), [], "resync_required must clear state.logsList immediately");
+  assert.equal(logFetches.length, 1);
+  assert.ok(logFetches[0].url.includes("limit=1000"));
+  assert.equal(snapResolvers.length, 1);
+
+  // Resolve concurrent loadSnapshot FIRST while replace:true log fetch is still in flight.
+  snapResolvers[0]({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify({ ...W.state.snapshot, eventCursor: 41 }),
+  });
+  await new Promise((r) => setImmediate(r));
+
+  // loadSnapshot MUST NOT issue a competing replace:false /api/v1/logs fetch.
+  assert.equal(logFetches.length, 1, "concurrent loadSnapshot must not supersede active replace:true fetch");
+
+  // Direct non-replacing hydrateLogs must also be skipped while replace:true is in flight.
+  await W.hydrateLogs();
+  assert.equal(logFetches.length, 1);
+
+  // Now resolve the replace:true resync fetch -> fresh logs appear with no stale logs resurrected.
+  logFetches[0].resolve({
+    ok: true,
+    status: 200,
+    text: async () => JSON.stringify([{ seq: 10, level: "info", component: "core", message: "fresh-after-resync" }]),
+  });
+  await new Promise((r) => setImmediate(r));
+
+  assert.equal(W.state.logsHydrated, true);
+  assert.equal(W.state.logsReplaceReqSeq, 0);
+  assert.deepEqual(Array.from(W.state.logsList, (e) => e.message), ["fresh-after-resync"]);
+});
+
+test("Logging instant conflict banner provides Apply Selection button and preserves logLevel draft when toggling chkLogFile", async () => {
+  const patches = [];
+  const server = {
+    configVersion: 10,
+    logging: { level: "info", fileEnabled: true },
+  };
+  const { window, elements } = createMockEnv({
+    fetchImpl: async (url, init = {}) => {
+      const method = init.method || "GET";
+      if (url === "/api/v1/config" && method === "PATCH") {
+        const body = JSON.parse(init.body);
+        patches.push(body);
+        if (body.expectedVersion !== server.configVersion) {
+          return {
+            ok: false,
+            status: 409,
+            text: async () => JSON.stringify({ error: { code: "VERSION_CONFLICT", message: "stale version" } }),
+          };
+        }
+        server.configVersion++;
+        if (body.logLevel !== undefined) server.logging.level = body.logLevel;
+        if (body.logFileEnabled !== undefined) server.logging.fileEnabled = body.logFileEnabled;
+        return { ok: true, status: 200, text: async () => JSON.stringify({ version: server.configVersion }) };
+      }
+      if (url === "/api/v1/snapshot") {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            configVersion: server.configVersion,
+            eventCursor: server.configVersion,
+            info: { version: "1.5.0", os: "linux", arch: "amd64", instanceId: "inst-log-cfg" },
+            modes: { hostsOptimize: true, sniGuard: false, effectiveMode: "hosts_optimize" },
+            hosts: { path: "/etc/hosts", mode: "ip", entryCount: 0, writable: true, entries: [] },
+            logging: { level: server.logging.level, fileEnabled: server.logging.fileEnabled, ringCount: 0, ringCap: 2000, components: [] },
+            rules: [],
+            groups: [],
+          }),
+        };
+      }
+      return { ok: true, status: 200, text: async () => "[]" };
+    },
+  });
+
+  const W = window.NH_WEBUI;
+  const root = elements.get("viewContainer");
+  W.renderView = () => W.renderLogsView(root);
+  W.state.activeView = "logs";
+  W.state.logsTab = "live";
+  W.state.logsHydrated = true;
+  await W.loadSnapshot();
+
+  // Remote changes logLevel to "error" (v11) while local selects "warn" -> conflict!
+  server.logging.level = "error";
+  server.configVersion = 11;
+  elements.get("selLogLevel").value = "warn";
+  await elements.get("selLogLevel").onchange();
+
+  assert.equal(server.logging.level, "error");
+  assert.equal(elements.get("selLogLevel").value, "warn");
+  assert.equal(elements.get("logConflictBanner").classList.contains("hidden"), false);
+  assert.equal(elements.get("btnLogConflictApply").classList.contains("hidden"), false);
+
+  // Toggling chkLogFile while logLevel has an active conflict patches ONLY logFileEnabled and preserves logLevel draft & banner!
+  patches.length = 0;
+  elements.get("chkLogFile").checked = false;
+  await elements.get("chkLogFile").onchange();
+
+  assert.deepEqual(patches, [{ expectedVersion: 11, logFileEnabled: false }]);
+  assert.equal(server.logging.fileEnabled, false);
+  assert.equal(server.logging.level, "error", "toggling chkLogFile must not overwrite remote logLevel without confirmation");
+  assert.equal(elements.get("selLogLevel").value, "warn", "pending logLevel draft must be preserved across chkLogFile toggle");
+  assert.equal(elements.get("chkLogFile").checked, false);
+  assert.equal(elements.get("logConflictBanner").classList.contains("hidden"), false);
+  assert.equal(elements.get("btnLogConflictApply").classList.contains("hidden"), false);
+
+  // Clicking Apply Selection confirms the kept logLevel ("warn") using the updated version (12) and clears the conflict banner!
+  patches.length = 0;
+  await elements.get("btnLogConflictApply").onclick();
+
+  assert.deepEqual(patches, [{ expectedVersion: 12, logLevel: "warn" }]);
+  assert.equal(server.logging.level, "warn");
+  assert.equal(elements.get("logConflictBanner").classList.contains("hidden"), true);
+  assert.equal(elements.get("btnLogConflictApply").classList.contains("hidden"), true);
+});
+
+test("Dedicated hostsRawDirty flag prevents dirty state on another tab from falsely marking manual hosts editor stale", async () => {
+  let rawDigest = "d-1";
+  let rawContent = "127.0.0.1 localhost\n";
+  const { window, elements } = createMockEnv({
+    fetchImpl: async (url) => {
+      if (url === "/api/v1/hosts/raw") {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ path: "/etc/hosts", writable: true, digest: rawDigest, sizeBytes: rawContent.length, content: rawContent }),
+        };
+      }
+      if (url === "/api/v1/hosts/backups") {
+        return { ok: true, status: 200, text: async () => "[]" };
+      }
+      if (url === "/api/v1/snapshot") {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            configVersion: 1,
+            eventCursor: 1,
+            info: { version: "1.5.0", os: "linux", arch: "amd64", instanceId: "inst-dirty" },
+            modes: { hostsOptimize: true, sniGuard: false, effectiveMode: "hosts_optimize" },
+            hosts: { path: "/etc/hosts", mode: "ip", entryCount: 0, writable: true, digest: rawDigest, entries: [] },
+            proxy: { running: false, listen: "127.0.0.1:443", sniMode: "auto" },
+            scheduler: { running: false, runCount: 0, healthCount: 0 },
+            rules: [{ id: "r1", name: "R1", group: "G", enabled: true, domains: ["example.com"] }],
+            groups: [{ name: "G", total: 1, enabled: 1 }],
+            subscriptions: [{ id: "s1", name: "S1", url: "https://example.com/s.yaml", enabled: true }],
+          }),
+        };
+      }
+      return { ok: true, status: 200, text: async () => "{}" };
+    },
+  });
+
+  const W = window.NH_WEBUI;
+  const root = elements.get("viewContainer");
+  W.state.activeView = "overview";
+  await W.loadSnapshot();
+  assert.equal(W.state.hostsRawDirty, false);
+  assert.equal(W.state.hostsRawStale, false);
+
+  // Switch to Rules tab and click Edit (sets viewFormDirty=true, must NOT set hostsRawDirty).
+  W.state.activeView = "rules";
+  W.renderRulesView(root);
+  root.querySelectorAll("[data-edit-rule]")[0].onclick();
+  assert.equal(W.state.viewFormDirty, true);
+  assert.equal(W.state.hostsRawDirty, false);
+
+  // External hosts apply/restore completes while viewFormDirty=true on Rules tab -> hostsRaw reloads cleanly, NOT stale!
+  rawDigest = "d-2";
+  rawContent = "127.0.0.1 localhost # updated\n";
+  await W.handleHostsApplyOutcome({ hostsCommitted: true, success: true, entryCount: 1, flush: { status: "ok" } }, { action: "apply" });
+  assert.equal(W.state.hostsRawStale, false, "dirty state on another tab must NOT mark hostsRawStale");
+  assert.equal(W.state.hostsRaw.digest, "d-2");
+
+  // Subscriptions edit also must NOT set hostsRawDirty.
+  W.renderSubscriptionsView(root);
+  root.querySelectorAll("[data-sub-edit]")[0].onclick();
+  assert.equal(W.state.viewFormDirty, true);
+  assert.equal(W.state.hostsRawDirty, false);
+
+  // Back on Overview: editing hostsRawContent DOES set hostsRawDirty and preserves draft as stale on external apply.
+  W.state.activeView = "overview";
+  W.state.viewFormDirty = false;
+  W.renderOverviewView(root);
+  elements.get("hostsRawContent").value = "127.0.0.1 localhost # unsaved-local-edit\n";
+  elements.get("hostsRawContent").dispatchEvent("input");
+  assert.equal(W.state.hostsRawDirty, true);
+
+  rawDigest = "d-3";
+  rawContent = "127.0.0.1 localhost # external-3\n";
+  await W.handleHostsApplyOutcome({ hostsCommitted: true, success: true, entryCount: 1, flush: { status: "ok" } }, { action: "restore" });
+  assert.equal(W.state.hostsRawStale, true, "genuine unsaved manual hosts draft MUST mark hostsRawStale");
+  assert.equal(W.state.hostsRawDraft, "127.0.0.1 localhost # unsaved-local-edit\n");
+
+  // Load / Reload clears hostsRawDirty and hostsRawStale.
+  await elements.get("btnHostsRawLoad").onclick();
+  assert.equal(W.state.hostsRawDirty, false);
+  assert.equal(W.state.hostsRawStale, false);
+});

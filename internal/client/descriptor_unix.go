@@ -7,11 +7,26 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 
 	"github.com/Codfish789/NetworkHelper-TUI/internal/safefs"
 )
+
+func isElevatedWindows() bool {
+	return false
+}
+
+func systemDescriptorCandidates() []string {
+	if runtime.GOOS == "darwin" {
+		return []string{
+			`/Library/Application Support/NetworkHelper/core/core-endpoint.json`,
+			`/Library/Application Support/networkhelper-core/core-endpoint.json`,
+		}
+	}
+	return []string{`/var/lib/networkhelper-core/core-endpoint.json`}
+}
 
 func isSystemServiceDescriptorPath(absPath string) bool {
 	clean := filepath.Clean(absPath)
@@ -50,10 +65,10 @@ func verifyUnixDescriptorStat(path string, info os.FileInfo, expectDir, systemOn
 	return nil
 }
 
-func readVerifiedDescriptorBytes(path string, maxBytes int64) ([]byte, error) {
+func readVerifiedDescriptorBytes(path string, maxBytes int64) ([]byte, bool, error) {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	absPath = filepath.Clean(absPath)
 	systemOnly := isSystemServiceDescriptorPath(absPath)
@@ -61,34 +76,34 @@ func readVerifiedDescriptorBytes(path string, maxBytes int64) ([]byte, error) {
 	parentDir := filepath.Dir(absPath)
 	parentInfo, err := os.Lstat(parentDir)
 	if err != nil {
-		return nil, err
+		return nil, systemOnly, err
 	}
 	if err := verifyUnixDescriptorStat(parentDir, parentInfo, true, systemOnly); err != nil {
-		return nil, err
+		return nil, systemOnly, err
 	}
 
 	f, err := safefs.OpenRegularFileNoFollow(absPath)
 	if err != nil {
-		return nil, err
+		return nil, systemOnly, err
 	}
 	defer f.Close()
 
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, systemOnly, err
 	}
 	if err := verifyUnixDescriptorStat(absPath, info, false, systemOnly); err != nil {
-		return nil, err
+		return nil, systemOnly, err
 	}
 	if info.Size() > maxBytes {
-		return nil, fmt.Errorf("%s exceeds maximum size (%d bytes)", absPath, maxBytes)
+		return nil, systemOnly, fmt.Errorf("%s exceeds maximum size (%d bytes)", absPath, maxBytes)
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, systemOnly, err
 	}
 	if int64(len(raw)) > maxBytes {
-		return nil, fmt.Errorf("%s exceeds maximum size (%d bytes)", absPath, maxBytes)
+		return nil, systemOnly, fmt.Errorf("%s exceeds maximum size (%d bytes)", absPath, maxBytes)
 	}
-	return raw, nil
+	return raw, systemOnly, nil
 }

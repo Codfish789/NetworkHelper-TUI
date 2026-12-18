@@ -389,6 +389,53 @@ type ApplyOutcome struct {
 	AppliedAt      time.Time         `json:"appliedAt"`
 }
 
+// Failed reports whether the apply operation either did not commit hosts or did not fully succeed.
+func (o ApplyOutcome) Failed() bool {
+	return !o.HostsCommitted || !o.Success
+}
+
+// OutcomeDetails returns deduplicated, trimmed warning and error messages recorded on the outcome.
+func (o ApplyOutcome) OutcomeDetails() []string {
+	var details []string
+	containsSubstr := func(needle string) bool {
+		for _, existing := range details {
+			if strings.Contains(existing, needle) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, w := range o.Warnings {
+		if s := strings.TrimSpace(w); s != "" && !containsSubstr(s) {
+			details = append(details, s)
+		}
+	}
+	flushStatus := strings.TrimSpace(o.Flush.Status)
+	flushErr := strings.TrimSpace(o.Flush.Error)
+	if strings.EqualFold(flushStatus, "failed") || flushErr != "" {
+		if flushErr != "" {
+			if !containsSubstr(flushErr) {
+				details = append(details, "DNS flush failed: "+flushErr)
+			}
+		} else {
+			hasDNS := false
+			for _, existing := range details {
+				if strings.Contains(strings.ToLower(existing), "dns") {
+					hasDNS = true
+					break
+				}
+			}
+			if !hasDNS {
+				details = append(details, "DNS flush failed")
+			}
+		}
+	}
+	if se := strings.TrimSpace(o.StateError); se != "" && !containsSubstr(se) {
+		details = append(details, "state error: "+se)
+	}
+	return details
+}
+
 type HealthCheckItem struct {
 	Domain       string  `json:"domain"`
 	IP           string  `json:"ip"`

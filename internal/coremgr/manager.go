@@ -132,14 +132,7 @@ func DefaultDataDir() string {
 
 // DefaultSystemDataDir returns the unified system-level data directory matching Core and Desktop.
 func DefaultSystemDataDir() string {
-	switch runtime.GOOS {
-	case "windows":
-		return `C:\ProgramData\NetworkHelper\core`
-	case "darwin":
-		return "/Library/Application Support/NetworkHelper/core"
-	default:
-		return "/var/lib/networkhelper-core"
-	}
+	return defaultSystemDataDir()
 }
 
 // FindCoreBinaryForService locates networkhelper-core for privileged OS service registration.
@@ -207,6 +200,33 @@ func StartDetached(opts LaunchOptions) (int, error) {
 		err error
 	)
 	if elevated {
+		if runtime.GOOS == "windows" {
+			for _, pair := range [][2]string{
+				{"coreBinary", opts.CoreBinary},
+				{"dataDir", opts.DataDir},
+			} {
+				trimmed := strings.TrimSpace(pair[1])
+				if strings.HasPrefix(trimmed, `\\`) || strings.HasPrefix(trimmed, "//") {
+					return 0, fmt.Errorf("refusing UNC or device path for %s: %s", pair[0], pair[1])
+				}
+			}
+		}
+		opts.ControlIPC = strings.TrimSpace(opts.ControlIPC)
+		for _, pair := range [][2]string{
+			{"coreBinary", opts.CoreBinary},
+			{"dataDir", opts.DataDir},
+			{"controlListen", opts.ControlListen},
+			{"controlIPC", opts.ControlIPC},
+		} {
+			if err := ValidateServiceArg(pair[0], pair[1]); err != nil {
+				return 0, err
+			}
+		}
+		if opts.ControlIPC != "" {
+			if err := validateServiceControlIPC(opts.ControlIPC); err != nil {
+				return 0, err
+			}
+		}
 		bin, err = FindCoreBinaryForService(opts.CoreBinary)
 		if err != nil {
 			return 0, err
@@ -221,8 +241,12 @@ func StartDetached(opts LaunchOptions) (int, error) {
 		}
 	}
 	dataDir := opts.DataDir
-	if dataDir == "" {
-		dataDir = DefaultDataDir()
+	if strings.TrimSpace(dataDir) == "" {
+		if elevated {
+			dataDir = DefaultSystemDataDir()
+		} else {
+			dataDir = DefaultDataDir()
+		}
 	}
 	if elevated {
 		dataDir, err = prepareElevatedDetachedDataDir(dataDir)
@@ -244,7 +268,12 @@ func StartDetached(opts LaunchOptions) (int, error) {
 	}
 
 	logPath := filepath.Join(dataDir, "core-daemon.log")
-	logFile, err := safefs.OpenAppendRegularNoFollow(logPath, 0o600)
+	var logFile *os.File
+	if elevated {
+		logFile, err = safefs.OpenAppendElevatedRegularNoFollow(logPath, 0o600)
+	} else {
+		logFile, err = safefs.OpenAppendRegularNoFollow(logPath, 0o600)
+	}
 	if err != nil {
 		return 0, fmt.Errorf("open core log: %w", err)
 	}

@@ -98,6 +98,10 @@
       state.navAbort = new AbortController();
       const { signal } = state.navAbort;
       state.viewFormDirty = false;
+      if (!state.hostsRawStale) {
+        state.hostsRawDirty = false;
+        state.hostsRawDraft = null;
+      }
       state.formDrafts = {};
       $("navMenu").querySelectorAll(".nav-item").forEach((b) => {
         b.classList.remove("active");
@@ -110,7 +114,7 @@
       if (state.activeView === "overview") {
         await loadBackups(signal);
         const hostsDigestChanged = Boolean(state.snapshot?.hosts?.digest && state.hostsRaw?.digest !== state.snapshot.hosts.digest);
-        if (!state.hostsRawStale && (!state.hostsRaw || hostsDigestChanged)) {
+        if (!state.hostsRawStale && !state.hostsRawDirty && (!state.hostsRaw || hostsDigestChanged)) {
           try { await loadHostsRaw(signal); } catch {}
         }
       }

@@ -1631,3 +1631,182 @@ func TestIPUpdateRunAndStatusExitCodes(t *testing.T) {
 		t.Fatalf("expected stderr error message on connection error")
 	}
 }
+
+func TestApplyOutcomeAndSubscriptionSyncExitCodes(t *testing.T) {
+	var nextOutcome client.ApplyOutcome
+	var nextSubSync client.SubscriptionSyncResult
+	var nextSubSyncAll []client.SubscriptionSyncResult
+
+	mockCore := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/hosts/apply":
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(client.JobSnapshot{JobID: "apply-1", Kind: "apply", Status: "running"})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/jobs/apply-1":
+			_ = json.NewEncoder(w).Encode(client.JobSnapshot{JobID: "apply-1", Kind: "apply", Status: "completed", Report: nextOutcome})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/hosts/restore":
+			_ = json.NewEncoder(w).Encode(nextOutcome)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/hosts/restore/bk-1":
+			_ = json.NewEncoder(w).Encode(nextOutcome)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/hosts/raw":
+			_ = json.NewEncoder(w).Encode(client.HostsRawDocument{Path: "/etc/hosts", Writable: true, Digest: "d1", Content: "127.0.0.1 localhost\n"})
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v1/hosts/raw":
+			_ = json.NewEncoder(w).Encode(nextOutcome)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/subscriptions/s1/sync":
+			_ = json.NewEncoder(w).Encode(nextSubSync)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/subscriptions/sync-all":
+			_ = json.NewEncoder(w).Encode(nextSubSyncAll)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockCore.Close()
+
+	hostsFile := filepath.Join(t.TempDir(), "hosts.txt")
+	if err := os.WriteFile(hostsFile, []byte("127.0.0.1 localhost\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	outcomeCmds := []struct {
+		name string
+		args []string
+	}{
+		{"apply", []string{"apply", "--json", "--core-url", mockCore.URL}},
+		{"restore", []string{"restore", "--json", "--core-url", mockCore.URL}},
+		{"hosts-set-raw-json", []string{"hosts", "set-raw", "--file", hostsFile, "--json", "--core-url", mockCore.URL}},
+		{"hosts-add-json", []string{"hosts", "add", "104.16.0.1", "example.com", "--json", "--core-url", mockCore.URL}},
+		{"backups-restore", []string{"backups", "restore", "bk-1", "--json", "--core-url", mockCore.URL}},
+	}
+
+	// 1. Full success -> exit 0, valid JSON stdout.
+	nextOutcome = client.ApplyOutcome{Action: "apply", HostsCommitted: true, Success: true, EntryCount: 1, Flush: client.FlushResult{Status: "ok"}}
+	for _, tc := range outcomeCmds {
+		var code int
+		stdout, stderr := captureStdoutAndStderr(t, func() { code = run(tc.args) })
+		if code != 0 || strings.TrimSpace(stderr) != "" {
+			t.Fatalf("%s success: code=%d stderr=%q", tc.name, code, stderr)
+		}
+		var dec client.ApplyOutcome
+		if err := json.Unmarshal([]byte(stdout), &dec); err != nil {
+			t.Fatalf("%s success: invalid JSON stdout: %v (%q)", tc.name, err, stdout)
+		}
+	}
+
+	// 2. Uncommitted failure -> exit 1, JSON stdout preserved, details surfaced on stderr.
+	nextOutcome = client.ApplyOutcome{
+		Action:         "apply",
+		HostsCommitted: false,
+		Success:        false,
+		Warnings:       []string{"hosts permission denied"},
+		StateError:     "state skipped",
+		Flush:          client.FlushResult{Status: "failed", Error: "dns offline"},
+	}
+	for _, tc := range outcomeCmds {
+		var code int
+		stdout, stderr := captureStdoutAndStderr(t, func() { code = run(tc.args) })
+		if code != 1 {
+			t.Fatalf("%s uncommitted failure: got code=%d, want 1", tc.name, code)
+		}
+		var dec client.ApplyOutcome
+		if err := json.Unmarshal([]byte(stdout), &dec); err != nil || dec.HostsCommitted {
+			t.Fatalf("%s uncommitted failure: invalid JSON stdout: err=%v stdout=%q", tc.name, err, stdout)
+		}
+		for _, want := range []string{"hosts permission denied", "state skipped", "dns offline"} {
+			if !strings.Contains(stderr, want) {
+				t.Fatalf("%s uncommitted failure: stderr %q missing %q", tc.name, stderr, want)
+			}
+		}
+	}
+
+	// Non-JSON hosts set-raw / add must NOT claim success on stdout when HostsCommitted=false.
+	var code int
+	stdout, stderr := captureStdoutAndStderr(t, func() {
+		code = run([]string{"hosts", "set-raw", "--file", hostsFile, "--core-url", mockCore.URL})
+	})
+	if code != 1 || strings.Contains(stdout, "Saved raw hosts") || !strings.Contains(stderr, "hosts permission denied") {
+		t.Fatalf("hosts set-raw text failure: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	stdout, stderr = captureStdoutAndStderr(t, func() {
+		code = run([]string{"hosts", "add", "104.16.0.1", "example.com", "--core-url", mockCore.URL})
+	})
+	if code != 1 || strings.Contains(stdout, "Added manual hosts entry") || !strings.Contains(stderr, "hosts permission denied") {
+		t.Fatalf("hosts add text failure: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// 3. Partial failure (HostsCommitted=true, Success=false) -> exit 1, JSON stdout preserved, details on stderr.
+	nextOutcome = client.ApplyOutcome{
+		Action:         "apply",
+		HostsCommitted: true,
+		PartialSuccess: true,
+		Success:        false,
+		Warnings:       []string{"partial warning"},
+		StateError:     "state.json read-only",
+		Flush:          client.FlushResult{Status: "failed", Error: "flush timeout"},
+	}
+	for _, tc := range outcomeCmds {
+		stdout, stderr = captureStdoutAndStderr(t, func() { code = run(tc.args) })
+		if code != 1 {
+			t.Fatalf("%s partial failure: got code=%d, want 1", tc.name, code)
+		}
+		var dec client.ApplyOutcome
+		if err := json.Unmarshal([]byte(stdout), &dec); err != nil || !dec.HostsCommitted || dec.Success {
+			t.Fatalf("%s partial failure: invalid JSON stdout: err=%v stdout=%q", tc.name, err, stdout)
+		}
+		for _, want := range []string{"partial warning", "state.json read-only", "flush timeout"} {
+			if !strings.Contains(stderr, want) {
+				t.Fatalf("%s partial failure: stderr %q missing %q", tc.name, stderr, want)
+			}
+		}
+	}
+
+	// 4. sub sync and sub sync-all preserve JSON stdout and exit 1 on Error or failed nested ApplyOutcome.
+	nextSubSync = client.SubscriptionSyncResult{SubscriptionID: "s1", Error: "upstream 502"}
+	stdout, stderr = captureStdoutAndStderr(t, func() {
+		code = run([]string{"sub", "sync", "--json", "s1", "--core-url", mockCore.URL})
+	})
+	if code != 1 || !strings.Contains(stderr, "upstream 502") {
+		t.Fatalf("sub sync error: code=%d stderr=%q", code, stderr)
+	}
+	var syncDec client.SubscriptionSyncResult
+	if err := json.Unmarshal([]byte(stdout), &syncDec); err != nil || syncDec.Error != "upstream 502" {
+		t.Fatalf("sub sync error: invalid JSON stdout: err=%v stdout=%q", err, stdout)
+	}
+
+	failedApply := nextOutcome
+	nextSubSync = client.SubscriptionSyncResult{SubscriptionID: "s1", Changed: true, Applied: true, ApplyOutcome: &failedApply}
+	stdout, stderr = captureStdoutAndStderr(t, func() {
+		code = run([]string{"sub", "sync", "--apply", "--json", "s1", "--core-url", mockCore.URL})
+	})
+	if code != 1 || !strings.Contains(stderr, "flush timeout") {
+		t.Fatalf("sub sync failed apply: code=%d stderr=%q", code, stderr)
+	}
+	if err := json.Unmarshal([]byte(stdout), &syncDec); err != nil || syncDec.SubscriptionID != "s1" {
+		t.Fatalf("sub sync failed apply: invalid JSON stdout: err=%v stdout=%q", err, stdout)
+	}
+
+	nextSubSyncAll = []client.SubscriptionSyncResult{
+		{SubscriptionID: "ok-sub", Changed: false},
+		{SubscriptionID: "bad-sub", Error: "checksum mismatch"},
+		{SubscriptionID: "partial-sub", Changed: true, ApplyOutcome: &failedApply},
+	}
+	stdout, stderr = captureStdoutAndStderr(t, func() {
+		code = run([]string{"sub", "sync-all", "--apply", "--json", "--core-url", mockCore.URL})
+	})
+	if code != 1 || !strings.Contains(stderr, "checksum mismatch") || !strings.Contains(stderr, "state.json read-only") {
+		t.Fatalf("sub sync-all mixed failure: code=%d stderr=%q", code, stderr)
+	}
+	var syncAllDec []client.SubscriptionSyncResult
+	if err := json.Unmarshal([]byte(stdout), &syncAllDec); err != nil || len(syncAllDec) != 3 {
+		t.Fatalf("sub sync-all mixed failure: invalid JSON stdout: err=%v stdout=%q", err, stdout)
+	}
+
+	okApply := client.ApplyOutcome{HostsCommitted: true, Success: true}
+	nextSubSyncAll = []client.SubscriptionSyncResult{{SubscriptionID: "ok-sub", Changed: true, Applied: true, ApplyOutcome: &okApply}}
+	_, stderr = captureStdoutAndStderr(t, func() {
+		code = run([]string{"sub", "sync-all", "--apply", "--json", "--core-url", mockCore.URL})
+	})
+	if code != 0 || strings.TrimSpace(stderr) != "" {
+		t.Fatalf("sub sync-all success: code=%d stderr=%q", code, stderr)
+	}
+}

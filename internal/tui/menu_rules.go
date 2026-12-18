@@ -422,6 +422,9 @@ func (a *App) menuSubscriptions(ctx context.Context) {
 			} else {
 				fmt.Fprintf(a.out, "%s: changed=%v notModified=%v rules=%d applied=%v %s\n",
 					sanitizeTerminalText(res.SubscriptionID), res.Changed, res.NotModified, res.RuleCount, res.Applied, sanitizeTerminalText(res.Error))
+				if res.ApplyOutcome != nil && res.ApplyOutcome.Failed() {
+					a.printApplyOutcome(*res.ApplyOutcome, "")
+				}
 			}
 		case "x":
 			results, err := a.currentClient().SyncAllSubscriptions(ctx, client.SubscriptionSyncRequest{})
@@ -431,6 +434,9 @@ func (a *App) menuSubscriptions(ctx context.Context) {
 				for _, r := range results {
 					fmt.Fprintf(a.out, "  %-18s changed=%-5v rules=%-3d applied=%-5v %s\n",
 						truncate(sanitizeTerminalText(r.SubscriptionID), 18), r.Changed, r.RuleCount, r.Applied, sanitizeTerminalText(r.Error))
+					if r.ApplyOutcome != nil && r.ApplyOutcome.Failed() {
+						a.printApplyOutcome(*r.ApplyOutcome, "")
+					}
 				}
 			}
 		case "p":

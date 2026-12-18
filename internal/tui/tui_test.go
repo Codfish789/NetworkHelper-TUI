@@ -882,3 +882,43 @@ func TestPass9TUIPersistedSNIModeAndPlatformGatedRedirectMenu(t *testing.T) {
 		t.Fatalf("expected Linux 443 Redirect status & action when Supported=true (calls=%d), got:\n%s", redirectCalls, s2)
 	}
 }
+
+func TestTUIApplyOutcomeFailureAndPartialStatus(t *testing.T) {
+	var out bytes.Buffer
+	app := New(Options{Out: &out, Lang: i18n.EN})
+
+	// 1. Uncommitted failure prints error details and suppresses the success line.
+	app.printApplyOutcome(client.ApplyOutcome{
+		HostsCommitted: false,
+		Success:        false,
+		Warnings:       []string{"write blocked"},
+		Flush:          client.FlushResult{Status: "failed", Error: "dns down"},
+		StateError:     "state skipped",
+	}, "SHOULD NOT APPEAR")
+	sFail := out.String()
+	if strings.Contains(sFail, "SHOULD NOT APPEAR") {
+		t.Fatalf("expected uncommitted failure not to print success line, got:\n%s", sFail)
+	}
+	for _, want := range []string{"hosts not committed", "write blocked", "dns down", "state skipped"} {
+		if !strings.Contains(sFail, want) {
+			t.Fatalf("expected %q in uncommitted failure output, got:\n%s", want, sFail)
+		}
+	}
+
+	// 2. Partial failure prints committed line plus WARNING with details.
+	out.Reset()
+	app.printApplyOutcome(client.ApplyOutcome{
+		HostsCommitted: true,
+		PartialSuccess: true,
+		Success:        false,
+		Warnings:       []string{"partial notice"},
+		Flush:          client.FlushResult{Status: "failed", Error: "flush err"},
+		StateError:     "state read-only",
+	}, "Restored hosts cleanly (DNS flush=failed)")
+	sPart := out.String()
+	for _, want := range []string{"Restored hosts cleanly", "WARNING", "partial notice", "flush err", "state read-only"} {
+		if !strings.Contains(sPart, want) {
+			t.Fatalf("expected %q in partial failure output, got:\n%s", want, sPart)
+		}
+	}
+}

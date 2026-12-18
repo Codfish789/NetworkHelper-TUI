@@ -7,12 +7,20 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 )
 
 func isProcessElevated() bool {
 	return os.Geteuid() == 0
+}
+
+func defaultSystemDataDir() string {
+	if runtime.GOOS == "darwin" {
+		return "/Library/Application Support/NetworkHelper/core"
+	}
+	return "/var/lib/networkhelper-core"
 }
 
 func resolveSystemBinaryCandidates(name string) []string {
@@ -62,6 +70,62 @@ func unixTopDownChain(abs string) []string {
 	return out
 }
 
+func verifyUnixDirFD(fd int, path string, requireRoot bool) error {
+	var st syscall.Stat_t
+	if err := syscall.Fstat(fd, &st); err != nil {
+		return fmt.Errorf("fstat privileged service directory %s: %w", path, err)
+	}
+	if uint32(st.Mode)&syscall.S_IFMT != syscall.S_IFDIR {
+		return fmt.Errorf("expected directory in privileged service path: %s", path)
+	}
+	if uint32(st.Mode)&0o022 != 0 {
+		return fmt.Errorf("refusing group/world-writable privileged service directory %s (mode %04o)", path, uint32(st.Mode)&0o777)
+	}
+	if requireRoot && st.Uid != 0 {
+		return fmt.Errorf("refusing privileged service directory %s not owned by root (uid=%d)", path, st.Uid)
+	}
+	return nil
+}
+
+// createAndHardenUnixDir creates a new directory exclusively (never ignoring os.ErrExist),
+// opens it with O_RDONLY|O_DIRECTORY|O_NOFOLLOW, and hardens ownership/mode via Fchown/Fchmod.
+func createAndHardenUnixDir(p string, requireRoot bool) error {
+	if err := os.Mkdir(p, 0o700); err != nil {
+		return fmt.Errorf("create service dataDir %s: %w", p, err)
+	}
+	fd, err := syscall.Open(p, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return fmt.Errorf("open newly created service dataDir %s: %w", p, err)
+	}
+	defer syscall.Close(fd)
+
+	if os.Geteuid() == 0 {
+		if err := syscall.Fchown(fd, 0, 0); err != nil {
+			return fmt.Errorf("fchown service dataDir %s to root: %w", p, err)
+		}
+	}
+	if err := syscall.Fchmod(fd, 0o700); err != nil {
+		return fmt.Errorf("fchmod service dataDir %s: %w", p, err)
+	}
+	return verifyUnixDirFD(fd, p, requireRoot)
+}
+
+func verifyAndHardenExistingUnixDir(p string, requireRoot bool) error {
+	fd, err := syscall.Open(p, syscall.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return fmt.Errorf("open service dataDir %s: %w", p, err)
+	}
+	defer syscall.Close(fd)
+
+	if err := verifyUnixDirFD(fd, p, requireRoot); err != nil {
+		return err
+	}
+	if err := syscall.Fchmod(fd, 0o700); err != nil {
+		return fmt.Errorf("fchmod service dataDir %s: %w", p, err)
+	}
+	return verifyUnixDirFD(fd, p, requireRoot)
+}
+
 func verifyAndHardenUnixChildren(root string, depth int) error {
 	if depth > 16 {
 		return fmt.Errorf("service dataDir nesting exceeds safe depth limit at %s", root)
@@ -83,11 +147,18 @@ func verifyAndHardenUnixChildren(root string, depth int) error {
 			return err
 		}
 		if info.IsDir() {
-			if err := os.Chmod(child, 0o700); err != nil {
-				return fmt.Errorf("chmod %s: %w", child, err)
+			if err := verifyAndHardenExistingUnixDir(child, true); err != nil {
+				return err
 			}
 			if err := verifyAndHardenUnixChildren(child, depth+1); err != nil {
 				return err
+			}
+		} else {
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("refusing non-regular file inside privileged service dataDir: %s", child)
+			}
+			if st, ok := info.Sys().(*syscall.Stat_t); ok && uint64(st.Nlink) > 1 {
+				return fmt.Errorf("refusing hardlinked file (links=%d) inside privileged service dataDir: %s", uint64(st.Nlink), child)
 			}
 		}
 	}
@@ -234,49 +305,8 @@ func prepareElevatedDetachedDataDir(dir string) (string, error) {
 		return "", fmt.Errorf("resolve elevated dataDir %s: %w", dir, err)
 	}
 	abs = filepath.Clean(abs)
-	topDown := unixTopDownChain(abs)
-	if len(topDown) == 0 {
-		return "", fmt.Errorf("invalid elevated dataDir %s", dir)
-	}
-	firstMissing := len(topDown)
-	for i, p := range topDown {
-		info, lerr := os.Lstat(p)
-		if lerr != nil {
-			if errors.Is(lerr, os.ErrNotExist) {
-				if firstMissing == len(topDown) {
-					firstMissing = i
-				}
-				continue
-			}
-			return "", fmt.Errorf("stat elevated dataDir ancestor %s: %w", p, lerr)
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("refusing symlink in elevated dataDir path: %s", p)
-		}
-		if !info.IsDir() {
-			return "", fmt.Errorf("elevated dataDir ancestor %s is not a directory", p)
-		}
-	}
-	for i := firstMissing; i < len(topDown); i++ {
-		p := topDown[i]
-		if err := os.Mkdir(p, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-			return "", fmt.Errorf("create elevated dataDir %s: %w", p, err)
-		}
-		if os.Geteuid() == 0 {
-			if err := os.Chown(p, 0, 0); err != nil {
-				return "", fmt.Errorf("chown elevated dataDir %s: %w", p, err)
-			}
-		}
-		if err := os.Chmod(p, 0o700); err != nil {
-			return "", fmt.Errorf("chmod elevated dataDir %s: %w", p, err)
-		}
-	}
-	realPath, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		return "", fmt.Errorf("resolve canonical elevated dataDir %s: %w", abs, err)
-	}
-	if filepath.Clean(realPath) != abs {
-		return "", fmt.Errorf("refusing symlink-redirected elevated dataDir %s -> %s", abs, realPath)
+	if err := verifyAndHardenServiceDataDir(abs); err != nil {
+		return "", err
 	}
 	return abs, nil
 }
@@ -319,39 +349,16 @@ func verifyAndHardenServiceDataDir(dir string) error {
 		}
 	}
 
-	// Step 2: Create missing components top-down with 0700 and verify root ownership.
+	// Step 2: Create missing components top-down exclusively and harden via fd (O_DIRECTORY|O_NOFOLLOW).
 	for i := firstMissing; i < len(topDown); i++ {
-		p := topDown[i]
-		if err := os.Mkdir(p, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
-			return fmt.Errorf("create service dataDir %s: %w", p, err)
-		}
-		if os.Geteuid() == 0 {
-			if err := os.Chown(p, 0, 0); err != nil {
-				return fmt.Errorf("chown service dataDir %s to root: %w", p, err)
-			}
-		}
-		if err := os.Chmod(p, 0o700); err != nil {
-			return fmt.Errorf("chmod service dataDir %s: %w", p, err)
-		}
-		info, err := os.Lstat(p)
-		if err != nil {
-			return fmt.Errorf("re-stat service dataDir %s: %w", p, err)
-		}
-		if err := verifyUnixRootOwnedPath(p, info, true); err != nil {
+		if err := createAndHardenUnixDir(topDown[i], true); err != nil {
 			return err
 		}
 	}
 
-	// Step 3: Ensure leaf dataDir has strict 0700 permissions and no unsafe children/symlinks
+	// Step 3: Ensure leaf dataDir has strict 0700 permissions via fd and no unsafe children/symlinks
 	// (prevents launchd/root log-file symlink attacks such as <dataDir>/core-service.log).
-	if err := os.Chmod(abs, 0o700); err != nil {
-		return fmt.Errorf("chmod service dataDir %s: %w", abs, err)
-	}
-	leafInfo, err := os.Lstat(abs)
-	if err != nil {
-		return fmt.Errorf("re-stat service dataDir %s: %w", abs, err)
-	}
-	if err := verifyUnixRootOwnedPath(abs, leafInfo, true); err != nil {
+	if err := verifyAndHardenExistingUnixDir(abs, true); err != nil {
 		return err
 	}
 	if err := verifyAndHardenUnixChildren(abs, 0); err != nil {

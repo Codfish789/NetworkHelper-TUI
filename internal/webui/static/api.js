@@ -36,6 +36,7 @@
     webuiCfg: { ...DEFAULT_WEBUI_CFG },
     backupsList: [],
     hostsRaw: null,
+    hostsRawDirty: false,
     hostsRawStale: false,
     hostsRawDraft: null,
     hostsRawFeedback: null,
@@ -43,6 +44,7 @@
     logsList: [],
     logsHydrated: false,
     logsReqSeq: 0,
+    logsReplaceReqSeq: 0,
     logsClearSeq: 0,
     logFilterLevel: "",
     logFilterComponent: "",
@@ -315,12 +317,14 @@
 
   function invalidateLogQueries() {
     state.logsReqSeq++;
+    state.logsReplaceReqSeq = 0;
   }
 
   function handleInstanceChange(nextInstanceId, nextCursor) {
     if (nextInstanceId) state.lastInstanceId = nextInstanceId;
     state.lastEventCursor = typeof nextCursor === "number" ? nextCursor : 0;
     state.logsReqSeq++;
+    state.logsReplaceReqSeq = 0;
     state.logsList = [];
     state.logsHydrated = false;
     resetPreviewOwnership();
@@ -337,7 +341,7 @@
   }
 
   function isUserEditingForm() {
-    if (state.viewFormDirty || state.hostsRawStale || hasAnyDirtyForm()) return true;
+    if (state.viewFormDirty || state.hostsRawDirty || state.hostsRawStale || hasAnyDirtyForm()) return true;
     const active = document.activeElement;
     const root = $("viewContainer");
     if (!active || !root || !root.contains(active)) return false;
@@ -366,10 +370,12 @@
     state.snapshotReqSeq++;
     state.snapshotAppliedSeq = state.snapshotReqSeq;
     state.logsReqSeq++;
+    state.logsReplaceReqSeq = 0;
     state.backupsReqSeq++;
     state.snapshot = null;
     state.backupsList = [];
     state.hostsRaw = null;
+    state.hostsRawDirty = false;
     state.hostsRawStale = false;
     state.hostsRawDraft = null;
     state.hostsRawFeedback = null;
@@ -535,6 +541,7 @@
     const doc = await api("GET", "/api/v1/hosts/raw", undefined, { signal });
     if (doc && typeof doc === "object") {
       state.hostsRaw = doc;
+      state.hostsRawDirty = false;
       state.hostsRawStale = false;
       state.hostsRawDraft = null;
     }
@@ -638,7 +645,7 @@
       : ($("hostsRawContent")
         ? String($("hostsRawContent").value || "")
         : (state.hostsRawDraft !== null ? state.hostsRawDraft : (state.hostsRaw?.content ?? "")));
-    const hasUnsavedManualDraft = action !== "manual" && state.hostsRaw !== null && Boolean(state.viewFormDirty);
+    const hasUnsavedManualDraft = action !== "manual" && state.hostsRaw !== null && Boolean(state.hostsRawDirty);
 
     let reloadError = null;
     if (shouldReloadRaw) {
@@ -649,7 +656,8 @@
         try {
           await loadHostsRaw();
           if (action === "manual") {
-            state.viewFormDirty = false;
+            state.hostsRawDirty = false;
+            state.viewFormDirty = hasAnyDirtyForm();
           }
           if ($("hostsRawContent") && state.hostsRaw) {
             $("hostsRawContent").value = state.hostsRaw.content || "";
@@ -658,7 +666,7 @@
           reloadError = err;
           state.hostsRawStale = true;
           state.hostsRawDraft = preservedText;
-          state.viewFormDirty = true;
+          state.hostsRawDirty = true;
         }
       }
     }
@@ -728,6 +736,10 @@
     const afterSeq = typeof opts?.afterSeq === "number" && opts.afterSeq > 0
       ? opts.afterSeq
       : (typeof opts?.sinceSeq === "number" && opts.sinceSeq > 0 ? opts.sinceSeq : 0);
+    // Never let a non-replacing full hydration supersede an active replace: true resync fetch.
+    if (!replace && afterSeq === 0 && state.logsReplaceReqSeq > 0 && state.logsReplaceReqSeq === state.logsReqSeq) {
+      return state.logsList;
+    }
     const limit = typeof opts?.limit === "number" && opts.limit > 0
       ? opts.limit
       : (replace ? 1000 : 500);
@@ -738,17 +750,26 @@
     }
     const reqSeq = ++state.logsReqSeq;
     const reqEpoch = state.sessionEpoch;
-    const fetched = asArray(await api("GET", `/api/v1/logs?${params.toString()}`, undefined, { signal }));
-    if (reqEpoch !== state.sessionEpoch || reqSeq !== state.logsReqSeq) {
-      return state.logsList;
-    }
     if (replace) {
-      state.logsList = fetched.length > 1000 ? fetched.slice(fetched.length - 1000) : fetched;
-    } else {
-      state.logsList = mergeLogsEntries(fetched, state.logsList);
+      state.logsReplaceReqSeq = reqSeq;
     }
-    state.logsHydrated = true;
-    return state.logsList;
+    try {
+      const fetched = asArray(await api("GET", `/api/v1/logs?${params.toString()}`, undefined, { signal }));
+      if (reqEpoch !== state.sessionEpoch || reqSeq !== state.logsReqSeq) {
+        return state.logsList;
+      }
+      if (replace) {
+        state.logsList = fetched.length > 1000 ? fetched.slice(fetched.length - 1000) : fetched;
+      } else {
+        state.logsList = mergeLogsEntries(fetched, state.logsList);
+      }
+      state.logsHydrated = true;
+      return state.logsList;
+    } finally {
+      if (replace && state.logsReplaceReqSeq === reqSeq) {
+        state.logsReplaceReqSeq = 0;
+      }
+    }
   }
 
   async function hydrateLogs(signal, opts = {}) {
@@ -923,14 +944,14 @@
           return false;
         }
         const hostsDigestChanged = Boolean(next.hosts?.digest && state.hostsRaw?.digest !== next.hosts.digest);
-        if (!isUserEditingForm() && !state.hostsRawStale && (!state.hostsRaw || hostsDigestChanged)) {
+        if (!isUserEditingForm() && !state.hostsRawDirty && !state.hostsRawStale && (!state.hostsRaw || hostsDigestChanged)) {
           try { await loadHostsRaw(); } catch {}
         }
         if (reqEpoch !== state.sessionEpoch || reqSeq < state.snapshotAppliedSeq) {
           return false;
         }
       }
-      if (state.activeView === "logs" && state.logsTab === "live" && !state.logsHydrated) {
+      if (state.activeView === "logs" && state.logsTab === "live" && !state.logsHydrated && !state.logsReplaceReqSeq) {
         try { await hydrateLogs(); } catch {}
         if (reqEpoch !== state.sessionEpoch || reqSeq < state.snapshotAppliedSeq) {
           return false;
@@ -1004,14 +1025,16 @@
         if (env.type === "resync_required") {
           state.lastEventCursor = typeof env.seq === "number" ? env.seq : 0;
           state.logsHydrated = false;
+          // Clear stale/cleared logs immediately so concurrent non-replacing hydration cannot resurrect them.
+          state.logsList = [];
           if (state.activeView === "logs" && state.logsTab === "live") {
+            if (W.updateLogsOutput) W.updateLogsOutput();
             hydrateLogs(undefined, { replace: true }).then(() => {
               if (W.updateLogsOutput) W.updateLogsOutput();
               else if (W.renderView) W.renderView();
             }).catch(() => {});
           } else {
-            state.logsReqSeq++;
-            state.logsList = [];
+            invalidateLogQueries();
           }
           loadSnapshot(true);
           return;
@@ -1085,7 +1108,7 @@
           return;
         }
         if (env.type === "logs.cleared") {
-          state.logsReqSeq++;
+          invalidateLogQueries();
           state.logsClearSeq++;
           state.logsList = [];
           state.logsHydrated = true;

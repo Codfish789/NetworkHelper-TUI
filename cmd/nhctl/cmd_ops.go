@@ -652,6 +652,44 @@ func runSupportBundleCommand(ctx context.Context, cli *client.Client, subArgs []
 	return 0
 }
 
+func formatApplyOutcomeDetails(out client.ApplyOutcome) string {
+	raw := out.OutcomeDetails()
+	if len(raw) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(raw))
+	for _, d := range raw {
+		if s := termutil.Sanitize(d); s != "" {
+			parts = append(parts, s)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+func reportApplyOutcomeExitCode(cmdLabel string, out client.ApplyOutcome) int {
+	details := formatApplyOutcomeDetails(out)
+	if !out.HostsCommitted {
+		if details != "" {
+			fmt.Fprintf(os.Stderr, "%s failed (hosts not committed): %s\n", cmdLabel, details)
+		} else {
+			fmt.Fprintf(os.Stderr, "%s failed (hosts not committed)\n", cmdLabel)
+		}
+		return 1
+	}
+	if !out.Success {
+		if details != "" {
+			fmt.Fprintf(os.Stderr, "%s partially failed (hosts committed, post-write error): %s\n", cmdLabel, details)
+		} else {
+			fmt.Fprintf(os.Stderr, "%s partially failed (hosts committed, success=false)\n", cmdLabel)
+		}
+		return 1
+	}
+	if details != "" {
+		fmt.Fprintf(os.Stderr, "%s warning: %s\n", cmdLabel, details)
+	}
+	return 0
+}
+
 func runProbeOrApplyCommand(ctx context.Context, cli *client.Client, isApply bool, subArgs []string, asJSON bool) int {
 	cmdName := "probe"
 	defaultFresh := true
@@ -692,6 +730,16 @@ func runProbeOrApplyCommand(ctx context.Context, cli *client.Client, isApply boo
 		return 1
 	}
 	printJSON(final.Report)
+	if isApply {
+		if raw, merr := json.Marshal(final.Report); merr == nil {
+			var out client.ApplyOutcome
+			if uerr := json.Unmarshal(raw, &out); uerr == nil {
+				return reportApplyOutcomeExitCode("apply", out)
+			}
+		}
+		fmt.Fprintln(os.Stderr, "apply failed: invalid or missing apply outcome report")
+		return 1
+	}
 	return 0
 }
 
@@ -714,7 +762,7 @@ func runRestoreCommand(ctx context.Context, cli *client.Client, subArgs []string
 		return 1
 	}
 	printJSON(out)
-	return 0
+	return reportApplyOutcomeExitCode("restore", out)
 }
 
 func appendHostsRawLine(existing, ip, domain string) string {
@@ -824,10 +872,10 @@ func runHostsCommand(ctx context.Context, cli *client.Client, args []string, asJ
 		}
 		if asJSON {
 			printJSON(out)
-		} else {
+		} else if out.HostsCommitted {
 			fmt.Printf("Saved raw hosts (%d B, entries=%d, DNS flush=%s)\n", len(raw), out.EntryCount, termutil.Sanitize(out.Flush.Status))
 		}
-		return 0
+		return reportApplyOutcomeExitCode("hosts set-raw", out)
 
 	case "add":
 		if len(rest) != 2 {
@@ -865,10 +913,10 @@ func runHostsCommand(ctx context.Context, cli *client.Client, args []string, asJ
 		}
 		if asJSON {
 			printJSON(out)
-		} else {
+		} else if out.HostsCommitted {
 			fmt.Printf("Added manual hosts entry: %s %s (DNS flush=%s)\n", termutil.Sanitize(addr.String()), termutil.Sanitize(domain), termutil.Sanitize(out.Flush.Status))
 		}
-		return 0
+		return reportApplyOutcomeExitCode("hosts add", out)
 
 	default:
 		fmt.Fprintf(os.Stderr, "unknown hosts action: %s (use status|raw|set-raw|add)\n", termutil.Sanitize(action))
@@ -917,7 +965,7 @@ func runBackupsCommand(ctx context.Context, cli *client.Client, args []string, a
 			return 1
 		}
 		printJSON(out)
-		return 0
+		return reportApplyOutcomeExitCode("backups restore", out)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown backups action: %s (use list|restore)\n", termutil.Sanitize(action))
 		return 2

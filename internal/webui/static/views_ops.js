@@ -388,6 +388,8 @@
     },
     logging: {
       bannerId: "logConflictBanner",
+      bannerRowId: "logConflictRow",
+      confirmBtnId: "btnLogConflictApply",
       instant: true,
       successToastKey: "toast_log_file_updated",
       fieldKeys: {
@@ -443,17 +445,26 @@
     const spec = SETTINGS_FORMS[formId];
     if (!spec || !spec.bannerId) return;
     const el = $(spec.bannerId);
-    if (!el) return;
+    const row = spec.bannerRowId ? $(spec.bannerRowId) : null;
+    const btn = spec.confirmBtnId ? $(spec.confirmBtnId) : null;
     const msg = formatConflictMessage(formId, conflict);
     if (!msg) {
-      el.textContent = "";
-      el.className = "badge warn inline-feedback hidden";
-      if (el.classList) el.classList.add("hidden");
+      if (el) {
+        el.textContent = "";
+        if (!row) el.className = "badge warn inline-feedback hidden";
+        if (el.classList) el.classList.add("hidden");
+      }
+      if (row && row.classList) row.classList.add("hidden");
+      if (btn && btn.classList) btn.classList.add("hidden");
       return;
     }
-    el.textContent = msg;
-    el.className = "badge warn inline-feedback";
-    if (el.classList) el.classList.remove("hidden");
+    if (el) {
+      el.textContent = msg;
+      if (!row) el.className = "badge warn inline-feedback";
+      if (el.classList) el.classList.remove("hidden");
+    }
+    if (row && row.classList) row.classList.remove("hidden");
+    if (btn && btn.classList) btn.classList.remove("hidden");
   }
 
   function ensureFormDraft(formId, snap) {
@@ -561,13 +572,22 @@
     let baseValues;
     let draftValues;
 
+    const priorConflictFields = entry.conflict ? [...asArray(entry.conflict.fields)] : [];
+    const priorDraftValues = entry.draftValues ? cloneValues(entry.draftValues) : null;
+    const isPartialOverride = Boolean(spec.instant && entry.conflict && opts.overrideValues && !opts.confirmConflict);
+    const targetKeys = isPartialOverride ? Object.keys(opts.overrideValues) : null;
+
     if (spec.instant) {
       if (entry.conflict) {
         baseVersion = entry.baseVersion;
         baseValues = cloneValues(entry.baseValues);
-        draftValues = opts.overrideValues
-          ? { ...cloneValues(entry.baseValues), ...cloneValues(opts.overrideValues) }
-          : spec.readDOM();
+        if (opts.confirmConflict) {
+          draftValues = priorDraftValues ? cloneValues(priorDraftValues) : spec.readDOM();
+        } else if (opts.overrideValues) {
+          draftValues = { ...cloneValues(entry.baseValues), ...cloneValues(opts.overrideValues) };
+        } else {
+          draftValues = spec.readDOM();
+        }
       } else {
         baseVersion = state.snapshot?.configVersion;
         baseValues = spec.extractFromSnapshot(state.snapshot);
@@ -588,13 +608,54 @@
       baseValues = cloneValues(entry.baseValues);
     }
 
-    let changed = diffFields(baseValues, draftValues);
-    if (Object.keys(changed).length === 0) {
+    const withPreservedDraft = (values, newBase) => {
+      const out = cloneValues(values);
+      if (!isPartialOverride || !priorDraftValues) return out;
+      const handled = new Set(targetKeys || []);
+      for (const k of priorConflictFields) {
+        if (!handled.has(k) && Object.prototype.hasOwnProperty.call(priorDraftValues, k) && !valuesEqual(priorDraftValues[k], newBase[k])) {
+          out[k] = cloneValues(priorDraftValues[k]);
+        }
+      }
+      return out;
+    };
+
+    const finalizeResolvedState = (newVersion, newBaseValues, submittedKeys) => {
+      entry.baseValues = cloneValues(newBaseValues);
+      if (typeof newVersion === "number") {
+        entry.baseVersion = newVersion;
+      }
+      if (isPartialOverride) {
+        const handled = new Set([...(targetKeys || []), ...(submittedKeys || [])]);
+        const remainingFields = priorConflictFields.filter((k) => {
+          if (handled.has(k)) return false;
+          if (!priorDraftValues || !Object.prototype.hasOwnProperty.call(priorDraftValues, k)) return false;
+          return !valuesEqual(priorDraftValues[k], newBaseValues[k]);
+        });
+        if (remainingFields.length > 0) {
+          const preserved = withPreservedDraft(newBaseValues, newBaseValues);
+          entry.draftValues = preserved;
+          entry.dirty = true;
+          entry.conflict = { fields: remainingFields, remoteVersion: entry.baseVersion };
+          state.viewFormDirty = true;
+          if (spec.isMounted()) {
+            spec.applyToDOM(preserved);
+            renderConflictBannerDOM(formId, entry.conflict);
+          }
+          return true;
+        }
+      }
       entry.dirty = false;
       entry.draftValues = null;
       entry.conflict = null;
       state.viewFormDirty = hasAnyDirtyForm();
       renderConflictBannerDOM(formId, null);
+      return false;
+    };
+
+    let changed = diffFields(baseValues, draftValues);
+    if (Object.keys(changed).length === 0) {
+      finalizeResolvedState(baseVersion, baseValues, []);
       if (!spec.instant) {
         toast(t("toast_config_no_changes"));
       }
@@ -605,17 +666,21 @@
       try {
         const patchBody = spec.buildPatch(changed, baseVersion);
         const patchRes = await api("PATCH", "/api/v1/config", patchBody);
-        entry.baseValues = cloneValues(draftValues);
-        if (typeof patchRes?.version === "number") {
-          entry.baseVersion = patchRes.version;
+        const submittedKeys = Object.keys(changed);
+        const stillConflicted = finalizeResolvedState(patchRes?.version, draftValues, submittedKeys);
+        let okToast = opts.successToast || t(spec.successToastKey);
+        if (opts.confirmConflict && !opts.successToast && formId === "logging" && submittedKeys.length === 1 && submittedKeys[0] === "logLevel") {
+          okToast = t("toast_log_level_updated", { level: draftValues.logLevel });
         }
-        entry.dirty = false;
-        entry.draftValues = null;
-        entry.conflict = null;
-        state.viewFormDirty = hasAnyDirtyForm();
-        renderConflictBannerDOM(formId, null);
-        toast(attempt > 0 ? t("toast_config_rebased_saved") : (opts.successToast || t(spec.successToastKey)));
+        toast(attempt > 0 ? t("toast_config_rebased_saved") : okToast);
         await loadSnapshot();
+        if (stillConflicted && typeof patchRes?.version !== "number" && typeof state.snapshot?.configVersion === "number" && entry.conflict) {
+          entry.baseVersion = state.snapshot.configVersion;
+          entry.conflict = { ...entry.conflict, remoteVersion: state.snapshot.configVersion };
+          if (spec.isMounted()) {
+            renderConflictBannerDOM(formId, entry.conflict);
+          }
+        }
         return true;
       } catch (err) {
         if (!isVersionConflictError(err) || attempt >= 2) {
@@ -648,14 +713,24 @@
         }
 
         if (conflicts.length > 0) {
+          const displayMerged = withPreservedDraft(merged, currentValues);
+          const allConflicts = [...conflicts];
+          if (isPartialOverride && priorDraftValues) {
+            const handled = new Set(targetKeys || []);
+            for (const k of priorConflictFields) {
+              if (!handled.has(k) && !allConflicts.includes(k) && Object.prototype.hasOwnProperty.call(priorDraftValues, k) && !valuesEqual(priorDraftValues[k], currentValues[k])) {
+                allConflicts.push(k);
+              }
+            }
+          }
           entry.baseVersion = currentVersion;
           entry.baseValues = cloneValues(currentValues);
-          entry.draftValues = merged;
+          entry.draftValues = displayMerged;
           entry.dirty = true;
-          entry.conflict = { fields: conflicts, remoteVersion: currentVersion };
+          entry.conflict = { fields: allConflicts, remoteVersion: currentVersion };
           state.viewFormDirty = true;
           if (spec.isMounted()) {
-            spec.applyToDOM(merged);
+            spec.applyToDOM(displayMerged);
             renderConflictBannerDOM(formId, entry.conflict);
           }
           toast(formatConflictMessage(formId, entry.conflict), "warn");
@@ -663,21 +738,18 @@
         }
 
         const nextChanged = diffFields(currentValues, merged);
+        const displayMerged = withPreservedDraft(merged, currentValues);
         baseVersion = currentVersion;
         baseValues = cloneValues(currentValues);
         draftValues = merged;
         entry.baseVersion = currentVersion;
         entry.baseValues = cloneValues(currentValues);
-        entry.draftValues = merged;
+        entry.draftValues = displayMerged;
         if (spec.isMounted()) {
-          spec.applyToDOM(merged);
+          spec.applyToDOM(displayMerged);
         }
         if (Object.keys(nextChanged).length === 0) {
-          entry.dirty = false;
-          entry.draftValues = null;
-          entry.conflict = null;
-          state.viewFormDirty = hasAnyDirtyForm();
-          renderConflictBannerDOM(formId, null);
+          finalizeResolvedState(currentVersion, currentValues, Object.keys(changed));
           toast(t("toast_config_rebased_saved"));
           await loadSnapshot();
           return true;
@@ -1021,7 +1093,10 @@
     root.innerHTML = `
       <div class="card">
         ${tabsHeader}
-        <div id="logConflictBanner" class="badge warn inline-feedback ${logConflictMsg ? "" : "hidden"}">${esc(logConflictMsg)}</div>
+        <div id="logConflictRow" class="badge warn inline-feedback conflict-banner-row ${logConflictMsg ? "" : "hidden"}">
+          <span id="logConflictBanner" class="${logConflictMsg ? "" : "hidden"}">${esc(logConflictMsg)}</span>
+          <button class="btn btn-sm btn-primary ${logConflictMsg ? "" : "hidden"}" id="btnLogConflictApply" type="button">${esc(t("conflict_apply_btn"))}</button>
+        </div>
         <div class="log-controls-bar" id="logControlsBar">
           <label class="log-ctrl-field">
             <span>${esc(t("logs_level_label"))}:</span>
@@ -1062,6 +1137,14 @@
         <div class="log-box" id="logBoxOutput">${logsHtml}</div>
       </div>`;
 
+    if ($("logConflictBanner")) {
+      $("logConflictBanner").textContent = logConflictMsg;
+    }
+    if ($("btnLogConflictApply")) {
+      $("btnLogConflictApply").onclick = async () => {
+        await saveSettingsForm("logging", { confirmConflict: true });
+      };
+    }
     $("tabLiveLogs").onclick = async () => {
       state.logsTab = "live";
       try { await hydrateLogs(); } catch {}

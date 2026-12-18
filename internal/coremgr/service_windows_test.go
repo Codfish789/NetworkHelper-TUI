@@ -450,11 +450,10 @@ func TestHardeningWindowsDataDirSquattingExclusiveHandlesShortPathIPCAndElevated
 		_ = windows.SetNamedSecurityInfo(nonEmptyDir, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, tu.User.Sid, nil, nil, nil)
 		_ = windows.SetNamedSecurityInfo(childFile, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, tu.User.Sid, nil, nil, nil)
 
-		if _, err := inspectPreExistingWindowsDir(nonEmptyDir); err == nil || !errors.Is(err, errRefusedWindowsObject) {
+		if err := inspectPreExistingWindowsDir(nonEmptyDir); err == nil || !errors.Is(err, errRefusedWindowsObject) {
 			t.Fatalf("expected non-privileged non-empty directory to be refused with errRefusedWindowsObject, got: %v", err)
 		}
-		exclMap := map[string]bool{}
-		if err := inspectPreExistingWindowsTree(nonEmptyDir, exclMap, 0); err == nil || !errors.Is(err, errRefusedWindowsObject) {
+		if err := inspectPreExistingWindowsTree(nonEmptyDir, 0); err == nil || !errors.Is(err, errRefusedWindowsObject) {
 			t.Fatalf("expected non-privileged pre-existing file inside tree to be refused with errRefusedWindowsObject, got: %v", err)
 		}
 
@@ -464,14 +463,14 @@ func TestHardeningWindowsDataDirSquattingExclusiveHandlesShortPathIPCAndElevated
 		}
 		_ = windows.SetNamedSecurityInfo(emptyDir, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, tu.User.Sid, nil, nil, nil)
 
-		// While another handle is open on emptyDir, exclusive reclaim MUST fail closed.
+		// Even an empty non-privileged directory with a WRITE_DAC-only handle MUST be refused.
 		dirPtr, err := windows.UTF16PtrFromString(emptyDir)
 		if err != nil {
 			t.Fatal(err)
 		}
 		heldDirH, err := windows.CreateFile(
 			dirPtr,
-			windows.FILE_LIST_DIRECTORY,
+			windows.WRITE_DAC,
 			windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 			nil,
 			windows.OPEN_EXISTING,
@@ -479,18 +478,23 @@ func TestHardeningWindowsDataDirSquattingExclusiveHandlesShortPathIPCAndElevated
 			0,
 		)
 		if err != nil {
-			t.Fatalf("open held dir handle: %v", err)
+			t.Fatalf("open held WRITE_DAC dir handle: %v", err)
 		}
-		if _, err := inspectPreExistingWindowsDir(emptyDir); err == nil || !errors.Is(err, errRefusedWindowsObject) {
+		if err := inspectPreExistingWindowsDir(emptyDir); err == nil || !errors.Is(err, errRefusedWindowsObject) {
 			_ = windows.CloseHandle(heldDirH)
-			t.Fatalf("expected empty non-privileged dir with held handle to fail closed, got: %v", err)
+			t.Fatalf("expected empty non-privileged dir with WRITE_DAC handle to fail closed, got: %v", err)
 		}
 		_ = windows.CloseHandle(heldDirH)
 
-		// Once handle is closed, empty non-privileged dir is eligible for exclusive reclaim.
-		needsExcl, err := inspectPreExistingWindowsDir(emptyDir)
-		if err != nil || !needsExcl {
-			t.Fatalf("expected closed empty non-privileged dir to report needsExclusiveReclaim=true, got (%v, %v)", needsExcl, err)
+		// Even after all handles are closed, an empty non-privileged directory MUST NEVER be reclaimed in place.
+		if err := inspectPreExistingWindowsDir(emptyDir); err == nil || !errors.Is(err, errRefusedWindowsObject) {
+			t.Fatalf("expected closed empty non-privileged dir to be rejected with errRefusedWindowsObject, got: %v", err)
+		}
+		if h, err := openAndInspectPreExistingWindowsDir(emptyDir); err == nil || !errors.Is(err, errRefusedWindowsObject) {
+			if err == nil {
+				_ = windows.CloseHandle(h)
+			}
+			t.Fatalf("expected openAndInspectPreExistingWindowsDir to reject empty non-privileged dir, got: %v", err)
 		}
 	}
 
@@ -611,5 +615,141 @@ func TestHardeningWindowsDataDirSquattingExclusiveHandlesShortPathIPCAndElevated
 		}
 	} else {
 		t.Logf("skipping elevated junction subtest: %v (%s)", err, string(out))
+	}
+}
+
+func TestWindowsPathNormalizationSubstVolumeRootUnknownACEAndElevatedStart(t *testing.T) {
+	// 1. Trailing dot, trailing space, leading/trailing whitespace, and NTFS ADS colons MUST be rejected.
+	for _, bad := range []string{
+		`C:\ProgramData.`,
+		`C:\PerfLogs.`,
+		`C:\PerfLogs...`,
+		`C:\Users `,
+		`C:\Users \NetworkHelper`,
+		`C:\ProgramData.\NetworkHelper\core`,
+		`C:\ProgramData\NetworkHelper\core:stream`,
+		`C:\ProgramData\NetworkHelper\core::$DATA`,
+		` C:\ProgramData\NetworkHelper\core`,
+	} {
+		if _, err := verifyWindowsFixedLocalPath(bad); err == nil {
+			t.Errorf("expected verifyWindowsFixedLocalPath(%q) to reject trailing dot/space/ADS", bad)
+		}
+		if err := validateWindowsServiceDataDirPath(bad); err == nil {
+			t.Errorf("expected validateWindowsServiceDataDirPath(%q) to reject trailing dot/space/ADS", bad)
+		}
+	}
+	for _, good := range []string{
+		`C:\ProgramData\NetworkHelper\core`,
+		`C:\Program Files (x86)\NetworkHelper\core`,
+		`C:\NetworkHelper\v1.2\core`,
+	} {
+		if err := validateWindowsPathSegments(good); err != nil {
+			t.Errorf("expected validateWindowsPathSegments(%q) to pass, got: %v", good, err)
+		}
+	}
+
+	// 2. QueryDosDevice target classification rejects subst (\??\...) and non-device targets.
+	for _, badTarget := range []string{
+		"",
+		`\??\C:\Users\Public\fake`,
+		`\??\UNC\server\share`,
+		`\Global??\C:\fake`,
+		`C:\local`,
+	} {
+		if err := validateWindowsDriveDeviceTarget("X:", badTarget); err == nil {
+			t.Errorf("expected validateWindowsDriveDeviceTarget(%q) to fail", badTarget)
+		}
+	}
+	for _, goodTarget := range []string{
+		`\Device\HarddiskVolume3`,
+		`\device\harddiskvolume1`,
+		`\Device\Volume{01234567-89ab-cdef-0123-456789abcdef}`,
+	} {
+		if err := validateWindowsDriveDeviceTarget("C:", goodTarget); err != nil {
+			t.Errorf("expected validateWindowsDriveDeviceTarget(%q) to pass, got: %v", goodTarget, err)
+		}
+	}
+
+	// Stock system drive root passes shared-root ancestor verification; real drive maps to \Device\...
+	sysDrive := strings.TrimSpace(os.Getenv("SystemDrive"))
+	if len(sysDrive) != 2 || sysDrive[1] != ':' {
+		sysDrive = "C:"
+	}
+	target, err := queryWindowsDriveDeviceTarget(sysDrive)
+	if err != nil {
+		t.Fatalf("queryWindowsDriveDeviceTarget(%s): %v", sysDrive, err)
+	}
+	if err := validateWindowsDriveDeviceTarget(sysDrive, target); err != nil {
+		t.Fatalf("expected system drive %s target %q to pass, got: %v", sysDrive, target, err)
+	}
+	if err := verifyWindowsSharedRootAncestor(sysDrive + `\`); err != nil {
+		t.Fatalf("expected stock system drive root %s\\ to pass shared-root ancestor check, got: %v", sysDrive, err)
+	}
+
+	// Permissive directory/root ACL granting Authenticated Users Modify (includes DELETE) fails shared-root check.
+	permSD, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1301bf;;;AU)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	permDACL, _, err := permSD.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inspectWindowsDACLWithMask(`D:\`, permDACL, dangerousSharedRootMask); err == nil {
+		t.Fatalf("expected permissive Authenticated Users Modify root ACL to fail shared-root check")
+	}
+
+	// 3. inspectWindowsDACLWithMask fails closed on unknown ACE types and truncated compound ACEs,
+	//    while permitting known Deny ACEs alongside privileged allow ACEs.
+	unknownACE := make([]byte, 12)
+	unknownACE[0] = 0x7f
+	binary.LittleEndian.PutUint16(unknownACE[2:4], uint16(len(unknownACE)))
+	unknownACL := buildSyntheticACL(t, unknownACE)
+	if err := inspectWindowsDACL(`C:\test`, (*windows.ACL)(unsafe.Pointer(&unknownACL[0]))); err == nil {
+		t.Fatalf("expected unknown ACE type 0x7f to fail closed")
+	}
+
+	truncCompound := make([]byte, 6)
+	truncCompound[0] = aceTypeAccessAllowedCompound
+	binary.LittleEndian.PutUint16(truncCompound[2:4], uint16(len(truncCompound)))
+	truncACL := buildSyntheticACL(t, truncCompound)
+	if err := inspectWindowsDACL(`C:\test`, (*windows.ACL)(unsafe.Pointer(&truncACL[0]))); err == nil {
+		t.Fatalf("expected truncated compound allow ACE to fail closed")
+	}
+
+	denySD, err := windows.SecurityDescriptorFromString("D:P(D;;GW;;;WD)(A;;FA;;;SY)(A;;FA;;;BA)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	denyDACL, _, err := denySD.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := inspectWindowsDACL(`C:\test`, denyDACL); err != nil {
+		t.Fatalf("expected known Deny ACE + privileged allow ACEs to pass, got: %v", err)
+	}
+
+	// 4. Elevated StartDetached rejects unsafe ControlIPC and user-writable dataDir.
+	origElev := isProcessElevatedFn
+	defer func() { isProcessElevatedFn = origElev }()
+	isProcessElevatedFn = func() bool { return true }
+
+	for _, badIPC := range []string{`C:\pipes\bad`, `\\.\pipe\a\b`, `\\.\pipe\..`, `\\.\pipe\bad%env`} {
+		if _, err := StartDetached(LaunchOptions{ControlIPC: badIPC}); err == nil {
+			t.Errorf("expected elevated StartDetached to reject ControlIPC %q", badIPC)
+		}
+	}
+	tmp := t.TempDir()
+	if lp, lerr := windowsGetLongPathName(tmp); lerr == nil && strings.TrimSpace(lp) != "" {
+		tmp = lp
+	}
+	if _, err := prepareElevatedDetachedDataDir(filepath.Join(tmp, "elev-sub")); err == nil {
+		t.Fatalf("expected prepareElevatedDetachedDataDir to reject user-writable temp directory")
+	}
+
+	// 5. DefaultSystemDataDir resolves dynamically via windowsProgramDataDir.
+	wantDefault := filepath.Join(windowsProgramDataDir(), "NetworkHelper", "core")
+	if got := DefaultSystemDataDir(); !strings.EqualFold(got, wantDefault) {
+		t.Fatalf("DefaultSystemDataDir() = %q, want %q", got, wantDefault)
 	}
 }

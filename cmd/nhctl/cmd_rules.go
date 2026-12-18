@@ -399,6 +399,14 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 			return 1
 		}
 		printJSON(res)
+		if reason := subscriptionSyncFailureReason(res); reason != "" {
+			id := strings.TrimSpace(res.SubscriptionID)
+			if id == "" {
+				id = fs.Arg(0)
+			}
+			fmt.Fprintf(os.Stderr, "sub sync failed (%s): %s\n", termutil.Sanitize(id), reason)
+			return 1
+		}
 		return 0
 
 	case "sync-all":
@@ -418,10 +426,39 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 			return 1
 		}
 		printJSON(res)
+		failed := false
+		for _, item := range res {
+			if reason := subscriptionSyncFailureReason(item); reason != "" {
+				failed = true
+				fmt.Fprintf(os.Stderr, "sub sync-all failed (%s): %s\n", termutil.Sanitize(item.SubscriptionID), reason)
+			}
+		}
+		if failed {
+			return 1
+		}
 		return 0
 
 	default:
 		fmt.Fprintf(os.Stderr, "unknown sub action: %s (use list|add|preview|rm|sync|sync-all)\n", termutil.Sanitize(action))
 		return 2
 	}
+}
+
+func subscriptionSyncFailureReason(res client.SubscriptionSyncResult) string {
+	var parts []string
+	if errMsg := strings.TrimSpace(res.Error); errMsg != "" {
+		parts = append(parts, termutil.Sanitize(errMsg))
+	}
+	if res.ApplyOutcome != nil && res.ApplyOutcome.Failed() {
+		label := "apply partially failed (hosts committed)"
+		if !res.ApplyOutcome.HostsCommitted {
+			label = "apply failed (hosts not committed)"
+		}
+		if details := formatApplyOutcomeDetails(*res.ApplyOutcome); details != "" {
+			parts = append(parts, label+": "+details)
+		} else {
+			parts = append(parts, label)
+		}
+	}
+	return strings.Join(parts, "; ")
 }

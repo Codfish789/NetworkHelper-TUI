@@ -5,6 +5,7 @@ package safefs
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -99,5 +100,37 @@ func TestUnixCheckAndReadPrivateFile(t *testing.T) {
 	}
 	if err := CheckPrivateFile(linkPath); err == nil {
 		t.Fatalf("expected symlink to be rejected by CheckPrivateFile")
+	}
+
+	// OpenAppendRegularNoFollow rejects hardlinks (Nlink > 1).
+	logOrig := filepath.Join(dir, "daemon.log")
+	if err := os.WriteFile(logOrig, []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	logLink := filepath.Join(dir, "daemon-hardlink.log")
+	if err := os.Link(logOrig, logLink); err != nil {
+		t.Fatalf("os.Link: %v", err)
+	}
+	if f, err := OpenAppendRegularNoFollow(logLink, 0o600); err == nil {
+		_ = f.Close()
+		t.Fatalf("expected OpenAppendRegularNoFollow to reject hardlinked file")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "hardlink") {
+		t.Fatalf("expected hardlink error, got: %v", err)
+	}
+	_ = os.Remove(logLink)
+
+	// OpenAppendElevatedRegularNoFollow rejects non-root owner or group/other-readable mode.
+	if os.Geteuid() != 0 {
+		if f, err := OpenAppendElevatedRegularNoFollow(logOrig, 0o600); err == nil {
+			_ = f.Close()
+			t.Fatalf("expected OpenAppendElevatedRegularNoFollow to reject non-root file")
+		}
+	}
+	if err := os.Chmod(logOrig, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := OpenAppendElevatedRegularNoFollow(logOrig, 0o600); err == nil {
+		_ = f.Close()
+		t.Fatalf("expected OpenAppendElevatedRegularNoFollow to reject mode 0644 file")
 	}
 }

@@ -1,6 +1,7 @@
 package client
 
 import (
+	"strings"
 	"sync"
 	"time"
 )
@@ -8,15 +9,16 @@ import (
 // Provider dynamically tracks NetworkHelper-Core endpoint changes (such as Core restarts
 // or rotated Bearer secrets) while reusing idle transports between refreshes.
 type Provider struct {
-	mu           sync.Mutex
-	baseCfg      Config
-	pinned       bool
-	cur          *Client
-	lastDesc     EndpointDescriptor
-	lastChecked  time.Time
-	minCheckStep time.Duration
-	checking     bool
-	closed       bool
+	mu             sync.Mutex
+	baseCfg        Config
+	pinned         bool
+	cur            *Client
+	lastDesc       EndpointDescriptor
+	lastSystemOnly bool
+	lastChecked    time.Time
+	minCheckStep   time.Duration
+	checking       bool
+	closed         bool
 }
 
 // NewProvider creates a dynamic Client provider rooted at baseCfg.
@@ -28,9 +30,10 @@ func NewProvider(baseCfg Config) *Provider {
 		minCheckStep: 1500 * time.Millisecond,
 	}
 	if !pinned {
-		if desc, ok := Discover(baseCfg.DataDir); ok {
+		if desc, sysOnly, ok := discoverWithMeta(baseCfg.DataDir); ok {
 			p.lastDesc = desc
-			p.cur = newFromBaseAndDesc(baseCfg, desc)
+			p.lastSystemOnly = sysOnly
+			p.cur = newFromBaseAndDesc(baseCfg, desc, sysOnly)
 			p.lastChecked = time.Now()
 			return p
 		}
@@ -40,14 +43,15 @@ func NewProvider(baseCfg Config) *Provider {
 	return p
 }
 
-func newFromBaseAndDesc(base Config, desc EndpointDescriptor) *Client {
+func newFromBaseAndDesc(base Config, desc EndpointDescriptor, systemOnly bool) *Client {
+	explicitSecret := strings.TrimSpace(base.Secret) != ""
 	cfg := base
 	cfg.HTTPURL = desc.HTTPURL
 	cfg.IPCPath = desc.IPCPath
 	if cfg.Secret == "" {
 		cfg.Secret = desc.Secret
 	}
-	return newWithDescriptor(cfg, desc, true)
+	return newWithDescriptorPolicy(cfg, desc, true, systemOnly, explicitSecret)
 }
 
 // Current returns the active Client, seamlessly refreshing outside the mutex if Core rotated
@@ -73,19 +77,21 @@ func (p *Provider) Current() *Client {
 	p.lastChecked = now
 	baseCfg := p.baseCfg
 	prevDesc := p.lastDesc
+	prevSystemOnly := p.lastSystemOnly
 	cur := p.cur
 	p.mu.Unlock()
 
 	var next *Client
-	desc, ok := Discover(baseCfg.DataDir)
+	desc, sysOnly, ok := discoverWithMeta(baseCfg.DataDir)
 	if ok && (desc.HTTPURL != prevDesc.HTTPURL ||
 		desc.IPCPath != prevDesc.IPCPath ||
 		desc.Secret != prevDesc.Secret ||
 		desc.SecretConfigured != prevDesc.SecretConfigured ||
 		desc.SecretSource != prevDesc.SecretSource ||
 		desc.SecretFile != prevDesc.SecretFile ||
-		desc.InstanceID != prevDesc.InstanceID) {
-		next = newFromBaseAndDesc(baseCfg, desc)
+		desc.InstanceID != prevDesc.InstanceID ||
+		sysOnly != prevSystemOnly) {
+		next = newFromBaseAndDesc(baseCfg, desc, sysOnly)
 	}
 
 	var old *Client
@@ -104,6 +110,7 @@ func (p *Provider) Current() *Client {
 		}
 		old = p.cur
 		p.lastDesc = desc
+		p.lastSystemOnly = sysOnly
 		p.cur = next
 		cur = next
 	} else {
@@ -132,12 +139,13 @@ func (p *Provider) Refresh() *Client {
 	baseCfg := p.baseCfg
 	p.mu.Unlock()
 
-	desc, ok := Discover(baseCfg.DataDir)
+	desc, sysOnly, ok := discoverWithMeta(baseCfg.DataDir)
 	var next *Client
 	if ok {
-		next = newFromBaseAndDesc(baseCfg, desc)
+		next = newFromBaseAndDesc(baseCfg, desc, sysOnly)
 	} else {
 		desc = EndpointDescriptor{}
+		sysOnly = false
 		next = New(baseCfg)
 	}
 
@@ -152,6 +160,7 @@ func (p *Provider) Refresh() *Client {
 	}
 	old := p.cur
 	p.lastDesc = desc
+	p.lastSystemOnly = sysOnly
 	p.cur = next
 	p.lastChecked = time.Now()
 	p.mu.Unlock()

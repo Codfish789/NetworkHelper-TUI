@@ -11,9 +11,13 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -94,23 +98,151 @@ func TestIsAllowedPipeOwnerSID(t *testing.T) {
 	usersSID, _ := windows.StringToSid("S-1-5-32-545")
 	everyoneSID, _ := windows.StringToSid("S-1-1-0")
 
-	if !isAllowedPipeOwnerSID(sysSID, curUser) {
+	if !isAllowedPipeOwnerSID(sysSID, curUser, false) {
 		t.Fatalf("expected SYSTEM SID to be allowed")
 	}
-	if !isAllowedPipeOwnerSID(adminSID, curUser) {
+	if !isAllowedPipeOwnerSID(adminSID, curUser, false) {
 		t.Fatalf("expected Administrators SID to be allowed")
 	}
-	if !isAllowedPipeOwnerSID(curUser, curUser) {
-		t.Fatalf("expected current user SID to be allowed")
+	if !isAllowedPipeOwnerSID(curUser, curUser, false) {
+		t.Fatalf("expected current user SID to be allowed when requirePrivileged=false")
 	}
-	if isAllowedPipeOwnerSID(usersSID, curUser) {
+	if isAllowedPipeOwnerSID(usersSID, curUser, false) {
 		t.Fatalf("expected BUILTIN\\Users SID to be rejected")
 	}
-	if isAllowedPipeOwnerSID(everyoneSID, curUser) {
+	if isAllowedPipeOwnerSID(everyoneSID, curUser, false) {
 		t.Fatalf("expected Everyone SID to be rejected")
 	}
-	if isAllowedPipeOwnerSID(nil, curUser) {
+	if isAllowedPipeOwnerSID(nil, curUser, false) {
 		t.Fatalf("expected nil SID to be rejected")
+	}
+
+	// Privileged / systemOnly mode: SYSTEM and Administrators ONLY; personal user SID MUST be rejected.
+	if !isAllowedPipeOwnerSID(sysSID, curUser, true) {
+		t.Fatalf("expected SYSTEM SID to be allowed when requirePrivileged=true")
+	}
+	if !isAllowedPipeOwnerSID(adminSID, curUser, true) {
+		t.Fatalf("expected Administrators SID to be allowed when requirePrivileged=true")
+	}
+	if !isAdminOrSystemSID(curUser) && isAllowedPipeOwnerSID(curUser, curUser, true) {
+		t.Fatalf("expected personal current user SID to be rejected when requirePrivileged=true")
+	}
+	if isAllowedPipeOwnerSID(usersSID, curUser, true) || isAllowedPipeOwnerSID(nil, curUser, true) {
+		t.Fatalf("expected non-privileged/nil SID to be rejected when requirePrivileged=true")
+	}
+
+	// Privileged pipe policy across systemOnly and elevated modes.
+	origElev := isElevatedWindowsFn
+	defer func() { isElevatedWindowsFn = origElev }()
+
+	isElevatedWindowsFn = func() bool { return false }
+	if !shouldRequirePrivilegedPipe(`\\.\pipe\custom`, true) {
+		t.Fatalf("expected systemOnly=true to require privileged pipe even when unelevated")
+	}
+	if shouldRequirePrivilegedPipe(`\\.\pipe\networkhelper-core`, false) {
+		t.Fatalf("expected unelevated non-systemOnly pipe to allow current user")
+	}
+
+	isElevatedWindowsFn = func() bool { return true }
+	if !shouldRequirePrivilegedPipe(`\\.\pipe\networkhelper-core`, false) {
+		t.Fatalf("expected elevated system service pipe to require privileged owner")
+	}
+	if !shouldRequirePrivilegedPipe(`\\.\pipe\NETWORKHELPER-CORE`, false) {
+		t.Fatalf("expected case-insensitive elevated system service pipe to require privileged owner")
+	}
+	if !shouldRequirePrivilegedPipe(`\\.\pipe\networkhelper-service`, false) {
+		t.Fatalf("expected elevated networkhelper-service pipe to require privileged owner")
+	}
+	if shouldRequirePrivilegedPipe(`\\.\pipe\nh-tui-test-1234`, false) {
+		t.Fatalf("expected non-system test pipe with systemOnly=false not to require privileged owner")
+	}
+
+	// Server process token identity checks (SYSTEM or elevated enabled Administrators only).
+	if !isPrivilegedServerIdentity(sysSID, nil, false) {
+		t.Fatalf("expected SYSTEM token user to be accepted")
+	}
+	if !isPrivilegedServerIdentity(curUser, []windows.SIDAndAttributes{{Sid: adminSID, Attributes: windows.SE_GROUP_ENABLED}}, true) {
+		t.Fatalf("expected elevated Administrators member to be accepted")
+	}
+	if isPrivilegedServerIdentity(curUser, []windows.SIDAndAttributes{{Sid: adminSID, Attributes: windows.SE_GROUP_USE_FOR_DENY_ONLY}}, false) {
+		t.Fatalf("expected unelevated UAC split-token user (deny-only BA) to be rejected")
+	}
+	if isPrivilegedServerIdentity(curUser, []windows.SIDAndAttributes{{Sid: adminSID, Attributes: windows.SE_GROUP_ENABLED}}, false) {
+		t.Fatalf("expected non-elevated token to be rejected")
+	}
+	if isPrivilegedServerIdentity(curUser, []windows.SIDAndAttributes{{Sid: usersSID, Attributes: windows.SE_GROUP_ENABLED}}, true) {
+		t.Fatalf("expected elevated token without enabled Administrators SID to be rejected")
+	}
+
+	// Elevated discovery ordering: ProgramData precedes %APPDATA% when elevated, and follows when unelevated.
+	t.Setenv("NETWORKHELPER_DATA_DIR", "")
+	wantSys := strings.ToLower(filepath.Join(windowsProgramDataDir(), "NetworkHelper", "core", "core-endpoint.json"))
+	userCfg, uerr := os.UserConfigDir()
+	if uerr == nil && strings.TrimSpace(userCfg) != "" {
+		wantUser := strings.ToLower(filepath.Join(userCfg, "networkhelper-core", "core-endpoint.json"))
+		idxOf := func(list []string, target string) int {
+			for i, item := range list {
+				if strings.EqualFold(item, target) {
+					return i
+				}
+			}
+			return -1
+		}
+		isElevatedWindowsFn = func() bool { return true }
+		elevCands := discoveryCandidates("")
+		sysIdx, userIdx := idxOf(elevCands, wantSys), idxOf(elevCands, wantUser)
+		if sysIdx < 0 || userIdx < 0 || sysIdx >= userIdx {
+			t.Fatalf("expected ProgramData (%d) before UserConfigDir (%d) when elevated; got %v", sysIdx, userIdx, elevCands)
+		}
+
+		isElevatedWindowsFn = func() bool { return false }
+		stdCands := discoveryCandidates("")
+		sysIdx, userIdx = idxOf(stdCands, wantSys), idxOf(stdCands, wantUser)
+		if sysIdx < 0 || userIdx < 0 || userIdx >= sysIdx {
+			t.Fatalf("expected UserConfigDir (%d) before ProgramData (%d) when unelevated; got %v", userIdx, sysIdx, stdCands)
+		}
+	}
+
+	// Never auto-send an explicit secret to a non-system auto-discovered descriptor while elevated (HTTP or IPC).
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	isElevatedWindowsFn = func() bool { return true }
+	nonSysHTTP := newWithDescriptorPolicy(
+		Config{HTTPURL: srv.URL, Secret: "explicit-admin-secret-0123456789"},
+		EndpointDescriptor{HTTPURL: srv.URL},
+		true, false, true,
+	)
+	defer nonSysHTTP.Close()
+	if nonSysHTTP.Err() == nil {
+		t.Fatalf("expected elevated client with explicit secret + non-system discovered HTTP endpoint to fail closed")
+	}
+	if _, err := nonSysHTTP.Snapshot(context.Background()); err == nil || hits.Load() != 0 {
+		t.Fatalf("expected zero HTTP requests and error for non-system discovered endpoint, err=%v hits=%d", err, hits.Load())
+	}
+
+	nonSysIPC := newWithDescriptorPolicy(
+		Config{IPCPath: `\\.\pipe\attacker-pipe`, Secret: "explicit-admin-secret-0123456789"},
+		EndpointDescriptor{IPCPath: `\\.\pipe\attacker-pipe`},
+		true, false, true,
+	)
+	defer nonSysIPC.Close()
+	if nonSysIPC.Err() == nil {
+		t.Fatalf("expected elevated client with explicit secret + non-system discovered IPC endpoint to fail closed")
+	}
+
+	sysIPC := newWithDescriptorPolicy(
+		Config{IPCPath: `\\.\pipe\networkhelper-core`, Secret: "explicit-admin-secret-0123456789"},
+		EndpointDescriptor{IPCPath: `\\.\pipe\networkhelper-core`},
+		true, true, true,
+	)
+	defer sysIPC.Close()
+	if sysIPC.Err() != nil || !sysIPC.systemOnly {
+		t.Fatalf("expected elevated client with explicit secret + systemOnly discovered IPC endpoint to be allowed, err=%v systemOnly=%v", sysIPC.Err(), sysIPC.systemOnly)
 	}
 }
 
@@ -154,7 +286,7 @@ func TestWinPipeRealLargeWriteAndEOF(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, err := dialIPC(ctx, pipePath)
+	conn, err := dialIPC(ctx, pipePath, false)
 	if err != nil {
 		t.Fatalf("dialIPC(%s): %v", pipePath, err)
 	}
@@ -223,7 +355,7 @@ func TestWinPipeRealDeadlineAndConcurrentCloseRace(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	conn, err := dialIPC(ctx, pipePath)
+	conn, err := dialIPC(ctx, pipePath, false)
 	if err != nil {
 		t.Fatalf("dialIPC: %v", err)
 	}
@@ -436,7 +568,7 @@ func TestWinPipeCloseReturnsNetErrClosedAndWriteBrokenPipeReturnsErrClosedPipe(t
 		}()
 
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		conn, err := dialIPC(ctx, pipePath)
+		conn, err := dialIPC(ctx, pipePath, false)
 		cancel()
 		if err != nil {
 			t.Fatalf("iter %d dialIPC: %v", iter, err)
@@ -477,7 +609,7 @@ func TestWinPipeCloseReturnsNetErrClosedAndWriteBrokenPipeReturnsErrClosedPipe(t
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	conn, err := dialIPC(ctx, pipePath)
+	conn, err := dialIPC(ctx, pipePath, false)
 	if err != nil {
 		t.Fatalf("dialIPC: %v", err)
 	}

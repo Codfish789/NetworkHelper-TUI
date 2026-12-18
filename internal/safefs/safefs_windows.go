@@ -285,7 +285,63 @@ func OpenRegularFileNoFollow(path string) (*os.File, error) {
 	return os.NewFile(uintptr(h), path), nil
 }
 
-// OpenAppendRegularNoFollow creates or opens a regular file for appending without following symlinks or reparse points.
+func privilegedPrivateSD() (*windows.SECURITY_DESCRIPTOR, error) {
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;SY)(A;;FA;;;BA)")
+	if err != nil {
+		return nil, fmt.Errorf("parse privileged file SDDL: %w", err)
+	}
+	return sd, nil
+}
+
+func checkOpenPrivilegedHandle(h windows.Handle, path string) error {
+	sd, err := windows.GetSecurityInfo(
+		h,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
+	)
+	if err != nil {
+		return fmt.Errorf("query security descriptor for elevated file %s: %w", path, err)
+	}
+	owner, _, err := sd.Owner()
+	if err != nil || owner == nil || !owner.IsValid() {
+		return fmt.Errorf("unable to determine owner of elevated file %s", path)
+	}
+	if !isAllowedPrivateOwnerSID(owner, nil) {
+		return fmt.Errorf("refusing elevated file %s owned by non-privileged principal %s (expected SYSTEM or Administrators)", path, owner.String())
+	}
+	dacl, defaulted, err := sd.DACL()
+	if err != nil {
+		return fmt.Errorf("read DACL for elevated file %s: %w", path, err)
+	}
+	if dacl == nil || defaulted {
+		return fmt.Errorf("refusing elevated file %s with null/default DACL", path)
+	}
+	return inspectPrivateWindowsDACL(path, dacl, nil)
+}
+
+func verifyAppendDiskHandle(h windows.Handle, path string) error {
+	ft, err := windows.GetFileType(h)
+	if err != nil {
+		return err
+	}
+	if ft != windows.FILE_TYPE_DISK {
+		return fmt.Errorf("%s must be a regular disk file", path)
+	}
+	var fi windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+		return err
+	}
+	if fi.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+		return fmt.Errorf("%s must be a regular non-symlink file", path)
+	}
+	if fi.NumberOfLinks > 1 {
+		return fmt.Errorf("refusing hardlinked file %s (links=%d)", path, fi.NumberOfLinks)
+	}
+	return nil
+}
+
+// OpenAppendRegularNoFollow creates or opens a regular file for appending without following symlinks,
+// reparse points, hardlinks (NumberOfLinks > 1), or non-disk files.
 // When perm grants no group/other bits (perm&0o077 == 0), newly created files receive a protected
 // SYSTEM/Administrators/current-user-only Windows security descriptor.
 func OpenAppendRegularNoFollow(path string, perm os.FileMode) (*os.File, error) {
@@ -306,7 +362,7 @@ func OpenAppendRegularNoFollow(path string, perm os.FileMode) (*os.File, error) 
 	}
 	h, err := windows.CreateFile(
 		ptr,
-		windows.FILE_APPEND_DATA|windows.SYNCHRONIZE,
+		windows.FILE_APPEND_DATA|windows.SYNCHRONIZE|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		sa,
 		windows.OPEN_ALWAYS,
@@ -316,7 +372,46 @@ func OpenAppendRegularNoFollow(path string, perm os.FileMode) (*os.File, error) 
 	if err != nil {
 		return nil, err
 	}
-	if err := verifyRegularDiskHandle(h, path); err != nil {
+	if err := verifyAppendDiskHandle(h, path); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
+	return os.NewFile(uintptr(h), path), nil
+}
+
+// OpenAppendElevatedRegularNoFollow behaves like OpenAppendRegularNoFollow, applies a protected
+// SYSTEM/Administrators-only descriptor on creation, and verifies SYSTEM/Administrators-only
+// owner and DACL on the opened handle.
+func OpenAppendElevatedRegularNoFollow(path string, _ os.FileMode) (*os.File, error) {
+	ptr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	sd, serr := privilegedPrivateSD()
+	if serr != nil {
+		return nil, fmt.Errorf("build elevated append ACL for %s: %w", path, serr)
+	}
+	sa := &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: sd,
+	}
+	h, err := windows.CreateFile(
+		ptr,
+		windows.FILE_APPEND_DATA|windows.SYNCHRONIZE|windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		sa,
+		windows.OPEN_ALWAYS,
+		windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT,
+		0,
+	)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyAppendDiskHandle(h, path); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
+	}
+	if err := checkOpenPrivilegedHandle(h, path); err != nil {
 		_ = windows.CloseHandle(h)
 		return nil, err
 	}

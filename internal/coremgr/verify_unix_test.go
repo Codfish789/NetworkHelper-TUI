@@ -136,21 +136,66 @@ func TestHardeningUnixControlIPCAndElevatedDetachedDataDir(t *testing.T) {
 		t.Fatalf("expected symlinked ancestor in Unix controlIPC to be rejected")
 	}
 
-	// 2. prepareElevatedDetachedDataDir rejects symlink ancestors and creates 0700 directories.
+	// 2. prepareElevatedDetachedDataDir rejects symlink ancestors and non-root paths.
 	if _, err := prepareElevatedDetachedDataDir(filepath.Join(linkDir, "sub")); err == nil {
 		t.Fatalf("expected prepareElevatedDetachedDataDir to reject symlinked path")
 	}
-	// Resolve temp dir symlinks (e.g. /var -> /private/var on macOS) before testing canonical creation.
 	canonTmp, err := filepath.EvalSymlinks(tmp)
 	if err != nil {
 		t.Fatal(err)
 	}
-	created, err := prepareElevatedDetachedDataDir(filepath.Join(canonTmp, "elev-sub", "core"))
-	if err != nil {
-		t.Fatalf("prepareElevatedDetachedDataDir on clean path failed: %v", err)
+	if os.Geteuid() != 0 {
+		if _, err := prepareElevatedDetachedDataDir(filepath.Join(canonTmp, "elev-sub", "core")); err == nil {
+			t.Fatalf("expected prepareElevatedDetachedDataDir to reject non-root temp directory")
+		}
 	}
-	info, err := os.Stat(created)
+
+	// 3. createAndHardenUnixDir creates 0700 dirs exclusively (never ignoring os.ErrExist)
+	//    and verifyAndHardenExistingUnixDir refuses symlinks and group/world-writable dirs.
+	fdDir := filepath.Join(canonTmp, "fd-safe")
+	if err := createAndHardenUnixDir(fdDir, false); err != nil {
+		t.Fatalf("createAndHardenUnixDir on new dir failed: %v", err)
+	}
+	info, err := os.Lstat(fdDir)
 	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
-		t.Fatalf("expected 0700 directory %s, got info=%v err=%v", created, info, err)
+		t.Fatalf("expected 0700 directory %s, got info=%v err=%v", fdDir, info, err)
+	}
+	if err := createAndHardenUnixDir(fdDir, false); err == nil {
+		t.Fatalf("expected createAndHardenUnixDir to fail when directory already exists")
+	}
+	symTarget := filepath.Join(canonTmp, "sym-dir")
+	if err := os.Symlink(fdDir, symTarget); err != nil {
+		t.Fatal(err)
+	}
+	if err := createAndHardenUnixDir(symTarget, false); err == nil {
+		t.Fatalf("expected createAndHardenUnixDir to reject pre-existing symlink")
+	}
+	if err := verifyAndHardenExistingUnixDir(symTarget, false); err == nil {
+		t.Fatalf("expected verifyAndHardenExistingUnixDir to reject symlink")
+	}
+	wideDir := filepath.Join(canonTmp, "wide-dir")
+	if err := os.Mkdir(wideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(wideDir, 0o775); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyAndHardenExistingUnixDir(wideDir, false); err == nil {
+		t.Fatalf("expected verifyAndHardenExistingUnixDir to reject group-writable directory")
+	}
+
+	// 4. Elevated StartDetached rejects unsafe ControlIPC.
+	origElev := isProcessElevatedFn
+	defer func() { isProcessElevatedFn = origElev }()
+	isProcessElevatedFn = func() bool { return true }
+	for _, badIPC := range []string{"relative/core.sock", "/run/../tmp/core.sock", "/tmp/evil.sock"} {
+		if _, err := StartDetached(LaunchOptions{ControlIPC: badIPC}); err == nil {
+			t.Errorf("expected elevated StartDetached to reject ControlIPC %q", badIPC)
+		}
+	}
+
+	// 5. DefaultSystemDataDir returns an absolute Unix system path.
+	if got := DefaultSystemDataDir(); !filepath.IsAbs(got) {
+		t.Fatalf("expected absolute DefaultSystemDataDir, got %q", got)
 	}
 }

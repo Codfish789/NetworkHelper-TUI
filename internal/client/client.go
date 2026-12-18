@@ -51,6 +51,7 @@ type Client struct {
 	baseURL                    string
 	cfgErr                     error
 	usingIPC                   bool
+	systemOnly                 bool
 	discoveredSecretConfigured bool
 	discoveredSecretSource     string
 	discoveredSecretFile       string
@@ -178,6 +179,8 @@ func IsLoopbackURL(raw string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
+var isElevatedWindowsFn = isElevatedWindows
+
 func discoveryCandidates(dataDir string) []string {
 	var candidates []string
 	seen := map[string]bool{}
@@ -186,9 +189,18 @@ func discoveryCandidates(dataDir string) []string {
 			return
 		}
 		clean := filepath.Clean(p)
-		if !seen[clean] {
-			seen[clean] = true
+		key := clean
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(clean)
+		}
+		if !seen[key] {
+			seen[key] = true
 			candidates = append(candidates, clean)
+		}
+	}
+	addSystem := func() {
+		for _, p := range systemDescriptorCandidates() {
+			add(p)
 		}
 	}
 	if strings.TrimSpace(dataDir) != "" {
@@ -197,43 +209,50 @@ func discoveryCandidates(dataDir string) []string {
 	if envDir := strings.TrimSpace(os.Getenv("NETWORKHELPER_DATA_DIR")); envDir != "" {
 		add(filepath.Join(envDir, "core-endpoint.json"))
 	}
+	elevatedWin := isElevatedWindowsFn()
+	if elevatedWin {
+		// Probe the privileged ProgramData system service descriptor before %APPDATA% when elevated.
+		addSystem()
+	}
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" && runtime.GOOS != "windows" {
 		add(filepath.Join(xdg, "networkhelper-core", "core-endpoint.json"))
 	}
 	if base, err := os.UserConfigDir(); err == nil {
 		add(filepath.Join(base, "networkhelper-core", "core-endpoint.json"))
 	}
-	// OS-gated system service locations matching Core and Desktop.
-	switch runtime.GOOS {
-	case "windows":
-		add(`C:\ProgramData\NetworkHelper\core\core-endpoint.json`)
-	case "darwin":
-		add(`/Library/Application Support/NetworkHelper/core/core-endpoint.json`)
-		add(`/Library/Application Support/networkhelper-core/core-endpoint.json`)
-	default:
-		add(`/var/lib/networkhelper-core/core-endpoint.json`)
+	if !elevatedWin {
+		addSystem()
 	}
 	return candidates
 }
 
-func readSafeDescriptor(path string) (EndpointDescriptor, bool) {
-	raw, err := readVerifiedDescriptorBytes(path, maxDescriptorBytes)
+func readSafeDescriptorMeta(path string) (EndpointDescriptor, bool, bool) {
+	raw, systemOnly, err := readVerifiedDescriptorBytes(path, maxDescriptorBytes)
 	if err != nil || len(raw) == 0 {
-		return EndpointDescriptor{}, false
+		return EndpointDescriptor{}, false, false
 	}
 	var desc EndpointDescriptor
 	if json.Unmarshal(raw, &desc) != nil || !ValidateDiscoveredEndpoint(desc) {
-		return EndpointDescriptor{}, false
+		return EndpointDescriptor{}, false, false
 	}
-	return desc, true
+	return desc, systemOnly, true
+}
+
+func readSafeDescriptor(path string) (EndpointDescriptor, bool) {
+	desc, _, ok := readSafeDescriptorMeta(path)
+	return desc, ok
 }
 
 func endpointReachable(desc EndpointDescriptor) bool {
+	return endpointReachableWithPolicy(desc, false)
+}
+
+func endpointReachableWithPolicy(desc EndpointDescriptor, systemOnly bool) bool {
 	if desc.IPCPath != "" {
 		// When OS-authenticated IPC is declared, treat it as authoritative and never
 		// probe/fall back to unauthenticated TCP loopback.
 		ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
-		conn, err := dialIPC(ctx, desc.IPCPath)
+		conn, err := dialIPC(ctx, desc.IPCPath, systemOnly)
 		cancel()
 		if err == nil {
 			_ = conn.Close()
@@ -261,27 +280,34 @@ func endpointReachable(desc EndpointDescriptor) bool {
 	return false
 }
 
-// Discover reads core-endpoint.json from dataDir or standard OS config directories,
-// preferring the first live endpoint and rejecting symlinks or non-loopback URLs.
-func Discover(dataDir string) (EndpointDescriptor, bool) {
+func discoverWithMeta(dataDir string) (EndpointDescriptor, bool, bool) {
 	var firstValid *EndpointDescriptor
+	firstSystemOnly := false
 	for _, p := range discoveryCandidates(dataDir) {
-		desc, ok := readSafeDescriptor(p)
+		desc, systemOnly, ok := readSafeDescriptorMeta(p)
 		if !ok {
 			continue
 		}
-		if endpointReachable(desc) {
-			return desc, true
+		if endpointReachableWithPolicy(desc, systemOnly) {
+			return desc, systemOnly, true
 		}
 		if firstValid == nil {
 			cp := desc
 			firstValid = &cp
+			firstSystemOnly = systemOnly
 		}
 	}
 	if firstValid != nil {
-		return *firstValid, true
+		return *firstValid, firstSystemOnly, true
 	}
-	return EndpointDescriptor{}, false
+	return EndpointDescriptor{}, false, false
+}
+
+// Discover reads core-endpoint.json from dataDir or standard OS config directories,
+// preferring the first live endpoint and rejecting symlinks or non-loopback URLs.
+func Discover(dataDir string) (EndpointDescriptor, bool) {
+	desc, _, ok := discoverWithMeta(dataDir)
+	return desc, ok
 }
 
 type errRoundTripper struct {
@@ -294,12 +320,15 @@ func (e errRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
 
 // New constructs a Client, auto-discovering core-endpoint.json if URL/IPC are omitted.
 func New(cfg Config) *Client {
+	explicitSecret := strings.TrimSpace(cfg.Secret) != ""
 	var desc EndpointDescriptor
 	discovered := false
+	systemOnly := false
 	if cfg.HTTPURL == "" && cfg.IPCPath == "" {
-		if d, ok := Discover(cfg.DataDir); ok {
+		if d, sysOnly, ok := discoverWithMeta(cfg.DataDir); ok {
 			desc = d
 			discovered = true
+			systemOnly = sysOnly
 			cfg.HTTPURL = d.HTTPURL
 			cfg.IPCPath = d.IPCPath
 			if cfg.Secret == "" {
@@ -307,18 +336,32 @@ func New(cfg Config) *Client {
 			}
 		}
 	}
-	return newWithDescriptor(cfg, desc, discovered)
+	return newWithDescriptorPolicy(cfg, desc, discovered, systemOnly, explicitSecret)
 }
 
 func newWithDescriptor(cfg Config, desc EndpointDescriptor, discovered bool) *Client {
+	return newWithDescriptorPolicy(cfg, desc, discovered, false, false)
+}
+
+func newWithDescriptorPolicy(cfg Config, desc EndpointDescriptor, discovered, systemOnly, explicitSecret bool) *Client {
 	var cfgErr error
-	if cfg.HTTPURL == "" && cfg.IPCPath == "" {
+	if discovered && !systemOnly && explicitSecret && isElevatedWindowsFn() {
+		cfgErr = errors.New("refusing to transmit explicit Core Bearer secret to a non-system auto-discovered endpoint while elevated; pass --core-url or --core-ipc explicitly, or connect to the privileged system service endpoint")
+	}
+	if cfgErr == nil && cfg.HTTPURL == "" && cfg.IPCPath == "" {
 		cfg.HTTPURL = "http://127.0.0.1:35566"
 		if !discovered && strings.TrimSpace(cfg.Secret) != "" {
 			cfgErr = errors.New("refusing to transmit Core Bearer secret to unverified default endpoint http://127.0.0.1:35566 without a discovered core-endpoint.json descriptor; start Core or pass --core-url or --core-ipc explicitly")
 		}
 	}
-	if cfgErr == nil && cfg.HTTPURL != "" {
+	useIPC := false
+	// When OS-authenticated local IPC (Unix socket / Named Pipe) is configured or discovered,
+	// treat it as authoritative and NEVER silently downgrade to unauthenticated TCP loopback.
+	if strings.TrimSpace(cfg.IPCPath) != "" {
+		useIPC = true
+		cfg.IPCPath = strings.TrimSpace(cfg.IPCPath)
+	}
+	if cfgErr == nil && !useIPC && cfg.HTTPURL != "" {
 		canonical, err := ValidateCoreURL(cfg.HTTPURL, cfg.AllowInsecureRemoteHTTP)
 		if err != nil {
 			cfgErr = err
@@ -336,20 +379,13 @@ func newWithDescriptor(cfg Config, desc EndpointDescriptor, discovered bool) *Cl
 		IdleConnTimeout: 60 * time.Second,
 	}
 	baseURL := strings.TrimRight(cfg.HTTPURL, "/")
-	useIPC := false
-	// When OS-authenticated local IPC (Unix socket / Named Pipe) is configured or discovered,
-	// treat it as authoritative and NEVER silently downgrade to unauthenticated TCP loopback.
-	if strings.TrimSpace(cfg.IPCPath) != "" {
-		useIPC = true
-		cfg.IPCPath = strings.TrimSpace(cfg.IPCPath)
-	}
 	if useIPC {
 		baseURL = "http://127.0.0.1"
 		ipcTarget := cfg.IPCPath
+		sysOnly := systemOnly
 		tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return dialIPC(ctx, ipcTarget)
+			return dialIPC(ctx, ipcTarget, sysOnly)
 		}
-		cfgErr = nil
 	}
 	noRedirect := func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -365,6 +401,7 @@ func newWithDescriptor(cfg Config, desc EndpointDescriptor, discovered bool) *Cl
 		baseURL:                    baseURL,
 		cfgErr:                     cfgErr,
 		usingIPC:                   useIPC,
+		systemOnly:                 systemOnly,
 		discoveredSecretConfigured: discovered && desc.SecretConfigured,
 		discoveredSecretSource:     strings.TrimSpace(desc.SecretSource),
 		discoveredSecretFile:       strings.TrimSpace(desc.SecretFile),

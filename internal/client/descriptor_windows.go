@@ -57,6 +57,24 @@ const (
 		windows.GENERIC_ALL
 )
 
+func isElevatedWindows() bool {
+	return windows.GetCurrentProcessToken().IsElevated()
+}
+
+func windowsProgramDataDir() string {
+	if kf, err := windows.KnownFolderPath(windows.FOLDERID_ProgramData, 0); err == nil && strings.TrimSpace(kf) != "" {
+		return filepath.Clean(kf)
+	}
+	if pd := strings.TrimSpace(os.Getenv("ProgramData")); pd != "" {
+		return filepath.Clean(pd)
+	}
+	return `C:\ProgramData`
+}
+
+func systemDescriptorCandidates() []string {
+	return []string{filepath.Join(windowsProgramDataDir(), "NetworkHelper", "core", "core-endpoint.json")}
+}
+
 func isSystemServiceDescriptorPath(absPath string) bool {
 	clean := strings.ToLower(filepath.Clean(absPath))
 	roots := []string{`c:\programdata\networkhelper`}
@@ -149,7 +167,7 @@ func inspectWindowsDescriptorDACL(path string, dacl *windows.ACL, systemOnly boo
 			}
 			return nil
 		}
-		if !isAllowedPipeOwnerSID(sid, currentUser) {
+		if !isAllowedPipeOwnerSID(sid, currentUser, false) {
 			return fmt.Errorf("refusing endpoint descriptor %s writable by unauthorized principal %s (ACE 0x%02x)", path, sid.String(), aceType)
 		}
 		return nil
@@ -256,7 +274,7 @@ func verifyWindowsDescriptorSecurity(h windows.Handle, path string, systemOnly b
 		if uerr != nil {
 			return fmt.Errorf("query current process user SID: %w", uerr)
 		}
-		if !isAllowedPipeOwnerSID(owner, curUser) {
+		if !isAllowedPipeOwnerSID(owner, curUser, false) {
 			return fmt.Errorf("refusing endpoint descriptor %s owned by untrusted principal %s", path, owner.String())
 		}
 	}
@@ -303,44 +321,44 @@ func verifyWindowsDescriptorParentDir(dirPath string, systemOnly bool) error {
 	return verifyWindowsDescriptorSecurity(h, dirPath, systemOnly)
 }
 
-func readVerifiedDescriptorBytes(path string, maxBytes int64) ([]byte, error) {
+func readVerifiedDescriptorBytes(path string, maxBytes int64) ([]byte, bool, error) {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	absPath = filepath.Clean(absPath)
 	systemOnly := isSystemServiceDescriptorPath(absPath)
 
 	parentDir := filepath.Dir(absPath)
 	if err := verifyWindowsDescriptorParentDir(parentDir, systemOnly); err != nil {
-		return nil, err
+		return nil, systemOnly, err
 	}
 
 	f, err := safefs.OpenRegularFileNoFollow(absPath)
 	if err != nil {
-		return nil, err
+		return nil, systemOnly, err
 	}
 	defer f.Close()
 
 	if err := verifyWindowsDescriptorSecurity(windows.Handle(f.Fd()), absPath, systemOnly); err != nil {
-		return nil, err
+		return nil, systemOnly, err
 	}
 	info, err := f.Stat()
 	if err != nil {
-		return nil, err
+		return nil, systemOnly, err
 	}
 	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s must be a regular file", absPath)
+		return nil, systemOnly, fmt.Errorf("%s must be a regular file", absPath)
 	}
 	if info.Size() > maxBytes {
-		return nil, fmt.Errorf("%s exceeds maximum size (%d bytes)", absPath, maxBytes)
+		return nil, systemOnly, fmt.Errorf("%s exceeds maximum size (%d bytes)", absPath, maxBytes)
 	}
 	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
 	if err != nil {
-		return nil, err
+		return nil, systemOnly, err
 	}
 	if int64(len(raw)) > maxBytes {
-		return nil, fmt.Errorf("%s exceeds maximum size (%d bytes)", absPath, maxBytes)
+		return nil, systemOnly, fmt.Errorf("%s exceeds maximum size (%d bytes)", absPath, maxBytes)
 	}
-	return raw, nil
+	return raw, systemOnly, nil
 }

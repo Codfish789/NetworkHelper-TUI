@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -195,5 +196,33 @@ func TestWindowsPrivateDACLStrictAllowlistAndOpenAppendACL(t *testing.T) {
 	}
 	if ctrl&windows.SE_DACL_PROTECTED == 0 {
 		t.Fatalf("expected SE_DACL_PROTECTED on OpenAppendRegularNoFollow(0o600) file, got control=0x%x", ctrl)
+	}
+
+	// 5. OpenAppendRegularNoFollow and OpenAppendElevatedRegularNoFollow reject NTFS hardlinks (NumberOfLinks > 1).
+	linkPath := filepath.Join(dir, "audit-hardlink.log")
+	if err := os.Link(appendPath, linkPath); err != nil {
+		t.Fatalf("os.Link failed: %v", err)
+	}
+	if f, err := OpenAppendRegularNoFollow(linkPath, 0o600); err == nil {
+		_ = f.Close()
+		t.Fatalf("expected OpenAppendRegularNoFollow to reject hardlinked file %s", linkPath)
+	} else if !strings.Contains(strings.ToLower(err.Error()), "hardlink") {
+		t.Fatalf("expected hardlink error from OpenAppendRegularNoFollow, got: %v", err)
+	}
+	if f, err := OpenAppendElevatedRegularNoFollow(linkPath, 0o600); err == nil {
+		_ = f.Close()
+		t.Fatalf("expected OpenAppendElevatedRegularNoFollow to reject hardlinked file %s", linkPath)
+	}
+	_ = os.Remove(linkPath)
+
+	// 6. OpenAppendElevatedRegularNoFollow rejects non-privileged pre-existing file (owned by current user or granting user write).
+	if !isAllowedPrivateOwnerSID(tu.User.Sid, nil) {
+		userOwnedLog := filepath.Join(dir, "user-owned.log")
+		createWindowsFileWithSDDL(t, userOwnedLog, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;"+userSID+")", []byte("x\n"))
+		_ = windows.SetNamedSecurityInfo(userOwnedLog, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION, tu.User.Sid, nil, nil, nil)
+		if f, err := OpenAppendElevatedRegularNoFollow(userOwnedLog, 0o600); err == nil {
+			_ = f.Close()
+			t.Fatalf("expected OpenAppendElevatedRegularNoFollow to reject non-privileged pre-existing file")
+		}
 	}
 }

@@ -16,10 +16,27 @@ import (
 
 const (
 	aceTypeAccessAllowed               = 0x00
+	aceTypeAccessDenied                = 0x01
+	aceTypeSystemAudit                 = 0x02
+	aceTypeSystemAlarm                 = 0x03
 	aceTypeAccessAllowedCompound       = 0x04
 	aceTypeAccessAllowedObject         = 0x05
+	aceTypeAccessDeniedObject          = 0x06
+	aceTypeSystemAuditObject           = 0x07
+	aceTypeSystemAlarmObject           = 0x08
 	aceTypeAccessAllowedCallback       = 0x09
+	aceTypeAccessDeniedCallback        = 0x0A
 	aceTypeAccessAllowedCallbackObject = 0x0B
+	aceTypeAccessDeniedCallbackObject  = 0x0C
+	aceTypeSystemAuditCallback         = 0x0D
+	aceTypeSystemAlarmCallback         = 0x0E
+	aceTypeSystemAuditCallbackObject   = 0x0F
+	aceTypeSystemAlarmCallbackObject   = 0x10
+	aceTypeSystemMandatoryLabel        = 0x11
+	aceTypeSystemResourceAttribute     = 0x12
+	aceTypeSystemScopedPolicyID        = 0x13
+	aceTypeSystemProcessTrustLabel     = 0x14
+	aceTypeSystemAccessFilter          = 0x15
 	aceFlagInheritOnly                 = 0x08
 
 	aceObjectTypePresent          = 0x01
@@ -112,19 +129,9 @@ func verifyWindowsSharedRootAncestor(path string) error {
 	return verifyWindowsPathSecurityWithMask(path, true, dangerousSharedRootMask)
 }
 
-func verifyWindowsPathSecurityWithMask(path string, checkReparse bool, checkMask uint32) error {
-	if checkReparse {
-		reparse, err := hasReparsePoint(path)
-		if err != nil {
-			return fmt.Errorf("inspect attributes of %s: %w", path, err)
-		}
-		if reparse {
-			return fmt.Errorf("refusing reparse point / symlink in privileged service path: %s", path)
-		}
-	}
-
-	sd, err := windows.GetNamedSecurityInfo(
-		path,
+func verifyWindowsHandleSecurityWithMask(h windows.Handle, path string, checkMask uint32) error {
+	sd, err := windows.GetSecurityInfo(
+		h,
 		windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION,
 	)
@@ -150,6 +157,67 @@ func verifyWindowsPathSecurityWithMask(path string, checkReparse bool, checkMask
 	}
 
 	return inspectWindowsDACLWithMask(path, dacl, checkMask)
+}
+
+func verifyWindowsPathSecurityWithMask(path string, checkReparse bool, checkMask uint32) error {
+	ptr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return fmt.Errorf("encode path %s: %w", path, err)
+	}
+	flags := uint32(windows.FILE_FLAG_BACKUP_SEMANTICS)
+	if checkReparse {
+		flags |= windows.FILE_FLAG_OPEN_REPARSE_POINT
+	}
+	h, err := windows.CreateFile(
+		ptr,
+		windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil,
+		windows.OPEN_EXISTING,
+		flags,
+		0,
+	)
+	if err != nil {
+		return fmt.Errorf("open %s for security inspection: %w", path, err)
+	}
+	defer windows.CloseHandle(h)
+
+	if checkReparse {
+		var fi windows.ByHandleFileInformation
+		if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
+			return fmt.Errorf("inspect attributes of %s: %w", path, err)
+		}
+		if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			return fmt.Errorf("refusing reparse point / symlink in privileged service path: %s", path)
+		}
+	}
+
+	return verifyWindowsHandleSecurityWithMask(h, path, checkMask)
+}
+
+func isKnownNonAllowACEType(aceType byte) bool {
+	switch aceType {
+	case aceTypeAccessDenied,
+		aceTypeSystemAudit,
+		aceTypeSystemAlarm,
+		aceTypeAccessDeniedObject,
+		aceTypeSystemAuditObject,
+		aceTypeSystemAlarmObject,
+		aceTypeAccessDeniedCallback,
+		aceTypeAccessDeniedCallbackObject,
+		aceTypeSystemAuditCallback,
+		aceTypeSystemAlarmCallback,
+		aceTypeSystemAuditCallbackObject,
+		aceTypeSystemAlarmCallbackObject,
+		aceTypeSystemMandatoryLabel,
+		aceTypeSystemResourceAttribute,
+		aceTypeSystemScopedPolicyID,
+		aceTypeSystemProcessTrustLabel,
+		aceTypeSystemAccessFilter:
+		return true
+	default:
+		return false
+	}
 }
 
 func inspectWindowsDACL(path string, dacl *windows.ACL) error {
@@ -248,12 +316,18 @@ func inspectWindowsDACLWithMask(path string, dacl *windows.ACL, checkMask uint32
 			}
 
 		case aceTypeAccessAllowedCompound:
-			// Fail closed on legacy compound allow ACEs granting write/delete access.
-			if len(ace) >= 8 {
-				mask := binary.LittleEndian.Uint32(ace[4:8])
-				if mask&checkMask != 0 {
-					return fmt.Errorf("refusing privileged service path %s with unsupported compound allow ACE %d", path, i)
-				}
+			// Fail closed on truncated or legacy compound allow ACEs granting write/delete access.
+			if len(ace) < 8 {
+				return fmt.Errorf("truncated compound allow ACE %d on %s", i, path)
+			}
+			mask := binary.LittleEndian.Uint32(ace[4:8])
+			if mask&checkMask != 0 {
+				return fmt.Errorf("refusing privileged service path %s with unsupported compound allow ACE %d", path, i)
+			}
+
+		default:
+			if !isKnownNonAllowACEType(aceType) {
+				return fmt.Errorf("refusing privileged service path %s with unsupported ACE %d (type 0x%02x)", path, i, aceType)
 			}
 		}
 	}
@@ -300,6 +374,75 @@ func windowsProgramDataDir() string {
 		return filepath.Clean(env)
 	}
 	return `C:\ProgramData`
+}
+
+func defaultSystemDataDir() string {
+	return filepath.Join(windowsProgramDataDir(), "NetworkHelper", "core")
+}
+
+// validateWindowsPathSegments rejects leading/trailing whitespace, path segments ending in '.'
+// or ' ' (which Win32 normalization strips, bypassing forbidden-directory guards), and any ':'
+// after the leading X: drive prefix (blocking NTFS alternate data streams).
+func validateWindowsPathSegments(path string) error {
+	if path == "" {
+		return fmt.Errorf("privileged service path cannot be empty")
+	}
+	if strings.HasPrefix(path, " ") || strings.HasPrefix(path, "\t") || strings.HasSuffix(path, " ") || strings.HasSuffix(path, "\t") {
+		return fmt.Errorf("refusing Windows service path with leading or trailing whitespace: %q", path)
+	}
+	rest := path
+	if len(path) >= 2 && path[1] == ':' && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z')) {
+		rest = path[2:]
+	}
+	if strings.Contains(rest, ":") {
+		return fmt.Errorf("refusing Windows service path containing colon / alternate data stream: %q", path)
+	}
+	norm := strings.ReplaceAll(rest, "/", `\`)
+	for _, seg := range strings.Split(norm, `\`) {
+		if seg == "" || seg == "." || seg == ".." {
+			continue
+		}
+		if strings.HasSuffix(seg, ".") || strings.HasSuffix(seg, " ") {
+			return fmt.Errorf("refusing Windows service path segment %q ending with dot or space: %q", seg, path)
+		}
+	}
+	return nil
+}
+
+func queryWindowsDriveDeviceTarget(vol string) (string, error) {
+	devPtr, err := windows.UTF16PtrFromString(vol)
+	if err != nil {
+		return "", err
+	}
+	buf := make([]uint16, 260)
+	for {
+		n, err := windows.QueryDosDevice(devPtr, &buf[0], uint32(len(buf)))
+		if err != nil {
+			if errors.Is(err, windows.ERROR_INSUFFICIENT_BUFFER) && len(buf) < 32768 {
+				buf = make([]uint16, len(buf)*2)
+				continue
+			}
+			return "", err
+		}
+		if n == 0 {
+			return "", fmt.Errorf("QueryDosDevice returned empty mapping for %s", vol)
+		}
+		return windows.UTF16ToString(buf[:n]), nil
+	}
+}
+
+func validateWindowsDriveDeviceTarget(vol, target string) error {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return fmt.Errorf("empty DOS device mapping for drive %s", vol)
+	}
+	if strings.HasPrefix(trimmed, `\??\`) {
+		return fmt.Errorf("refusing substituted/virtual drive %s (maps to %s) in privileged service path", vol, trimmed)
+	}
+	if !strings.HasPrefix(strings.ToLower(trimmed), `\device\`) {
+		return fmt.Errorf("refusing drive %s with non-device target %s in privileged service path", vol, trimmed)
+	}
+	return nil
 }
 
 func windowsGetLongPathName(path string) (string, error) {
@@ -436,13 +579,20 @@ func verifyWindowsFixedLocalPath(path string) (string, error) {
 	if strings.HasPrefix(trimmed, `\\`) || strings.HasPrefix(trimmed, "//") {
 		return "", fmt.Errorf("refusing UNC or device path in privileged service path: %s", path)
 	}
-	abs, err := filepath.Abs(trimmed)
+	// Reject trailing dots/spaces and NTFS ADS colons on the raw input before path cleaning.
+	if err := validateWindowsPathSegments(path); err != nil {
+		return "", err
+	}
+	abs, err := filepath.Abs(path)
 	if err != nil {
 		return "", fmt.Errorf("resolve privileged service path %s: %w", path, err)
 	}
 	abs = filepath.Clean(abs)
 	if strings.HasPrefix(abs, `\\`) {
 		return "", fmt.Errorf("refusing UNC or device path in privileged service path: %s", abs)
+	}
+	if err := validateWindowsPathSegments(abs); err != nil {
+		return "", err
 	}
 	vol := filepath.VolumeName(abs)
 	if len(vol) != 2 || vol[1] != ':' || !((vol[0] >= 'A' && vol[0] <= 'Z') || (vol[0] >= 'a' && vol[0] <= 'z')) {
@@ -456,6 +606,13 @@ func verifyWindowsFixedLocalPath(path string) (string, error) {
 	if driveType := windows.GetDriveType(rootPtr); driveType != windows.DRIVE_FIXED {
 		return "", fmt.Errorf("refusing privileged service path %s on non-fixed drive %s (drive type %d; expected DRIVE_FIXED)", abs, root, driveType)
 	}
+	deviceTarget, err := queryWindowsDriveDeviceTarget(vol)
+	if err != nil {
+		return "", fmt.Errorf("query DOS device mapping for drive %s: %w", vol, err)
+	}
+	if err := validateWindowsDriveDeviceTarget(vol, deviceTarget); err != nil {
+		return "", err
+	}
 	return abs, nil
 }
 
@@ -467,19 +624,8 @@ func sameNTFSFileID(a, b windows.ByHandleFileInformation) bool {
 		a.FileIndexLow == b.FileIndexLow
 }
 
-func openNoReparseDirHandle(path string, access uint32) (windows.Handle, error) {
-	h, _, err := openNoReparseDirHandleInfo(path, access)
-	return h, err
-}
-
 func openNoReparseDirHandleInfo(path string, access uint32) (windows.Handle, windows.ByHandleFileInformation, error) {
 	return openNoReparseDirHandleInfoWithShare(path, access, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE)
-}
-
-func openNoReparseDirHandleInfoExclusive(path string, access uint32) (windows.Handle, windows.ByHandleFileInformation, error) {
-	// Include FILE_LIST_DIRECTORY (0x1) so Windows IoCheckShareAccess enforces dwShareMode = 0
-	// against any external open handle on the directory.
-	return openNoReparseDirHandleInfoWithShare(path, access|windows.FILE_LIST_DIRECTORY, 0)
 }
 
 func openNoReparseDirHandleInfoWithShare(path string, access, shareMode uint32) (windows.Handle, windows.ByHandleFileInformation, error) {
@@ -570,6 +716,25 @@ func openNoReparseFileHandleInfo(path string, access uint32) (windows.Handle, wi
 	return h, fi, nil
 }
 
+func refusedNonPrivilegedDirErr(path string, owner *windows.SID) error {
+	return fmt.Errorf("%w: refusing pre-existing service directory %s owned by non-privileged principal %s (even if empty, retained handles such as WRITE_DAC could revert permissions); remove this user-created directory before installing or running the SYSTEM service", errRefusedWindowsObject, path, owner.String())
+}
+
+func hardenAndVerifyWindowsHandle(h windows.Handle, path, label string, adminSID *windows.SID, dacl *windows.ACL) error {
+	if serr := windows.SetSecurityInfo(
+		h,
+		windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		adminSID,
+		nil,
+		dacl,
+		nil,
+	); serr != nil {
+		return fmt.Errorf("harden %s ACL on %s (Administrator privileges required): %w", label, path, serr)
+	}
+	return verifyWindowsHandleSecurityWithMask(h, path, dangerousServiceWriteMask)
+}
+
 func hardenWindowsObject(
 	path string,
 	label string,
@@ -577,91 +742,51 @@ func hardenWindowsObject(
 	adminSID *windows.SID,
 	dacl *windows.ACL,
 ) error {
-	// Enable SeTakeOwnershipPrivilege, SeRestorePrivilege, and SeBackupPrivilege before opening so
-	// single-step hardening succeeds in the common case and two-step ownership reclaim can recover
-	// squatted empty directories where READ_CONTROL / WRITE_DAC were stripped from Administrators.
-	enableProcessPrivilege("SeTakeOwnershipPrivilege")
-	enableProcessPrivilege("SeRestorePrivilege")
 	enableProcessPrivilege("SeBackupPrivilege")
+	enableProcessPrivilege("SeRestorePrivilege")
+	enableProcessPrivilege("SeTakeOwnershipPrivilege")
 
 	h, _, err := openFn(path, windows.READ_CONTROL|windows.WRITE_OWNER|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES)
-	if err == nil {
-		serr := windows.SetSecurityInfo(
-			h,
-			windows.SE_FILE_OBJECT,
-			windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-			adminSID,
-			nil,
-			dacl,
-			nil,
-		)
-		_ = windows.CloseHandle(h)
-		if serr == nil {
-			return nil
-		}
-	} else if errors.Is(err, errRefusedWindowsObject) {
-		return err
-	} else if errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
-		return fmt.Errorf("%w: refusing to harden %s %s while another process holds an open handle: %v", errRefusedWindowsObject, label, path, err)
-	}
-
-	// Two-step owner-reclaim fallback: acquire WRITE_OWNER first, record exact NTFS volume + file ID,
-	// transfer ownership to Administrators, reopen with READ_CONTROL|WRITE_DAC, confirm the exact same
-	// non-reparse/non-hardlink NTFS object, and apply the protected DACL.
-	hOwner, fi1, err := openFn(path, windows.WRITE_OWNER|windows.FILE_READ_ATTRIBUTES)
 	if err != nil {
-		if errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
-			return fmt.Errorf("%w: refusing to reclaim %s %s while another process holds an open handle: %v", errRefusedWindowsObject, label, path, err)
+		if errors.Is(err, errRefusedWindowsObject) {
+			return err
 		}
-		return fmt.Errorf("open %s %s for ownership reclaim (Administrator privileges required): %w", label, path, err)
-	}
-	serr := windows.SetSecurityInfo(
-		hOwner,
-		windows.SE_FILE_OBJECT,
-		windows.OWNER_SECURITY_INFORMATION,
-		adminSID,
-		nil,
-		nil,
-		nil,
-	)
-	_ = windows.CloseHandle(hOwner)
-	if serr != nil {
-		return fmt.Errorf("reclaim ownership of %s %s (Administrator privileges required): %w", label, path, serr)
-	}
-
-	hDACL, fi2, err := openFn(path, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES)
-	if err != nil {
 		if errors.Is(err, windows.ERROR_SHARING_VIOLATION) {
 			return fmt.Errorf("%w: refusing to harden %s %s while another process holds an open handle: %v", errRefusedWindowsObject, label, path, err)
 		}
-		return fmt.Errorf("reopen %s %s for ACL hardening (Administrator privileges required): %w", label, path, err)
+		// If write access was denied, check read-only ownership so non-privileged objects still return errRefusedWindowsObject.
+		if hr, _, rerr := openFn(path, windows.READ_CONTROL|windows.FILE_READ_ATTRIBUTES); rerr == nil {
+			owner, oerr := inspectHandleOwnerSID(hr, path)
+			_ = windows.CloseHandle(hr)
+			if oerr == nil && !isServiceDataDirOwnerSID(owner) {
+				if label == "service dataDir" {
+					return refusedNonPrivilegedDirErr(path, owner)
+				}
+				return fmt.Errorf("%w: refusing to adopt pre-existing %s %s owned by non-privileged principal %s; inspect and remove it first", errRefusedWindowsObject, label, path, owner.String())
+			}
+		}
+		return fmt.Errorf("open %s %s for ACL hardening (Administrator privileges required): %w", label, path, err)
 	}
-	defer windows.CloseHandle(hDACL)
+	defer windows.CloseHandle(h)
 
-	if !sameNTFSFileID(fi1, fi2) {
-		return fmt.Errorf("object identity changed during ACL hardening of %s %s (TOCTOU detected)", label, path)
+	// Re-verify owner on the exact open handle before applying ACLs (zero close/reopen TOCTOU;
+	// never reclaim a non-privileged object in place).
+	owner, oerr := inspectHandleOwnerSID(h, path)
+	if oerr != nil {
+		return oerr
+	}
+	if !isServiceDataDirOwnerSID(owner) {
+		if label == "service dataDir" {
+			return refusedNonPrivilegedDirErr(path, owner)
+		}
+		return fmt.Errorf("%w: refusing to adopt pre-existing %s %s owned by non-privileged principal %s; inspect and remove it first", errRefusedWindowsObject, label, path, owner.String())
 	}
 
-	if serr := windows.SetSecurityInfo(
-		hDACL,
-		windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		nil,
-		nil,
-		dacl,
-		nil,
-	); serr != nil {
-		return fmt.Errorf("harden %s ACL on %s (Administrator privileges required): %w", label, path, serr)
-	}
-	return nil
+	return hardenAndVerifyWindowsHandle(h, path, label, adminSID, dacl)
 }
 
 func hardenWindowsDir(path string, adminSID *windows.SID, dacl *windows.ACL) error {
 	return hardenWindowsObject(path, "service dataDir", openNoReparseDirHandleInfo, adminSID, dacl)
-}
-
-func hardenWindowsDirExclusive(path string, adminSID *windows.SID, dacl *windows.ACL) error {
-	return hardenWindowsObject(path, "service dataDir", openNoReparseDirHandleInfoExclusive, adminSID, dacl)
 }
 
 func hardenWindowsFile(path string, adminSID *windows.SID, fileDACL *windows.ACL) error {
@@ -680,38 +805,54 @@ func inspectHandleOwnerSID(h windows.Handle, path string) (*windows.SID, error) 
 	return owner, nil
 }
 
-func inspectPreExistingWindowsDir(path string) (needsExclusiveReclaim bool, err error) {
+// openAndInspectPreExistingWindowsDir opens an existing non-reparse directory with hardening rights,
+// verifies it is owned by SYSTEM or Administrators on that handle, and returns the open handle so
+// callers can harden and re-verify without a close/reopen TOCTOU window.
+func openAndInspectPreExistingWindowsDir(path string) (windows.Handle, error) {
+	enableProcessPrivilege("SeBackupPrivilege")
+	enableProcessPrivilege("SeRestorePrivilege")
+	enableProcessPrivilege("SeTakeOwnershipPrivilege")
+
+	h, _, err := openNoReparseDirHandleInfo(path, windows.READ_CONTROL|windows.WRITE_OWNER|windows.WRITE_DAC)
+	if err != nil {
+		if errors.Is(err, errRefusedWindowsObject) {
+			return windows.InvalidHandle, err
+		}
+		if derr := inspectPreExistingWindowsDir(path); errors.Is(derr, errRefusedWindowsObject) {
+			return windows.InvalidHandle, derr
+		}
+		return windows.InvalidHandle, fmt.Errorf("open pre-existing service directory %s for hardening (Administrator privileges required): %w", path, err)
+	}
+	owner, oerr := inspectHandleOwnerSID(h, path)
+	if oerr != nil {
+		_ = windows.CloseHandle(h)
+		return windows.InvalidHandle, oerr
+	}
+	if !isServiceDataDirOwnerSID(owner) {
+		_ = windows.CloseHandle(h)
+		return windows.InvalidHandle, refusedNonPrivilegedDirErr(path, owner)
+	}
+	return h, nil
+}
+
+func inspectPreExistingWindowsDir(path string) error {
 	enableProcessPrivilege("SeBackupPrivilege")
 	h, _, err := openNoReparseDirHandleInfo(path, windows.READ_CONTROL)
 	if err != nil {
-		return false, fmt.Errorf("inspect pre-existing service directory %s: %w", path, err)
+		return fmt.Errorf("inspect pre-existing service directory %s: %w", path, err)
 	}
 	owner, oerr := inspectHandleOwnerSID(h, path)
 	_ = windows.CloseHandle(h)
 	if oerr != nil {
-		return false, oerr
+		return oerr
 	}
-	if isServiceDataDirOwnerSID(owner) {
-		return false, nil
+	if !isServiceDataDirOwnerSID(owner) {
+		return refusedNonPrivilegedDirErr(path, owner)
 	}
-	entries, rerr := os.ReadDir(path)
-	if rerr != nil {
-		return false, fmt.Errorf("%w: refusing pre-existing service directory %s owned by non-privileged principal %s (unable to inspect contents: %v); inspect and remove or quarantine this directory first", errRefusedWindowsObject, path, owner.String(), rerr)
-	}
-	if len(entries) > 0 {
-		return false, fmt.Errorf("%w: refusing to adopt non-empty pre-existing service directory %s owned by non-privileged principal %s into SYSTEM service dataDir; inspect and remove or quarantine this directory first", errRefusedWindowsObject, path, owner.String())
-	}
-	// Empty non-privileged directory: require an exclusive handle (dwShareMode = 0) proving
-	// no other process holds an open handle before allowing ownership reclaim.
-	hExcl, _, eerr := openNoReparseDirHandleInfoExclusive(path, windows.READ_CONTROL)
-	if eerr != nil {
-		return false, fmt.Errorf("%w: refusing to reclaim empty pre-existing service directory %s owned by non-privileged principal %s because an exclusive handle could not be acquired: %v", errRefusedWindowsObject, path, owner.String(), eerr)
-	}
-	_ = windows.CloseHandle(hExcl)
-	return true, nil
+	return nil
 }
 
-func inspectPreExistingWindowsTree(root string, exclusiveDirs map[string]bool, depth int) error {
+func inspectPreExistingWindowsTree(root string, depth int) error {
 	if depth > 16 {
 		return fmt.Errorf("service dataDir nesting exceeds safe depth limit at %s", root)
 	}
@@ -729,15 +870,10 @@ func inspectPreExistingWindowsTree(root string, exclusiveDirs map[string]bool, d
 			return fmt.Errorf("%w: refusing reparse point / symlink inside service dataDir: %s", errRefusedWindowsObject, child)
 		}
 		if entry.IsDir() {
-			needsExcl, derr := inspectPreExistingWindowsDir(child)
-			if derr != nil {
+			if derr := inspectPreExistingWindowsDir(child); derr != nil {
 				return derr
 			}
-			if needsExcl {
-				exclusiveDirs[strings.ToLower(filepath.Clean(child))] = true
-				continue
-			}
-			if err := inspectPreExistingWindowsTree(child, exclusiveDirs, depth+1); err != nil {
+			if err := inspectPreExistingWindowsTree(child, depth+1); err != nil {
 				return err
 			}
 		} else {
@@ -762,7 +898,7 @@ func inspectPreExistingWindowsTree(root string, exclusiveDirs map[string]bool, d
 	return nil
 }
 
-func createProtectedWindowsDir(path string, sd *windows.SECURITY_DESCRIPTOR) error {
+func createProtectedWindowsDirExclusive(path string, sd *windows.SECURITY_DESCRIPTOR) error {
 	ptr, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return err
@@ -771,13 +907,17 @@ func createProtectedWindowsDir(path string, sd *windows.SECURITY_DESCRIPTOR) err
 		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
 		SecurityDescriptor: sd,
 	}
-	if err := windows.CreateDirectory(ptr, sa); err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+	return windows.CreateDirectory(ptr, sa)
+}
+
+func createProtectedWindowsDir(path string, sd *windows.SECURITY_DESCRIPTOR) error {
+	if err := createProtectedWindowsDirExclusive(path, sd); err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
 		return err
 	}
 	return nil
 }
 
-func hardenWindowsTree(root string, adminSID *windows.SID, dirDACL, fileDACL *windows.ACL, exclusiveDirs map[string]bool, depth int) error {
+func hardenWindowsTree(root string, adminSID *windows.SID, dirDACL, fileDACL *windows.ACL, depth int) error {
 	if depth > 16 {
 		return fmt.Errorf("service dataDir nesting exceeds safe depth limit at %s", root)
 	}
@@ -795,29 +935,14 @@ func hardenWindowsTree(root string, adminSID *windows.SID, dirDACL, fileDACL *wi
 			return fmt.Errorf("refusing reparse point / symlink inside service dataDir: %s", child)
 		}
 		if entry.IsDir() {
-			if exclusiveDirs[strings.ToLower(filepath.Clean(child))] {
-				if err := hardenWindowsDirExclusive(child, adminSID, dirDACL); err != nil {
-					return err
-				}
-				if subEntries, serr := os.ReadDir(child); serr != nil || len(subEntries) > 0 {
-					return fmt.Errorf("%w: refusing reclaimed service directory %s that became non-empty during hardening", errRefusedWindowsObject, child)
-				}
-			} else {
-				if err := hardenWindowsDir(child, adminSID, dirDACL); err != nil {
-					return err
-				}
-			}
-			if err := verifyWindowsPathSecurity(child, true); err != nil {
+			if err := hardenWindowsDir(child, adminSID, dirDACL); err != nil {
 				return err
 			}
-			if err := hardenWindowsTree(child, adminSID, dirDACL, fileDACL, exclusiveDirs, depth+1); err != nil {
+			if err := hardenWindowsTree(child, adminSID, dirDACL, fileDACL, depth+1); err != nil {
 				return err
 			}
 		} else {
 			if err := hardenWindowsFile(child, adminSID, fileDACL); err != nil {
-				return err
-			}
-			if err := verifyWindowsPathSecurity(child, true); err != nil {
 				return err
 			}
 		}
@@ -826,6 +951,9 @@ func hardenWindowsTree(root string, adminSID *windows.SID, dirDACL, fileDACL *wi
 }
 
 func validateWindowsServiceDataDirPath(abs string) error {
+	if err := validateWindowsPathSegments(abs); err != nil {
+		return err
+	}
 	clean, err := expandAndRejectWindowsShortPath(abs)
 	if err != nil {
 		return err
@@ -985,7 +1113,12 @@ func verifyAndHardenServiceDataDir(dir string) error {
 		}
 	}
 
-	// Step 3: Verify existing ancestors above the hardened root BEFORE creating or mutating anything.
+	// Step 3: Verify the fixed volume root and existing ancestors above the hardened root BEFORE
+	// creating or mutating anything.
+	volRoot := filepath.VolumeName(abs) + `\`
+	if err := verifyWindowsSharedRootAncestor(volRoot); err != nil {
+		return err
+	}
 	for i := 0; i < hardenStart; i++ {
 		p := topDown[i]
 		if strings.EqualFold(filepath.Clean(p), filepath.Clean(programData)) {
@@ -999,22 +1132,31 @@ func verifyAndHardenServiceDataDir(dir string) error {
 		}
 	}
 
-	// Step 3.5: Inspect ownership of every pre-existing directory from hardenStart down to abs
-	// AND every pre-existing child inside abs BEFORE reclaiming ownership or applying ACLs.
-	// Refuse adopting any non-privileged pre-existing file or non-empty directory into SYSTEM service dataDir.
-	exclusiveDirs := map[string]bool{}
+	// Step 3.5: Open and verify ownership of every pre-existing directory from hardenStart down
+	// to abs (keeping handles open to eliminate close/reopen TOCTOU before hardening), AND inspect
+	// every pre-existing child inside abs BEFORE mutating anything. Never reclaim any non-privileged
+	// pre-existing directory in place, even when empty.
+	heldHandles := make([]windows.Handle, len(topDown))
+	for i := range heldHandles {
+		heldHandles[i] = windows.InvalidHandle
+	}
+	defer func() {
+		for _, h := range heldHandles {
+			if h != windows.InvalidHandle {
+				_ = windows.CloseHandle(h)
+			}
+		}
+	}()
 	for i := hardenStart; i < firstMissing && i < len(topDown); i++ {
 		p := topDown[i]
-		needsExcl, perr := inspectPreExistingWindowsDir(p)
+		h, perr := openAndInspectPreExistingWindowsDir(p)
 		if perr != nil {
 			return perr
 		}
-		if needsExcl {
-			exclusiveDirs[strings.ToLower(filepath.Clean(p))] = true
-		}
+		heldHandles[i] = h
 	}
 	if firstMissing == len(topDown) {
-		if err := inspectPreExistingWindowsTree(abs, exclusiveDirs, 0); err != nil {
+		if err := inspectPreExistingWindowsTree(abs, 0); err != nil {
 			return err
 		}
 	}
@@ -1040,33 +1182,29 @@ func verifyAndHardenServiceDataDir(dir string) error {
 		return fmt.Errorf("parse Administrators SID: %w", err)
 	}
 
-	// Step 4: Create and harden every directory from the managed root down to abs top-down.
-	// New directories are created directly with windowsServiceDirSDDL SecurityAttributes so there
-	// is no pre-hardening inheritance window.
+	// Step 4: Harden pre-existing directories via their retained handles and create/harden missing
+	// directories exclusively top-down with windowsServiceDirSDDL SecurityAttributes.
 	for i := hardenStart; i < len(topDown); i++ {
 		p := topDown[i]
-		if err := createProtectedWindowsDir(p, dirSD); err != nil {
+		if heldHandles[i] != windows.InvalidHandle {
+			h := heldHandles[i]
+			if err := hardenAndVerifyWindowsHandle(h, p, "service dataDir", adminSID, dirDACL); err != nil {
+				return err
+			}
+			_ = windows.CloseHandle(h)
+			heldHandles[i] = windows.InvalidHandle
+			continue
+		}
+		if err := createProtectedWindowsDirExclusive(p, dirSD); err != nil {
 			return fmt.Errorf("create service dataDir %s: %w", p, err)
 		}
-		if exclusiveDirs[strings.ToLower(filepath.Clean(p))] {
-			if err := hardenWindowsDirExclusive(p, adminSID, dirDACL); err != nil {
-				return err
-			}
-			if entries, rerr := os.ReadDir(p); rerr != nil || len(entries) > 0 {
-				return fmt.Errorf("%w: refusing reclaimed service directory %s that became non-empty during hardening", errRefusedWindowsObject, p)
-			}
-		} else {
-			if err := hardenWindowsDir(p, adminSID, dirDACL); err != nil {
-				return err
-			}
-		}
-		if err := verifyWindowsPathSecurity(p, true); err != nil {
+		if err := hardenWindowsDir(p, adminSID, dirDACL); err != nil {
 			return err
 		}
 	}
 
 	// Step 5: Harden all existing child directories and regular files under abs (rejecting reparse points & hardlinks).
-	if err := hardenWindowsTree(abs, adminSID, dirDACL, fileDACL, exclusiveDirs, 0); err != nil {
+	if err := hardenWindowsTree(abs, adminSID, dirDACL, fileDACL, 0); err != nil {
 		return err
 	}
 
@@ -1108,50 +1246,8 @@ func prepareElevatedDetachedDataDir(dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("validate elevated dataDir %s: %w", dir, err)
 	}
-	topDown := windowsTopDownChain(abs)
-	if len(topDown) == 0 {
-		return "", fmt.Errorf("invalid elevated dataDir %s", dir)
-	}
-	firstMissing := len(topDown)
-	for i, p := range topDown {
-		info, lerr := os.Lstat(p)
-		if lerr != nil {
-			if errors.Is(lerr, os.ErrNotExist) {
-				if firstMissing == len(topDown) {
-					firstMissing = i
-				}
-				continue
-			}
-			return "", fmt.Errorf("inspect elevated dataDir %s: %w", p, lerr)
-		}
-		reparse, rerr := hasReparsePoint(p)
-		if rerr != nil {
-			return "", fmt.Errorf("check reparse point on %s: %w", p, rerr)
-		}
-		if reparse || info.Mode()&os.ModeSymlink != 0 {
-			return "", fmt.Errorf("refusing reparse point / symlink in elevated dataDir path: %s", p)
-		}
-		if !info.IsDir() {
-			return "", fmt.Errorf("elevated dataDir ancestor %s is not a directory", p)
-		}
-	}
-	if firstMissing < len(topDown) {
-		dirSD, err := windows.SecurityDescriptorFromString(windowsServiceDirSDDL)
-		if err != nil {
-			return "", fmt.Errorf("parse elevated dataDir SDDL: %w", err)
-		}
-		for i := firstMissing; i < len(topDown); i++ {
-			if err := createProtectedWindowsDir(topDown[i], dirSD); err != nil {
-				return "", fmt.Errorf("create elevated dataDir %s: %w", topDown[i], err)
-			}
-		}
-	}
-	realPath, err := filepath.EvalSymlinks(abs)
-	if err != nil {
-		return "", fmt.Errorf("resolve canonical elevated dataDir %s: %w", abs, err)
-	}
-	if !strings.EqualFold(filepath.Clean(realPath), abs) {
-		return "", fmt.Errorf("refusing redirected elevated dataDir %s -> %s", abs, realPath)
+	if err := verifyAndHardenServiceDataDir(abs); err != nil {
+		return "", err
 	}
 	return abs, nil
 }
@@ -1167,6 +1263,10 @@ func verifyServiceBinarySafe(binPath string) error {
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return fmt.Errorf("core binary %s must be a regular non-symlink file", abs)
+	}
+	volRoot := filepath.VolumeName(abs) + `\`
+	if err := verifyWindowsSharedRootAncestor(volRoot); err != nil {
+		return err
 	}
 	for _, p := range windowsAncestorChain(abs) {
 		if err := verifyWindowsPathSecurity(p, true); err != nil {
