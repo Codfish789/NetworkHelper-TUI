@@ -15,7 +15,7 @@ func TestBuildServiceDefinitions(t *testing.T) {
 		"--mode service",
 		"Restart=on-failure",
 		"RuntimeDirectory=networkhelper-core",
-		"RuntimeDirectoryMode=0750",
+		"RuntimeDirectoryMode=0700",
 		"UMask=0077",
 	} {
 		if !strings.Contains(unit, want) {
