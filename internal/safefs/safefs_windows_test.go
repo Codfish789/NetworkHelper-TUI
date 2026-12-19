@@ -68,6 +68,17 @@ func TestWindowsCheckAndReadPrivateFile(t *testing.T) {
 		t.Fatalf("ReadBoundedPrivateFile failed: raw=%q err=%v", string(raw), err)
 	}
 
+	// 1b. Core-style OWNER RIGHTS (S-1-3-4 / "OW") protected DACL also succeeds because file owner is already verified.
+	owPath := filepath.Join(dir, "core-owner-rights.secret")
+	createWindowsFileWithSDDL(t, owPath, "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)", []byte("core-secret-value-abcdef"))
+	if err := CheckPrivateFile(owPath); err != nil {
+		t.Fatalf("expected OWNER RIGHTS (S-1-3-4) private file to pass CheckPrivateFile, got %v", err)
+	}
+	owRaw, err := ReadBoundedPrivateFile(owPath, 1024)
+	if err != nil || string(owRaw) != "core-secret-value-abcdef" {
+		t.Fatalf("ReadBoundedPrivateFile(OW) failed: raw=%q err=%v", string(owRaw), err)
+	}
+
 	// 2. Files readable/writable by Everyone (WD), BUILTIN\Users (BU), or Authenticated Users (AU) MUST be rejected.
 	badCases := []struct {
 		name string

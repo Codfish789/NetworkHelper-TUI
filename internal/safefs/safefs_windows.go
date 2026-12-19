@@ -65,6 +65,17 @@ func isAllowedPrivateOwnerSID(owner, currentUser *windows.SID) bool {
 	return currentUser != nil && currentUser.IsValid() && owner.Equals(currentUser)
 }
 
+// isAllowedPrivateACESID validates an allow-ACE principal SID inside a DACL whose file owner
+// has already been verified via isAllowedPrivateOwnerSID. It additionally permits S-1-3-4
+// (OWNER RIGHTS / SDDL "OW"), which Windows grants strictly to the verified file owner
+// (used by NetworkHelper-Core's private file SDDL).
+func isAllowedPrivateACESID(sid, currentUser *windows.SID) bool {
+	if isAllowedPrivateOwnerSID(sid, currentUser) {
+		return true
+	}
+	return sid != nil && sid.IsValid() && sid.String() == "S-1-3-4"
+}
+
 func isKnownNonAllowACEType(aceType byte) bool {
 	switch aceType {
 	case aceTypeAccessDenied,
@@ -152,7 +163,7 @@ func inspectPrivateWindowsDACL(path string, dacl *windows.ACL, currentUser *wind
 			if !ok {
 				return fmt.Errorf("malformed SID in ACE %d on %s", i, path)
 			}
-			if !isAllowedPrivateOwnerSID(sid, currentUser) {
+			if !isAllowedPrivateACESID(sid, currentUser) {
 				return fmt.Errorf("refusing private file %s accessible to unauthorized principal %s (restrict ACL to owner/SYSTEM/Administrators)", path, sid.String())
 			}
 
@@ -176,7 +187,7 @@ func inspectPrivateWindowsDACL(path string, dacl *windows.ACL, currentUser *wind
 			if !ok {
 				return fmt.Errorf("malformed object ACE %d SID on %s", i, path)
 			}
-			if !isAllowedPrivateOwnerSID(sid, currentUser) {
+			if !isAllowedPrivateACESID(sid, currentUser) {
 				return fmt.Errorf("refusing private file %s with object ACE accessible to unauthorized principal %s", path, sid.String())
 			}
 
