@@ -274,12 +274,64 @@ func (a *App) menuProxyAndCA(ctx context.Context) {
 	}
 }
 
+func (a *App) persistModeLabel(effectiveMode string) string {
+	switch effectiveMode {
+	case "service":
+		return i18n.T(a.lang, "core_persist_mode_service")
+	case "detached":
+		return i18n.T(a.lang, "core_persist_mode_detached")
+	case "remote":
+		return i18n.T(a.lang, "core_persist_mode_remote")
+	case "stopped":
+		return i18n.T(a.lang, "core_persist_mode_stopped")
+	default:
+		return i18n.T(a.lang, "core_persist_mode_session")
+	}
+}
+
+func (a *App) formatCorePersistSummary(snap client.Snapshot, coreOnline bool) (bool, string) {
+	if a.corePersistStatusFn != nil {
+		if st := a.corePersistStatusFn(context.Background()); st != nil {
+			a.persistCore = st.Enabled
+			return st.Enabled || st.EffectiveMode == "service", a.persistModeLabel(st.EffectiveMode)
+		}
+	}
+	if coreOnline && strings.EqualFold(strings.TrimSpace(snap.Info.Mode), "service") {
+		return true, a.persistModeLabel("service")
+	}
+	if a.persistCore {
+		if coreOnline {
+			return true, a.persistModeLabel("detached")
+		}
+		return true, a.persistModeLabel("stopped")
+	}
+	if coreOnline {
+		return false, a.persistModeLabel("session")
+	}
+	return false, a.persistModeLabel("stopped")
+}
+
 func (a *App) menuCoreAndService(ctx context.Context) {
 	svc := coremgr.StatusService(ctx)
+	persistOn := a.persistCore
+	modeKey := "session"
+	if a.corePersistStatusFn != nil {
+		if st := a.corePersistStatusFn(ctx); st != nil {
+			persistOn = st.Enabled
+			a.persistCore = st.Enabled
+			modeKey = st.EffectiveMode
+		}
+	} else if svc.Running {
+		modeKey = "service"
+	} else if persistOn {
+		modeKey = "detached"
+	}
 	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "core_header", sanitizeTerminalText(svc.Platform), sanitizeTerminalText(svc.Manager)))
 	fmt.Fprintln(a.out, i18n.T(a.lang, "core_svc_line", svc.Installed, svc.Running, sanitizeTerminalText(svc.Detail)))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "core_persist_line", a.onOffLabel(persistOn), a.persistModeLabel(modeKey)))
 	fmt.Fprintln(a.out, i18n.T(a.lang, "core_menu_1"))
 	fmt.Fprintln(a.out, i18n.T(a.lang, "core_menu_2"))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "core_menu_3", a.onOffLabel(persistOn)))
 	c, ok := a.prompt(ctx, "core> ")
 	if !ok {
 		return
@@ -321,6 +373,34 @@ func (a *App) menuCoreAndService(ctx context.Context) {
 		} else {
 			fmt.Fprintln(a.out, i18n.T(a.lang, "svc_removed"))
 		}
+	case "5":
+		next := !persistOn
+		if a.webCfgPath != "" {
+			cfg, err := webui.LoadConfig(a.webCfgPath)
+			if err != nil {
+				a.printOpFailed(err)
+				return
+			}
+			cfg.PersistCore = next
+			if err := webui.SaveConfig(a.webCfgPath, cfg); err != nil {
+				a.printOpFailed(err)
+				return
+			}
+		}
+		a.persistCore = next
+		a.web.SyncPersistCore(next)
+		if a.onPersistCoreChange != nil {
+			if err := a.onPersistCoreChange(ctx, next); err != nil {
+				a.printOpFailed(err)
+				return
+			}
+		}
+		if next {
+			fmt.Fprintln(a.out, i18n.T(a.lang, "core_persist_enabled"))
+		} else {
+			fmt.Fprintln(a.out, i18n.T(a.lang, "core_persist_disabled"))
+		}
+		a.refreshClient()
 	}
 }
 

@@ -230,6 +230,8 @@ func run(args []string) int {
 			fmt.Fprintf(os.Stderr, "unexpected tui arguments: %v\n", subArgs)
 			return 2
 		}
+		sess, hooks, onPersistChange, persistStatusFn := initCoreSession(ctx, prov, g, seen["core-url"], persistedWebCfg.PersistCore)
+		defer sess.OnSessionExit(context.Background(), hooks)
 		app := tui.New(tui.Options{
 			ClientProvider:       prov,
 			Lang:                 lang,
@@ -238,6 +240,9 @@ func run(args []string) int {
 			CoreIPCExplicit:      seen["core-ipc"],
 			DataDir:              g.dataDir,
 			DataDirExplicit:      seen["data-dir"],
+			PersistCore:          persistedWebCfg.PersistCore,
+			OnPersistCoreChange:  onPersistChange,
+			CorePersistStatusFn:  persistStatusFn,
 			WebUIConfig:          &effectiveWebCfg,
 			WebUIPersistedConfig: &persistedWebCfg,
 			WebUIConfigPath:      webCfgPath,
@@ -252,7 +257,9 @@ func run(args []string) int {
 		if len(subArgs) > 0 && strings.EqualFold(strings.TrimSpace(subArgs[0]), "service") {
 			return runWebUIServiceCommand(ctx, g, seen, subArgs[1:])
 		}
-		return runWebUICommand(ctx, prov, persistedWebCfg, effectiveWebCfg, webCfgPath, subArgs)
+		sess, hooks, onPersistChange, persistStatusFn := initCoreSession(ctx, prov, g, seen["core-url"], persistedWebCfg.PersistCore)
+		defer sess.OnSessionExit(context.Background(), hooks)
+		return runWebUICommand(ctx, prov, persistedWebCfg, effectiveWebCfg, webCfgPath, onPersistChange, persistStatusFn, subArgs)
 
 	case "status":
 		return runStatusCommand(ctx, cli, subArgs, g.asJSON)

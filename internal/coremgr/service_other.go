@@ -10,6 +10,12 @@ import (
 
 func configureDetached(_ *exec.Cmd) {}
 
+func configureManaged(_ *exec.Cmd) {}
+
+func bindManagedParentDeath(_ int) (func(), error) {
+	return nil, nil
+}
+
 func platformServiceStatus(_ context.Context) ServiceStatus {
 	return ServiceStatus{Platform: "other", Manager: "unsupported", Detail: "unsupported OS"}
 }

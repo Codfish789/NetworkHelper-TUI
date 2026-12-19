@@ -23,6 +23,7 @@ const windowsWebUITaskName = "NetworkHelper-WebUI"
 const windowsDesktopServiceName = "NetworkHelperService"
 const defaultWindowsCoreIPC = `\\.\pipe\networkhelper-core`
 const createNoWindow = 0x08000000
+const createNewProcessGroup = 0x00000200
 const detachedProcess = 0x00000008
 
 // Protected SDDL granting full control strictly to SYSTEM and local Administrators.
@@ -32,8 +33,50 @@ const windowsServiceFileSDDL = "D:P(A;;FA;;;SY)(A;;FA;;;BA)"
 func configureDetached(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
-		CreationFlags: createNoWindow | detachedProcess,
+		CreationFlags: createNoWindow | createNewProcessGroup | detachedProcess,
 	}
+}
+
+func configureManaged(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: createNoWindow,
+	}
+}
+
+func bindManagedParentDeath(pid int) (func(), error) {
+	if pid <= 0 {
+		return nil, nil
+	}
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(
+		job,
+		windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
+	); err != nil {
+		_ = windows.CloseHandle(job)
+		return nil, err
+	}
+	proc, err := windows.OpenProcess(windows.PROCESS_SET_QUOTA|windows.PROCESS_TERMINATE, false, uint32(pid))
+	if err != nil {
+		_ = windows.CloseHandle(job)
+		return nil, err
+	}
+	assignErr := windows.AssignProcessToJobObject(job, proc)
+	_ = windows.CloseHandle(proc)
+	if assignErr != nil {
+		_ = windows.CloseHandle(job)
+		return nil, assignErr
+	}
+	return func() {
+		_ = windows.CloseHandle(job)
+	}, nil
 }
 
 func runHidden(ctx context.Context, binPath string, args ...string) (string, error) {

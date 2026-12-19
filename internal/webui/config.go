@@ -31,6 +31,7 @@ type Config struct {
 	Token       string `json:"token,omitempty"`
 	TLSCertFile string `json:"tlsCertFile,omitempty"`
 	TLSKeyFile  string `json:"tlsKeyFile,omitempty"`
+	PersistCore bool   `json:"persistCore,omitempty"`
 }
 
 // DefaultConfig returns the default WebUI settings (127.0.0.1 loopback only, token auth enabled).
@@ -42,13 +43,17 @@ func DefaultConfig() Config {
 	}
 }
 
-func configEqual(a, b Config) bool {
+func serverConfigEqual(a, b Config) bool {
 	return a.Listen == b.Listen &&
 		a.AllowLAN == b.AllowLAN &&
 		a.RequireAuth == b.RequireAuth &&
 		subtle.ConstantTimeCompare([]byte(a.Token), []byte(b.Token)) == 1 &&
 		a.TLSCertFile == b.TLSCertFile &&
 		a.TLSKeyFile == b.TLSKeyFile
+}
+
+func configEqual(a, b Config) bool {
+	return serverConfigEqual(a, b) && a.PersistCore == b.PersistCore
 }
 
 func isValidStaticToken(tok string) bool {

@@ -69,35 +69,50 @@ type updateCheckFlight struct {
 	err  error
 }
 
+// CorePersistStatus reports live NetworkHelper-Core background persistence status to the WebUI.
+type CorePersistStatus struct {
+	Enabled          bool   `json:"enabled"`
+	Active           bool   `json:"active"`
+	EffectiveMode    string `json:"effectiveMode"` // "service" | "detached" | "session" | "remote" | "stopped"
+	ServiceInstalled bool   `json:"serviceInstalled"`
+	ServiceRunning   bool   `json:"serviceRunning"`
+	ManagedPID       int    `json:"managedPid,omitempty"`
+}
+
 // Options configures the built-in WebUI server.
 // DefaultConfig() uses Listen 127.0.0.1:35567, AllowLAN false, and RequireAuth true.
 type Options struct {
-	Listen             string
-	AllowLAN           bool
-	RequireAuth        bool
-	Token              string
-	TLSCertFile        string
-	TLSKeyFile         string
-	ConfigPath         string
-	PersistedConfig    *Config // Optional base persisted config when CLI overrides are active for this run only.
-	Client             *client.Client
-	ClientProvider     func() *client.Client
-	OnCoreUnauthorized func()
+	Listen              string
+	AllowLAN            bool
+	RequireAuth         bool
+	Token               string
+	TLSCertFile         string
+	TLSKeyFile          string
+	PersistCore         bool
+	ConfigPath          string
+	PersistedConfig     *Config // Optional base persisted config when CLI overrides are active for this run only.
+	Client              *client.Client
+	ClientProvider      func() *client.Client
+	OnCoreUnauthorized  func()
+	OnPersistCoreChange func(ctx context.Context, enabled bool) error
+	CorePersistStatusFn func(ctx context.Context) *CorePersistStatus
 }
 
 // PublicConfig is the non-secret view of WebUI configuration returned over HTTP.
 type PublicConfig struct {
-	Version         string `json:"version,omitempty"`
-	Listen          string `json:"listen,omitempty"`
-	AllowLAN        bool   `json:"allowLan"`
-	RequireAuth     bool   `json:"requireAuth"`
-	AuthActive      bool   `json:"authActive"`
-	TokenConfigured bool   `json:"tokenConfigured"`
-	TLSCertFile     string `json:"tlsCertFile,omitempty"`
-	TLSKeyFile      string `json:"tlsKeyFile,omitempty"`
-	TLSEnabled      bool   `json:"tlsEnabled"`
-	Persistable     bool   `json:"persistable"`
-	RestartRequired bool   `json:"restartRequired"`
+	Version         string             `json:"version,omitempty"`
+	Listen          string             `json:"listen,omitempty"`
+	AllowLAN        bool               `json:"allowLan"`
+	RequireAuth     bool               `json:"requireAuth"`
+	AuthActive      bool               `json:"authActive"`
+	TokenConfigured bool               `json:"tokenConfigured"`
+	TLSCertFile     string             `json:"tlsCertFile,omitempty"`
+	TLSKeyFile      string             `json:"tlsKeyFile,omitempty"`
+	TLSEnabled      bool               `json:"tlsEnabled"`
+	PersistCore     bool               `json:"persistCore"`
+	CorePersistence *CorePersistStatus `json:"corePersistence,omitempty"`
+	Persistable     bool               `json:"persistable"`
+	RestartRequired bool               `json:"restartRequired"`
 }
 
 type configPatchRequest struct {
@@ -108,6 +123,7 @@ type configPatchRequest struct {
 	ClearToken  bool    `json:"clearToken,omitempty"`
 	TLSCertFile *string `json:"tlsCertFile,omitempty"`
 	TLSKeyFile  *string `json:"tlsKeyFile,omitempty"`
+	PersistCore *bool   `json:"persistCore,omitempty"`
 }
 
 // Server serves the embedded WebUI SPA and proxies /api/v1/* calls to NetworkHelper-Core.
@@ -124,6 +140,8 @@ type Server struct {
 	cli                  *client.Client
 	cliProvider          func() *client.Client
 	onCoreUnauth         func()
+	onPersistCoreChange  func(ctx context.Context, enabled bool) error
+	corePersistStatusFn  func(ctx context.Context) *CorePersistStatus
 	updateCheckFn        func(context.Context) (updater.CheckResult, error)
 	coreUpdateCheckFn    func(context.Context, string) (updater.CheckResult, error)
 	proxyBodyReadTimeout time.Duration
@@ -166,12 +184,13 @@ func NewServer(opts Options) *Server {
 		Token:       opts.Token,
 		TLSCertFile: opts.TLSCertFile,
 		TLSKeyFile:  opts.TLSKeyFile,
+		PersistCore: opts.PersistCore,
 	})
 	savedCfg := effectiveCfg
 	var overrideCfg *Config
 	if opts.PersistedConfig != nil {
 		savedCfg = NormalizeConfig(*opts.PersistedConfig)
-		if !configEqual(savedCfg, effectiveCfg) {
+		if !serverConfigEqual(savedCfg, effectiveCfg) {
 			cp := effectiveCfg
 			overrideCfg = &cp
 		}
@@ -183,6 +202,8 @@ func NewServer(opts Options) *Server {
 		cli:                   opts.Client,
 		cliProvider:           opts.ClientProvider,
 		onCoreUnauth:          opts.OnCoreUnauthorized,
+		onPersistCoreChange:   opts.OnPersistCoreChange,
+		corePersistStatusFn:   opts.CorePersistStatusFn,
 		proxyBodyReadTimeout:  defaultBodyDeadline,
 		proxyMaxBodyBytes:     maxProxyBodyBytes,
 		sseWriteTimeout:       sseWriteDeadline,
@@ -536,9 +557,20 @@ func (s *Server) Running() (bool, string) {
 	return s.running, s.url
 }
 
+// SyncPersistCore updates the in-memory saved PersistCore flag when changed externally (e.g. via TUI menu).
+func (s *Server) SyncPersistCore(enabled bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.savedCfg.PersistCore = enabled
+	s.activeCfg.PersistCore = enabled
+	s.mu.Unlock()
+}
+
 func (s *Server) publicConfigLocked() PublicConfig {
 	cfg := s.savedCfg
-	restartRequired := s.running && !configEqual(cfg, s.activeCfg)
+	restartRequired := s.running && !serverConfigEqual(cfg, s.activeCfg)
 	return PublicConfig{
 		Version:         buildinfo.Version,
 		Listen:          cfg.Listen,
@@ -549,6 +581,7 @@ func (s *Server) publicConfigLocked() PublicConfig {
 		TLSCertFile:     cfg.TLSCertFile,
 		TLSKeyFile:      cfg.TLSKeyFile,
 		TLSEnabled:      cfg.TLSCertFile != "" && cfg.TLSKeyFile != "",
+		PersistCore:     cfg.PersistCore,
 		Persistable:     s.configPath != "",
 		RestartRequired: restartRequired,
 	}
@@ -967,7 +1000,11 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 		}
 		s.mu.Lock()
 		pub := s.publicConfigLocked()
+		statusFn := s.corePersistStatusFn
 		s.mu.Unlock()
+		if statusFn != nil {
+			pub.CorePersistence = statusFn(r.Context())
+		}
 		writeJSON(w, http.StatusOK, pub)
 
 	case http.MethodPatch:
@@ -1061,6 +1098,11 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 		if patch.TLSKeyFile != nil {
 			next.TLSKeyFile = strings.TrimSpace(*patch.TLSKeyFile)
 		}
+		persistChanged := false
+		if patch.PersistCore != nil {
+			persistChanged = *patch.PersistCore != next.PersistCore
+			next.PersistCore = *patch.PersistCore
+		}
 
 		next = NormalizeConfig(next)
 		if err := ValidateConfig(next); err != nil {
@@ -1076,9 +1118,27 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 
 		s.mu.Lock()
 		s.savedCfg = next
-		s.overrideCfg = nil
+		s.activeCfg.PersistCore = next.PersistCore
+		if patch.Listen != nil || patch.AllowLAN != nil || patch.RequireAuth != nil || patch.Token != nil || patch.ClearToken || patch.TLSCertFile != nil || patch.TLSKeyFile != nil {
+			s.overrideCfg = nil
+		}
+		onPersistChange := s.onPersistCoreChange
+		statusFn := s.corePersistStatusFn
+		s.mu.Unlock()
+
+		if persistChanged && onPersistChange != nil {
+			if err := onPersistChange(r.Context(), next.PersistCore); err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "PERSIST_TRANSITION_FAILED", err.Error())
+				return
+			}
+		}
+
+		s.mu.Lock()
 		pub := s.publicConfigLocked()
 		s.mu.Unlock()
+		if statusFn != nil {
+			pub.CorePersistence = statusFn(r.Context())
+		}
 		writeJSON(w, http.StatusOK, pub)
 
 	default:

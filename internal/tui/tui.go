@@ -27,19 +27,23 @@ type scanLine struct {
 
 // App drives the interactive terminal UI controlling NetworkHelper-Core via API v1.
 type App struct {
-	in              io.Reader
-	out             io.Writer
-	cliMu           sync.RWMutex
-	cli             *client.Client
-	cliProvider     *client.Provider
-	ownsProvider    bool
-	web             *webui.Server
-	lang            i18n.Lang
-	coreBin         string
-	coreIPC         string
-	coreIPCExplicit bool
-	dataDir         string
-	dataDirExplicit bool
+	in                  io.Reader
+	out                 io.Writer
+	cliMu               sync.RWMutex
+	cli                 *client.Client
+	cliProvider         *client.Provider
+	ownsProvider        bool
+	web                 *webui.Server
+	webCfgPath          string
+	lang                i18n.Lang
+	coreBin             string
+	coreIPC             string
+	coreIPCExplicit     bool
+	dataDir             string
+	dataDirExplicit     bool
+	persistCore         bool
+	onPersistCoreChange func(ctx context.Context, enabled bool) error
+	corePersistStatusFn func(ctx context.Context) *webui.CorePersistStatus
 
 	linesOnce sync.Once
 	lineCh    chan scanLine
@@ -59,6 +63,9 @@ type Options struct {
 	CoreIPCExplicit      bool
 	DataDir              string
 	DataDirExplicit      bool
+	PersistCore          bool
+	OnPersistCoreChange  func(ctx context.Context, enabled bool) error
+	CorePersistStatusFn  func(ctx context.Context) *webui.CorePersistStatus
 	WebUIListen          string
 	WebUIConfig          *webui.Config
 	WebUIPersistedConfig *webui.Config
@@ -97,18 +104,27 @@ func New(opts Options) *App {
 		ownsProv = true
 	}
 
+	persistCore := opts.PersistCore || webCfg.PersistCore
+	if opts.WebUIPersistedConfig != nil && opts.WebUIPersistedConfig.PersistCore {
+		persistCore = true
+	}
+
 	app := &App{
-		in:              in,
-		out:             out,
-		cli:             opts.Client,
-		cliProvider:     cliProv,
-		ownsProvider:    ownsProv,
-		lang:            opts.Lang,
-		coreBin:         opts.CoreBinary,
-		coreIPC:         opts.CoreIPC,
-		coreIPCExplicit: opts.CoreIPCExplicit,
-		dataDir:         opts.DataDir,
-		dataDirExplicit: opts.DataDirExplicit,
+		in:                  in,
+		out:                 out,
+		cli:                 opts.Client,
+		cliProvider:         cliProv,
+		ownsProvider:        ownsProv,
+		webCfgPath:          webCfgPath,
+		lang:                opts.Lang,
+		coreBin:             opts.CoreBinary,
+		coreIPC:             opts.CoreIPC,
+		coreIPCExplicit:     opts.CoreIPCExplicit,
+		dataDir:             opts.DataDir,
+		dataDirExplicit:     opts.DataDirExplicit,
+		persistCore:         persistCore,
+		onPersistCoreChange: opts.OnPersistCoreChange,
+		corePersistStatusFn: opts.CorePersistStatusFn,
 	}
 	app.web = webui.NewServer(webui.Options{
 		Listen:             webCfg.Listen,
@@ -117,11 +133,20 @@ func New(opts Options) *App {
 		Token:              webCfg.Token,
 		TLSCertFile:        webCfg.TLSCertFile,
 		TLSKeyFile:         webCfg.TLSKeyFile,
+		PersistCore:        persistCore,
 		ConfigPath:         webCfgPath,
 		PersistedConfig:    opts.WebUIPersistedConfig,
 		Client:             opts.Client,
 		ClientProvider:     app.currentClient,
 		OnCoreUnauthorized: app.refreshClient,
+		OnPersistCoreChange: func(ctx context.Context, enabled bool) error {
+			app.persistCore = enabled
+			if app.onPersistCoreChange != nil {
+				return app.onPersistCoreChange(ctx, enabled)
+			}
+			return nil
+		},
+		CorePersistStatusFn: opts.CorePersistStatusFn,
 	})
 	return app
 }
@@ -397,6 +422,8 @@ func (a *App) renderDashboard(snap client.Snapshot, err error) {
 	} else {
 		fmt.Fprintf(a.out, "  %-16s: %s\n", i18n.T(a.lang, "webui_status"), i18n.T(a.lang, "stopped"))
 	}
+	persistEnabled, persistModeLabel := a.formatCorePersistSummary(snap, err == nil)
+	fmt.Fprintf(a.out, "  %-16s: %s (%s)\n", i18n.T(a.lang, "core_persist_status"), a.onOffLabel(persistEnabled), persistModeLabel)
 
 	fmt.Fprintf(a.out, "%s\n", sep)
 	for _, k := range []string{

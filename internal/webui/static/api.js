@@ -22,6 +22,8 @@
     tlsCertFile: "",
     tlsKeyFile: "",
     tlsEnabled: false,
+    persistCore: false,
+    corePersistence: null,
     persistable: false,
     restartRequired: false,
   };

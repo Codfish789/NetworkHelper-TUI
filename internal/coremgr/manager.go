@@ -206,6 +206,11 @@ var isProcessElevatedFn = isProcessElevated
 // StartDetached spawns networkhelper-core in the background, reaps it cleanly if it exits
 // while the parent stays alive, and waits briefly for core-endpoint.json matching the child PID.
 func StartDetached(opts LaunchOptions) (int, error) {
+	pid, _, _, _, err := startCoreProcess(opts, true)
+	return pid, err
+}
+
+func startCoreProcess(opts LaunchOptions, detached bool) (int, *exec.Cmd, <-chan error, func(), error) {
 	elevated := isProcessElevatedFn()
 	var (
 		bin string
@@ -219,7 +224,7 @@ func StartDetached(opts LaunchOptions) (int, error) {
 			} {
 				trimmed := strings.TrimSpace(pair[1])
 				if strings.HasPrefix(trimmed, `\\`) || strings.HasPrefix(trimmed, "//") {
-					return 0, fmt.Errorf("refusing UNC or device path for %s: %s", pair[0], pair[1])
+					return 0, nil, nil, nil, fmt.Errorf("refusing UNC or device path for %s: %s", pair[0], pair[1])
 				}
 			}
 		}
@@ -231,25 +236,25 @@ func StartDetached(opts LaunchOptions) (int, error) {
 			{"controlIPC", opts.ControlIPC},
 		} {
 			if err := ValidateServiceArg(pair[0], pair[1]); err != nil {
-				return 0, err
+				return 0, nil, nil, nil, err
 			}
 		}
 		if opts.ControlIPC != "" {
 			if err := validateServiceControlIPC(opts.ControlIPC); err != nil {
-				return 0, err
+				return 0, nil, nil, nil, err
 			}
 		}
 		bin, err = FindCoreBinaryForService(opts.CoreBinary)
 		if err != nil {
-			return 0, err
+			return 0, nil, nil, nil, err
 		}
 		if err := verifyServiceBinarySafe(bin); err != nil {
-			return 0, err
+			return 0, nil, nil, nil, err
 		}
 	} else {
 		bin, err = FindCoreBinary(opts.CoreBinary)
 		if err != nil {
-			return 0, err
+			return 0, nil, nil, nil, err
 		}
 	}
 	dataDir := opts.DataDir
@@ -263,11 +268,11 @@ func StartDetached(opts LaunchOptions) (int, error) {
 	if elevated {
 		dataDir, err = prepareElevatedDetachedDataDir(dataDir)
 		if err != nil {
-			return 0, err
+			return 0, nil, nil, nil, err
 		}
 	} else {
 		if err := os.MkdirAll(dataDir, 0o700); err != nil {
-			return 0, fmt.Errorf("create dataDir: %w", err)
+			return 0, nil, nil, nil, fmt.Errorf("create dataDir: %w", err)
 		}
 	}
 
@@ -287,20 +292,31 @@ func StartDetached(opts LaunchOptions) (int, error) {
 		logFile, err = safefs.OpenAppendRegularNoFollow(logPath, 0o600)
 	}
 	if err != nil {
-		return 0, fmt.Errorf("open core log: %w", err)
+		return 0, nil, nil, nil, fmt.Errorf("open core log: %w", err)
 	}
 
 	cmd := exec.Command(bin, args...)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
-	configureDetached(cmd)
+	if detached {
+		configureDetached(cmd)
+	} else {
+		configureManaged(cmd)
+	}
 
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
-		return 0, fmt.Errorf("start %s: %w", bin, err)
+		return 0, nil, nil, nil, fmt.Errorf("start %s: %w", bin, err)
 	}
 	pid := cmd.Process.Pid
 	_ = logFile.Close()
+
+	var deathCleanup func()
+	if !detached {
+		if c, berr := bindManagedParentDeath(pid); berr == nil {
+			deathCleanup = c
+		}
+	}
 
 	// Reap the child in the background to prevent zombies in long-lived nhctl tui sessions
 	// and detect immediate startup crashes cleanly.
@@ -317,16 +333,19 @@ func StartDetached(opts LaunchOptions) (int, error) {
 
 	for {
 		if epPID, ok := readEndpointPID(epPath); ok && epPID == pid {
-			return pid, nil
+			return pid, cmd, exitedCh, deathCleanup, nil
 		}
 		select {
 		case exitErr := <-exitedCh:
-			if exitErr != nil {
-				return 0, fmt.Errorf("networkhelper-core (pid %d) exited immediately: %w (see %s)", pid, exitErr, logPath)
+			if deathCleanup != nil {
+				deathCleanup()
 			}
-			return 0, fmt.Errorf("networkhelper-core (pid %d) exited immediately with status 0 (see %s)", pid, logPath)
+			if exitErr != nil {
+				return 0, nil, nil, nil, fmt.Errorf("networkhelper-core (pid %d) exited immediately: %w (see %s)", pid, exitErr, logPath)
+			}
+			return 0, nil, nil, nil, fmt.Errorf("networkhelper-core (pid %d) exited immediately with status 0 (see %s)", pid, logPath)
 		case <-timeout.C:
-			return pid, nil
+			return pid, cmd, exitedCh, deathCleanup, nil
 		case <-ticker.C:
 		}
 	}

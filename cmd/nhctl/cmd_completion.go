@@ -132,8 +132,10 @@ _nhctl_completions() {
         core)
             if [[ "${sub}" == "update" ]]; then
                 COMPREPLY=( $(compgen -W "check apply" -- "${cur}") )
+            elif [[ "${sub}" == "persist" ]]; then
+                COMPREPLY=( $(compgen -W "status on off" -- "${cur}") )
             else
-                COMPREPLY=( $(compgen -W "status start stop restart path update" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "status start stop restart persist path update" -- "${cur}") )
             fi
             ;;
         update)
@@ -236,7 +238,7 @@ _nhctl() {
         speed-test) _values 'action' status start stop run config ;;
         service) _values 'action' status install uninstall ;;
         webui|ui) _values 'action' service ;;
-        core) _values 'action' status start stop restart path update ;;
+        core) _values 'action' status start stop restart persist path update ;;
         update) _values 'action' check apply ;;
         completion) _values 'shell' bash zsh fish powershell ;;
         redirect) _values 'action' status install remove ;;
@@ -277,7 +279,7 @@ complete -c nhctl -n '__fish_seen_subcommand_from speed-test' -a 'status start s
 complete -c nhctl -n '__fish_seen_subcommand_from service' -a 'status install uninstall'
 complete -c nhctl -n '__fish_seen_subcommand_from webui' -a 'service'
 complete -c nhctl -n '__fish_seen_subcommand_from webui; and __fish_seen_subcommand_from service' -a 'status install uninstall'
-complete -c nhctl -n '__fish_seen_subcommand_from core' -a 'status start stop restart path update'
+complete -c nhctl -n '__fish_seen_subcommand_from core' -a 'status start stop restart persist path update'
 complete -c nhctl -n '__fish_seen_subcommand_from core; and __fish_seen_subcommand_from update' -a 'check apply'
 complete -c nhctl -n '__fish_seen_subcommand_from update' -a 'check apply'
 complete -c nhctl -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish powershell'
@@ -330,7 +332,7 @@ Register-ArgumentCompleter -Native -CommandName nhctl -ScriptBlock {
             'speed-test' { $candidates = @('status','start','stop','run','config') }
             'service'    { $candidates = @('status','install','uninstall') }
             'webui'      { $candidates = if ($sub -eq 'service') { @('status','install','uninstall') } else { @('service') } }
-            'core'       { $candidates = if ($sub -eq 'update') { @('check','apply') } else { @('status','start','stop','restart','path','update') } }
+            'core'       { $candidates = if ($sub -eq 'update') { @('check','apply') } elseif ($sub -eq 'persist') { @('status','on','off') } else { @('status','start','stop','restart','persist','path','update') } }
             'update'     { $candidates = @('check','apply') }
             'completion' { $candidates = @('bash','zsh','fish','powershell') }
             'redirect'   { $candidates = @('status','install','remove') }

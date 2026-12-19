@@ -26,22 +26,100 @@ func isValidProxySNIMode(mode string) bool {
 	}
 }
 
-func runWebUICommand(ctx context.Context, prov *client.Provider, persistedCfg, effectiveCfg webui.Config, webCfgPath string, subArgs []string) int {
+func initCoreSession(
+	ctx context.Context,
+	prov *client.Provider,
+	g globalOpts,
+	isRemote bool,
+	persistCore bool,
+) (
+	*coremgr.SessionController,
+	coremgr.SessionHooks,
+	func(context.Context, bool) error,
+	func(context.Context) *webui.CorePersistStatus,
+) {
+	launchOpts := coremgr.LaunchOptions{
+		CoreBinary: g.coreBin,
+		DataDir:    g.dataDir,
+		ControlIPC: g.coreIPC,
+	}
+	sess := coremgr.NewSessionController(launchOpts, isRemote, persistCore)
+	hooks := coremgr.SessionHooks{
+		ProbeMode: func(pctx context.Context) (string, int, bool) {
+			cctx, cancel := context.WithTimeout(pctx, 1500*time.Millisecond)
+			defer cancel()
+			snap, err := prov.Current().Snapshot(cctx)
+			if err != nil {
+				return "", 0, false
+			}
+			return snap.Info.Mode, snap.Info.PID, true
+		},
+		SchedulerRunning: func(pctx context.Context) bool {
+			cctx, cancel := context.WithTimeout(pctx, 1500*time.Millisecond)
+			defer cancel()
+			snap, err := prov.Current().Snapshot(cctx)
+			return err == nil && snap.Scheduler.Running
+		},
+		StartScheduler: func(pctx context.Context) error {
+			cctx, cancel := context.WithTimeout(pctx, 2*time.Second)
+			defer cancel()
+			_, err := prov.Current().SchedulerStart(cctx, nil, nil)
+			return err
+		},
+		ShutdownCore: func(pctx context.Context) error {
+			return prov.Current().ShutdownCore(pctx)
+		},
+		RefreshClient: func() {
+			prov.Refresh()
+		},
+	}
+	// Best-effort auto-start local Core when not already running (ignores missing binary on remote-only hosts).
+	_, _, _ = sess.EnsureStarted(ctx, hooks)
+
+	onPersistChange := func(pctx context.Context, enabled bool) error {
+		return sess.SetPersist(pctx, enabled, hooks)
+	}
+	persistStatusFn := func(pctx context.Context) *webui.CorePersistStatus {
+		st := sess.Status(pctx, hooks)
+		return &webui.CorePersistStatus{
+			Enabled:          st.Enabled,
+			Active:           st.Active,
+			EffectiveMode:    st.EffectiveMode,
+			ServiceInstalled: st.ServiceInstalled,
+			ServiceRunning:   st.ServiceRunning,
+			ManagedPID:       st.ManagedPID,
+		}
+	}
+	return sess, hooks, onPersistChange, persistStatusFn
+}
+
+func runWebUICommand(
+	ctx context.Context,
+	prov *client.Provider,
+	persistedCfg, effectiveCfg webui.Config,
+	webCfgPath string,
+	onPersistChange func(context.Context, bool) error,
+	persistStatusFn func(context.Context) *webui.CorePersistStatus,
+	subArgs []string,
+) int {
 	if len(subArgs) > 0 {
 		fmt.Fprintf(os.Stderr, "unexpected webui arguments: %v\n", subArgs)
 		return 2
 	}
 	srv := webui.NewServer(webui.Options{
-		Listen:             effectiveCfg.Listen,
-		AllowLAN:           effectiveCfg.AllowLAN,
-		RequireAuth:        effectiveCfg.RequireAuth,
-		Token:              effectiveCfg.Token,
-		TLSCertFile:        effectiveCfg.TLSCertFile,
-		TLSKeyFile:         effectiveCfg.TLSKeyFile,
-		ConfigPath:         webCfgPath,
-		PersistedConfig:    &persistedCfg,
-		ClientProvider:     prov.Current,
-		OnCoreUnauthorized: func() { prov.Refresh() },
+		Listen:              effectiveCfg.Listen,
+		AllowLAN:            effectiveCfg.AllowLAN,
+		RequireAuth:         effectiveCfg.RequireAuth,
+		Token:               effectiveCfg.Token,
+		TLSCertFile:         effectiveCfg.TLSCertFile,
+		TLSKeyFile:          effectiveCfg.TLSKeyFile,
+		PersistCore:         persistedCfg.PersistCore,
+		ConfigPath:          webCfgPath,
+		PersistedConfig:     &persistedCfg,
+		ClientProvider:      prov.Current,
+		OnCoreUnauthorized:  func() { prov.Refresh() },
+		OnPersistCoreChange: onPersistChange,
+		CorePersistStatusFn: persistStatusFn,
 	})
 	launchURL, err := srv.Start()
 	if err != nil {
@@ -1434,6 +1512,9 @@ func runCoreCommand(ctx context.Context, cli *client.Client, g globalOpts, subAr
 	if action == "update" {
 		return runCoreUpdateCommand(ctx, cli, g, rest)
 	}
+	if action == "persist" {
+		return runCorePersistCommand(ctx, cli, g, rest)
+	}
 	if len(rest) > 0 {
 		fmt.Fprintf(os.Stderr, "unexpected core arguments: %v\n", rest)
 		return 2
@@ -1554,8 +1635,100 @@ func runCoreCommand(ctx context.Context, cli *client.Client, g globalOpts, subAr
 		}
 
 	default:
-		fmt.Fprintf(os.Stderr, "unknown core action: %s (use status|start|stop|restart|path|update)\n", termutil.Sanitize(action))
+		fmt.Fprintf(os.Stderr, "unknown core action: %s (use status|start|stop|restart|persist|path|update)\n", termutil.Sanitize(action))
 		return 2
+	}
+	return 0
+}
+
+func runCorePersistCommand(ctx context.Context, cli *client.Client, g globalOpts, rest []string) int {
+	if len(rest) > 1 {
+		fmt.Fprintf(os.Stderr, "usage: nhctl core persist [status|on|off]\n")
+		return 2
+	}
+	cfgPath := ""
+	if strings.TrimSpace(g.dataDir) != "" {
+		cfgPath = filepath.Join(g.dataDir, "webui.json")
+	}
+	cfg, err := webui.LoadConfig(cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "core persist config error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+
+	modeArg := "status"
+	if len(rest) == 1 {
+		modeArg = strings.ToLower(strings.TrimSpace(rest[0]))
+	}
+	startedPID := 0
+	if modeArg != "status" {
+		desired, perr := parseBoolStrict("core persist", modeArg)
+		if perr != nil {
+			fmt.Fprintf(os.Stderr, "%v (use status|on|off)\n", perr)
+			return 2
+		}
+		cfg.PersistCore = desired
+		if cfgPath != "" {
+			if serr := webui.SaveConfig(cfgPath, cfg); serr != nil {
+				fmt.Fprintf(os.Stderr, "core persist save error: %s\n", termutil.Sanitize(serr.Error()))
+				return 1
+			}
+		}
+		if desired && strings.TrimSpace(g.coreURL) == "" {
+			if _, ierr := cli.Snapshot(ctx); ierr != nil {
+				if pid, serr := coremgr.StartDetached(coremgr.LaunchOptions{
+					CoreBinary: g.coreBin,
+					DataDir:    g.dataDir,
+					ControlIPC: g.coreIPC,
+				}); serr == nil {
+					startedPID = pid
+				}
+			}
+		}
+	}
+
+	svc := coremgr.StatusService(ctx)
+	snap, ierr := cli.Snapshot(ctx)
+	running := ierr == nil
+	effectiveMode := "stopped"
+	active := false
+	if strings.TrimSpace(g.coreURL) != "" {
+		effectiveMode = "remote"
+		active = running
+	} else if svc.Running || (running && strings.EqualFold(snap.Info.Mode, "service")) {
+		effectiveMode = "service"
+		active = true
+	} else if running {
+		if cfg.PersistCore {
+			effectiveMode = "detached"
+			active = true
+		} else {
+			effectiveMode = "session"
+		}
+	}
+
+	if g.asJSON {
+		out := map[string]any{
+			"persistCore":      cfg.PersistCore,
+			"active":           active,
+			"effectiveMode":    effectiveMode,
+			"coreRunning":      running,
+			"serviceInstalled": svc.Installed,
+			"serviceRunning":   svc.Running,
+			"configPath":       cfgPath,
+		}
+		if startedPID > 0 {
+			out["startedPid"] = startedPID
+		}
+		printJSON(out)
+		return 0
+	}
+	fmt.Printf("Persist Core  : %v (%s, active=%v)\n", cfg.PersistCore, effectiveMode, active)
+	if startedPID > 0 {
+		fmt.Printf("Started Core  : PID %d (detached)\n", startedPID)
+	}
+	if cfgPath != "" {
+		fmt.Printf("Config File   : %s\n", termutil.Sanitize(cfgPath))
 	}
 	return 0
 }

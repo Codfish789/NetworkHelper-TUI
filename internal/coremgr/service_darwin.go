@@ -24,6 +24,14 @@ func configureDetached(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 }
 
+func configureManaged(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+}
+
+func bindManagedParentDeath(_ int) (func(), error) {
+	return nil, nil
+}
+
 func platformServiceStatus(ctx context.Context) ServiceStatus {
 	st := ServiceStatus{
 		Platform: "darwin",

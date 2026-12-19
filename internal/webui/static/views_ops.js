@@ -2221,6 +2221,18 @@
       token: "",
     };
 
+    const cpStatus = webuiCfg.corePersistence || null;
+    const isServiceCore = Boolean(
+      (cpStatus && cpStatus.effectiveMode === "service") ||
+      (snap?.info?.mode === "service")
+    );
+    const persistChecked = Boolean(webuiCfg.persistCore);
+    const persistBadgeHtml = isServiceCore
+      ? `<span class="nh-badge nh-badge-success"><span class="nh-badge-dot"></span>${esc(t("settings.prefPersistCoreServiceBadge"))}</span>`
+      : (persistChecked
+        ? `<span class="nh-badge nh-badge-success"><span class="nh-badge-dot"></span>${esc(t("settings.prefPersistCoreActiveBadge"))}</span>`
+        : `<span class="nh-badge nh-badge-neutral">${esc(t("settings.prefPersistCoreSessionBadge"))}</span>`);
+
     root.innerHTML = `
       <div class="nh-page-shell max-w-680 nh-page">
         <header class="nh-page-header">
@@ -2268,6 +2280,23 @@
                 <select id="settingsLangSelect" class="nh-select" aria-label="${esc(t("settings.language"))}">
                   ${window.NH_I18N.SUPPORTED.map((loc) => `<option value="${esc(loc.code)}" ${state.lang === loc.code ? "selected" : ""}>${esc(loc.label)}</option>`).join("")}
                 </select>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Core Persistence -->
+        <section class="nh-section">
+          <h2 class="nh-section-title">${esc(t("settings.sectionCorePersist"))}</h2>
+          <div class="nh-card nh-card-clip">
+            <div class="nh-setting-row">
+              <div class="nh-setting-info">
+                <div class="nh-setting-title">${esc(t("settings.prefPersistCore"))}</div>
+                <div class="nh-setting-desc">${esc(isServiceCore ? t("settings.prefPersistCoreServiceDesc") : t("settings.prefPersistCoreDesc"))}</div>
+              </div>
+              <div class="nh-setting-ctrl">
+                ${persistBadgeHtml}
+                <button type="button" role="switch" id="wPersistCore" class="nh-switch" aria-checked="${persistChecked ? "true" : "false"}" aria-label="${esc(t("settings.prefPersistCore"))}"><span class="nh-switch-thumb"></span></button>
               </div>
             </div>
           </div>
@@ -2521,6 +2550,25 @@
           if (val) copyText(val, t("common.copied"));
         };
       });
+    }
+
+    // Wire Core Persistence toggle (instant save & live detach transition)
+    if ($("wPersistCore")) {
+      $("wPersistCore").onclick = async () => {
+        const sw = $("wPersistCore");
+        if (!sw || sw.disabled) return;
+        const next = !readSwitchChecked("wPersistCore");
+        sw.disabled = true;
+        try {
+          state.webuiCfg = { ...DEFAULT_WEBUI_CFG, ...(await api("PATCH", "/webui/config", { persistCore: next })) };
+          toast(t("toast.webuiSaved"));
+          if (W.loadSnapshot) await W.loadSnapshot().catch(() => {});
+          if (W.renderView) W.renderView();
+        } catch (e) {
+          toast(t("toast.actionFailed", { error: e.message }), true);
+          sw.disabled = false;
+        }
+      };
     }
 
     // Wire WebUI Server & Auth controls
