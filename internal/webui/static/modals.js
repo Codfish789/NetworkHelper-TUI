@@ -1,25 +1,268 @@
 (() => {
   const W = window.NH_WEBUI;
-  const { state, $, t, esc, asArray, fmtMs, toast, api, loadWebUIConfig, handleHostsApplyOutcome, loadSnapshot, connectSSE } = W;
+  const {
+    LIMITS,
+    state,
+    $,
+    t,
+    icon,
+    esc,
+    asArray,
+    fmtBytes,
+    formatShortTime,
+    parseStrictInt,
+    downloadFile,
+    copyText,
+    toast,
+    api,
+    loadWebUIConfig,
+    handleHostsApplyOutcome,
+    startDirectApply,
+    ensureCaTrustedThen,
+    loadSnapshot,
+    connectSSE,
+  } = W;
 
-  function closeModal() {
-    $("modalBackdrop").classList.add("hidden");
+  const FOCUSABLE_SELECTOR =
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+  const modalState = {
+    mainOpen: false,
+    mainDisableClose: false,
+    mainPrevFocus: null,
+    confirmOpen: false,
+    confirmDisableClose: false,
+    confirmPrevFocus: null,
+    confirmOnCancel: null,
+  };
+
+  function getFocusableList(container) {
+    if (!container || typeof container.querySelectorAll !== "function") return [];
+    return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR));
+  }
+
+  function focusDialogInitial(dialogEl, bodyEl, mode = "body") {
+    if (!dialogEl) return;
+    setTimeout(() => {
+      if (mode === "container") {
+        if (typeof dialogEl.focus === "function") dialogEl.focus();
+        return;
+      }
+      const list = getFocusableList(bodyEl);
+      if (list.length > 0 && typeof list[0].focus === "function") {
+        list[0].focus();
+      } else if (typeof dialogEl.focus === "function") {
+        dialogEl.focus();
+      }
+    }, 20);
+  }
+
+  function trapTabKey(e, container) {
+    if (e.key !== "Tab" || !container) return;
+    const list = getFocusableList(container);
+    if (list.length === 0) {
+      e.preventDefault();
+      if (typeof container.focus === "function") container.focus();
+      return;
+    }
+    const first = list[0];
+    const last = list[list.length - 1];
+    const active = document.activeElement;
+    if (!active || (typeof container.contains === "function" && !container.contains(active)) || active === container) {
+      e.preventDefault();
+      const target = e.shiftKey ? last : first;
+      if (typeof target.focus === "function") target.focus();
+      return;
+    }
+    if (e.shiftKey && active === first) {
+      e.preventDefault();
+      if (typeof last.focus === "function") last.focus();
+    } else if (!e.shiftKey && active === last) {
+      e.preventDefault();
+      if (typeof first.focus === "function") first.focus();
+    }
+  }
+
+  function handleGlobalModalKeydown(e) {
+    if (modalState.confirmOpen) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (!modalState.confirmDisableClose) closeConfirmDialog(true);
+        return;
+      }
+      trapTabKey(e, $("confirmDialog"));
+      return;
+    }
+    if (modalState.mainOpen) {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (!modalState.mainDisableClose) closeModal();
+        return;
+      }
+      trapTabKey(e, $("modalDialog"));
+    }
+  }
+
+  function setModalSize(size) {
+    const dlg = $("modalDialog");
+    if (!dlg || !dlg.classList) return;
+    dlg.classList.remove("nh-modal-sm", "nh-modal-lg");
+    if (size === "sm") dlg.classList.add("nh-modal-sm");
+    if (size === "lg") dlg.classList.add("nh-modal-lg");
+  }
+
+  function setModalHeader(title, description = "") {
+    const titleEl = $("modalTitle");
+    const descEl = $("modalDesc");
+    const dlg = $("modalDialog");
+    if (titleEl) titleEl.textContent = title || "";
+    if (descEl) {
+      if (description) {
+        descEl.textContent = description;
+        descEl.classList.remove("hidden");
+        if (dlg && typeof dlg.setAttribute === "function") {
+          dlg.setAttribute("aria-describedby", "modalDesc");
+        }
+      } else {
+        descEl.textContent = "";
+        descEl.classList.add("hidden");
+        if (dlg && typeof dlg.removeAttribute === "function") {
+          dlg.removeAttribute("aria-describedby");
+        }
+      }
+    }
+  }
+
+  function showMainModal(opts = {}) {
+    modalState.mainPrevFocus = document.activeElement || null;
+    modalState.mainOpen = true;
+    modalState.mainDisableClose = Boolean(opts.disableClose);
+    setModalSize(opts.size || "md");
+    const closeBtn = $("modalClose");
+    if (closeBtn) {
+      closeBtn.disabled = modalState.mainDisableClose;
+      closeBtn.setAttribute("aria-label", t("common.close"));
+    }
+    const backdrop = $("modalBackdrop");
+    if (backdrop) backdrop.classList.remove("hidden");
+    focusDialogInitial($("modalDialog"), $("modalBody"), opts.initialFocus || "body");
+  }
+
+  function closeModal(force = false) {
+    if (!force && modalState.mainDisableClose) return;
+    modalState.mainOpen = false;
+    modalState.mainDisableClose = false;
+    const backdrop = $("modalBackdrop");
+    if (backdrop) backdrop.classList.add("hidden");
+    const prev = modalState.mainPrevFocus;
+    modalState.mainPrevFocus = null;
+    if (!modalState.confirmOpen && prev && typeof prev.focus === "function") {
+      try { prev.focus(); } catch {}
+    }
+  }
+
+  function closeConfirmDialog(cancelled = false) {
+    if (modalState.confirmDisableClose) return;
+    modalState.confirmOpen = false;
+    const backdrop = $("confirmBackdrop");
+    if (backdrop) backdrop.classList.add("hidden");
+    const cb = modalState.confirmOnCancel;
+    modalState.confirmOnCancel = null;
+    if (cancelled && typeof cb === "function") {
+      cb();
+    }
+    const prev = modalState.confirmPrevFocus;
+    modalState.confirmPrevFocus = null;
+    if (prev && typeof prev.focus === "function") {
+      try { prev.focus(); } catch {}
+    }
+  }
+
+  function openConfirmDialog({
+    title,
+    description,
+    confirmLabel,
+    cancelLabel,
+    danger = false,
+    bodyHtml = "",
+    onConfirm,
+    onCancel,
+  }) {
+    modalState.confirmPrevFocus = document.activeElement || null;
+    modalState.confirmOpen = true;
+    modalState.confirmDisableClose = false;
+    modalState.confirmOnCancel = onCancel || null;
+
+    if ($("confirmTitle")) $("confirmTitle").textContent = title || "";
+    if ($("confirmDesc")) $("confirmDesc").textContent = description || "";
+    const extraEl = $("confirmExtra");
+    if (extraEl) {
+      if (bodyHtml) {
+        extraEl.innerHTML = bodyHtml;
+        extraEl.classList.remove("hidden");
+      } else {
+        extraEl.innerHTML = "";
+        extraEl.classList.add("hidden");
+      }
+    }
+    const closeBtn = $("confirmClose");
+    if (closeBtn) {
+      closeBtn.disabled = false;
+      closeBtn.setAttribute("aria-label", t("common.close"));
+    }
+
+    const confirmCls = danger ? "nh-btn nh-btn-danger-solid nh-btn-sm" : "nh-btn nh-btn-primary nh-btn-sm";
+    $("confirmFoot").innerHTML = `
+      <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnConfirmCancel">${esc(cancelLabel || t("common.cancel"))}</button>
+      <button type="button" class="${confirmCls}" id="btnConfirmOk">${esc(confirmLabel || t("common.save"))}</button>
+    `;
+    $("confirmBackdrop").classList.remove("hidden");
+
+    $("btnConfirmCancel").onclick = () => closeConfirmDialog(true);
+    $("btnConfirmOk").onclick = async () => {
+      const okBtn = $("btnConfirmOk");
+      const cancelBtn = $("btnConfirmCancel");
+      modalState.confirmDisableClose = true;
+      if (okBtn) okBtn.disabled = true;
+      if (cancelBtn) cancelBtn.disabled = true;
+      if (closeBtn) closeBtn.disabled = true;
+      try {
+        const res = onConfirm ? await onConfirm() : true;
+        modalState.confirmDisableClose = false;
+        if (res !== false) {
+          closeConfirmDialog(false);
+        } else {
+          if (okBtn) okBtn.disabled = false;
+          if (cancelBtn) cancelBtn.disabled = false;
+          if (closeBtn) closeBtn.disabled = false;
+        }
+      } catch (e) {
+        modalState.confirmDisableClose = false;
+        if (okBtn) okBtn.disabled = false;
+        if (cancelBtn) cancelBtn.disabled = false;
+        if (closeBtn) closeBtn.disabled = false;
+        toast(t("toast.actionFailed", { error: e.message }), true);
+      }
+    };
+
+    focusDialogInitial($("confirmDialog"), $("confirmDialog"), "container");
   }
 
   function openAuthModal() {
-    $("modalTitle").textContent = t("auth_modal_title");
+    setModalHeader(t("auth.title"), t("auth.desc"));
     $("modalBody").innerHTML = `
-      <p style="margin-bottom:12px;color:var(--muted)">${esc(t("auth_modal_desc"))}</p>
-      <input id="authTokenInput" type="password" placeholder="${esc(t("auth_token_ph"))}" style="width:100%" />
+      <div class="nh-stack-sm">
+        <input id="authTokenInput" type="password" class="nh-input mono" style="width:100%" placeholder="${esc(t("auth.placeholder"))}" />
+      </div>
     `;
     $("modalFoot").innerHTML = `
-      <button class="btn" id="btnAuthCancel">${esc(t("modal_close"))}</button>
-      <button class="btn btn-primary" id="btnAuthSubmit">${esc(t("auth_submit"))}</button>
+      <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnAuthCancel">${esc(t("common.close"))}</button>
+      <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="btnAuthSubmit">${esc(t("auth.submit"))}</button>
     `;
-    $("modalBackdrop").classList.remove("hidden");
-    $("btnAuthCancel").onclick = closeModal;
+    showMainModal({ size: "sm" });
+    $("btnAuthCancel").onclick = () => closeModal();
     const submit = async () => {
-      const val = ($("authTokenInput").value || "").trim();
+      const val = ($("authTokenInput")?.value || "").trim();
       if (!val) return;
       sessionStorage.setItem("nh_webui_token", val);
       closeModal();
@@ -32,272 +275,832 @@
     };
     $("btnAuthSubmit").onclick = submit;
     $("authTokenInput").onkeydown = (e) => { if (e.key === "Enter") submit(); };
-    setTimeout(() => { const inp = $("authTokenInput"); if (inp) inp.focus(); }, 30);
   }
 
   function openPreviewModal(plan) {
-    $("modalTitle").textContent = t("modal_preview_title", { id: plan.planId });
     const sum = plan.summary || { added: 0, replaced: 0, removed: 0, unchanged: 0 };
-    const rows = asArray(plan.changes).map((c) => `
-      <tr>
-        <td><span class="badge ${c.action === "add" || c.action === "replace" ? "ok" : c.action === "remove" ? "fail" : ""}">${esc(c.action)}</span></td>
-        <td>${esc(c.domain)}</td>
-        <td>${esc(c.oldIp || "-")}</td>
-        <td>${esc(c.newIp || "-")}</td>
-      </tr>`).join("");
-
+    const changes = asArray(plan.changes);
+    const visibleChanges = changes.filter((c) => c.action !== "unchanged");
+    const hasEntries = asArray(plan.entries).length > 0;
+    const hasLoopbackRefresh = Boolean(plan.mode === "loopback" && hasEntries && asArray(plan.results).length > 0);
+    const canCommit = visibleChanges.length > 0 || hasLoopbackRefresh;
     const skippedRules = asArray(plan.skippedRules).map((r) => String(r || "").trim()).filter(Boolean);
     const skippedCount = Number(plan.skippedNoCandidate || 0) || skippedRules.length;
     const planWarnings = asArray(plan.warnings).map((w) => String(w || "").trim()).filter(Boolean);
-    const skippedBanner = skippedCount > 0
-      ? `<div class="badge warn" id="previewSkippedBanner" style="display:block;margin-bottom:10px;border-radius:8px;padding:8px">${esc(t("preview_skipped_warn", { count: skippedCount }))}${skippedRules.length ? `: <code>${esc(skippedRules.join(", "))}</code>` : ""}</div>`
-      : "";
-    const warningsBanner = planWarnings.length > 0
-      ? `<div class="badge warn" id="previewWarningsBanner" style="display:block;margin-bottom:10px;border-radius:8px;padding:8px">${planWarnings.map((w) => esc(w)).join("<br/>")}</div>`
+    const hasDropWarning = planWarnings.some((w) => /force=true|>50%|drop/i.test(w));
+    const expiresStr = formatShortTime(plan.expiresAt);
+
+    const actionMeta = (act) => {
+      if (act === "add") return { tone: "success", label: t("preview.summaryAdded") };
+      if (act === "replace") return { tone: "primary", label: t("preview.summaryReplaced") };
+      if (act === "remove") return { tone: "danger", label: t("preview.summaryRemoved") };
+      return { tone: "neutral", label: t("preview.summaryUnchanged") };
+    };
+
+    const warningsHtml = planWarnings.length > 0
+      ? `<div class="nh-alert nh-alert-warn" id="previewWarningsBanner" role="alert">
+          ${icon("alert", "", 15)}
+          <div class="nh-stack-sm" style="gap:4px">${planWarnings.map((w) => `<div>${esc(w)}</div>`).join("")}</div>
+        </div>`
       : "";
 
+    const skippedHtml = skippedCount > 0
+      ? `<div class="nh-card-subtle nh-divider-box" id="previewSkippedBanner" style="padding:10px 14px">
+          <div style="font-size:12px;font-weight:500;margin-bottom:${skippedRules.length ? "6px" : "0"}">${esc(t("preview.skippedRulesTitle", { count: skippedCount }))}</div>
+          ${skippedRules.length ? `<div class="nh-flex-row">${skippedRules.map((id) => `<span class="nh-chip mono" style="font-size:11px;padding:2px 6px">${esc(id)}</span>`).join("")}</div>` : ""}
+        </div>`
+      : "";
+
+    const diffListHtml = visibleChanges.length === 0
+      ? `<p style="padding:20px 0;text-align:center;color:var(--text-secondary)">${esc(!hasEntries ? t("preview.noCandidates") : (hasLoopbackRefresh ? t("preview.loopbackUpstreamRefresh") : t("preview.noChanges")))}</p>`
+      : `<div class="nh-divider-box select-text" style="max-height:280px;overflow-y:auto">
+          ${visibleChanges.map((c) => {
+            const am = actionMeta(c.action);
+            return `<div class="nh-list-row" style="padding:8px 14px">
+              <div class="nh-flex-row" style="min-width:0">
+                <span class="nh-badge nh-badge-${am.tone}">${esc(am.label)}</span>
+                <span class="mono truncate" style="font-size:12px">${esc(c.domain)}</span>
+              </div>
+              <div class="nh-flex-row mono" style="font-size:11.5px;color:var(--text-secondary);gap:6px">
+                ${c.oldIp ? `<span style="text-decoration:line-through;opacity:0.7">${esc(c.oldIp)}</span>` : ""}
+                ${c.oldIp && c.newIp ? icon("arrowRight", "", 12) : ""}
+                ${c.newIp ? `<span style="color:var(--text)">${esc(c.newIp)}</span>` : ""}
+              </div>
+            </div>`;
+          }).join("")}
+        </div>`;
+
+    setModalHeader(t("preview.title"));
     $("modalBody").innerHTML = `
-      <p style="margin-bottom:12px;color:var(--muted)">
-        +<strong>${esc(sum.added)}</strong> · ~<strong>${esc(sum.replaced)}</strong> · -<strong>${esc(sum.removed)}</strong> · =<strong>${esc(sum.unchanged)}</strong>
-      </p>
-      ${skippedBanner}
-      ${warningsBanner}
-      <table><thead><tr><th>${esc(t("th_action"))}</th><th>${esc(t("th_domain"))}</th><th>${esc(t("th_current_ip"))}</th><th>${esc(t("th_planned_ip"))}</th></tr></thead><tbody>${rows || `<tr><td colspan="4">${esc(t("modal_no_changes"))}</td></tr>`}</tbody></table>
+      <div class="nh-stack">
+        <div class="nh-flex-between">
+          <div class="nh-flex-row">
+            <span class="nh-badge nh-badge-success">${esc(t("preview.summaryAdded"))}: ${esc(sum.added)}</span>
+            <span class="nh-badge nh-badge-primary">${esc(t("preview.summaryReplaced"))}: ${esc(sum.replaced)}</span>
+            <span class="nh-badge nh-badge-danger">${esc(t("preview.summaryRemoved"))}: ${esc(sum.removed)}</span>
+            <span class="nh-badge nh-badge-neutral">${esc(t("preview.summaryUnchanged"))}: ${esc(sum.unchanged)}</span>
+            ${skippedCount > 0 ? `<span class="nh-badge nh-badge-warn">${esc(t("preview.summarySkipped"))}: ${esc(skippedCount)}</span>` : ""}
+          </div>
+          ${expiresStr !== "—" ? `<span class="nh-flex-row tabular-nums" style="font-size:11.5px;color:var(--muted);gap:4px">${icon("clock", "", 12)}${esc(t("preview.expiresAt", { time: expiresStr }))}</span>` : ""}
+        </div>
+        ${warningsHtml}
+        ${skippedHtml}
+        ${diffListHtml}
+      </div>
     `;
     $("modalFoot").innerHTML = `
-      <button class="btn" id="btnCancelModal">${esc(t("modal_close"))}</button>
-      <button class="btn btn-primary" id="btnConfirmCommit">${esc(t("modal_commit"))}</button>
+      <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnCancelModal">${esc(t("common.cancel"))}</button>
+      ${hasDropWarning ? `<button type="button" class="nh-btn nh-btn-danger-solid nh-btn-sm" id="btnForceApply">${esc(t("preview.forceApply"))}</button>` : ""}
+      <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="btnConfirmCommit" ${canCommit ? "" : "disabled"}>${esc(t("preview.applyChanges"))}</button>
     `;
-    $("modalBackdrop").classList.remove("hidden");
-    $("btnCancelModal").onclick = closeModal;
+    showMainModal({ size: "lg", initialFocus: "container" });
+
+    $("btnCancelModal").onclick = () => closeModal();
+    if ($("btnForceApply")) {
+      $("btnForceApply").onclick = async () => {
+        try {
+          await startDirectApply({ force: true });
+          closeModal(true);
+        } catch (e) {
+          toast(t("toast.actionFailed", { error: e.message }), true);
+        }
+      };
+    }
     $("btnConfirmCommit").onclick = async () => {
+      const btn = $("btnConfirmCommit");
+      if (btn) btn.disabled = true;
+      modalState.mainDisableClose = true;
       try {
         const out = await api("POST", `/api/v1/apply/previews/${encodeURIComponent(plan.planId)}/commit`, {});
         const handled = await handleHostsApplyOutcome(out, { action: "commit" });
+        modalState.mainDisableClose = false;
         if (handled.outcome.committed) {
-          closeModal();
+          closeModal(true);
           await loadSnapshot(Boolean(handled.reloadError));
+        } else if (btn) {
+          btn.disabled = false;
         }
       } catch (e) {
-        toast(e.message, true);
+        modalState.mainDisableClose = false;
+        if (btn) btn.disabled = false;
+        toast(t("toast.actionFailed", { error: e.message }), true);
       }
     };
   }
 
-  function openHealthModal(rep) {
-    $("modalTitle").textContent = t("health_modal_title");
-    const items = asArray(rep.items);
-    const rows = items.map((it) => `
-      <tr>
-        <td><span class="badge ${it.healthy ? "ok" : "fail"}">${it.healthy ? "OK" : "BAD"}</span></td>
-        <td>${esc(it.domain)}</td>
-        <td><code>${esc(it.ip || "-")}</code></td>
-        <td>${esc(fmtMs(it.latencyMs))}</td>
-        <td>${esc(it.error || "-")}</td>
-      </tr>`).join("");
-    $("modalBody").innerHTML = `
-      <p style="margin-bottom:12px;color:var(--muted)">${esc(t("health_summary", { healthy: rep.healthy || 0, total: rep.total || 0 }))}</p>
-      <table><thead><tr><th>${esc(t("th_status"))}</th><th>${esc(t("th_domain"))}</th><th>${esc(t("th_ip"))}</th><th>${esc(t("th_latency"))}</th><th>${esc(t("th_result_err"))}</th></tr></thead><tbody>${rows || `<tr><td colspan="5">${esc(t("modal_no_changes"))}</td></tr>`}</tbody></table>
+  function openBackupPreviewModal(doc) {
+    if (!doc) return;
+    const desc = `${doc.id || ""} · ${formatShortTime(doc.createdAt)} · ${fmtBytes(doc.sizeBytes || 0)}`;
+    setModalHeader(t("home.backupPreviewTitle"), desc);
+    $("modalBody").innerHTML = `<pre class="nh-pre-box">${esc(doc.content || "")}</pre>`;
+    $("modalFoot").innerHTML = `
+      <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnBackupCopy">${icon("copy", "", 13)}${esc(t("common.copy"))}</button>
+      <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnBackupSave">${icon("download", "", 13)}${esc(t("common.saveFile"))}</button>
+      <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="btnBackupClose">${esc(t("common.close"))}</button>
     `;
-    $("modalFoot").innerHTML = `<button class="btn" id="btnCloseHealth">${esc(t("modal_close"))}</button>`;
-    $("modalBackdrop").classList.remove("hidden");
-    $("btnCloseHealth").onclick = closeModal;
+    showMainModal({ size: "lg", initialFocus: "container" });
+    $("btnBackupCopy").onclick = () => copyText(doc.content || "", t("common.copied"));
+    $("btnBackupSave").onclick = () => {
+      const safeName = `${String(doc.id || "backup").replace(/[^a-zA-Z0-9._-]/g, "_")}.hosts`;
+      downloadFile(safeName, doc.content || "", "text/plain;charset=utf-8");
+    };
+    $("btnBackupClose").onclick = () => closeModal();
   }
 
-  function openSubPreviewModal(prev) {
-    $("modalTitle").textContent = t("subs_preview_title", { id: prev.subscriptionId || "" });
-    const sigBadge = typeof prev.signatureValid === "boolean"
-      ? ` · <span class="badge ${prev.signatureValid ? "ok" : "fail"}">${esc(prev.signatureValid ? t("subs_sig_valid") : t("subs_sig_invalid"))}</span>`
-      : "";
-    const listBlock = (label, arr, cls) => (Array.isArray(arr) && arr.length)
-      ? `<p style="margin:6px 0"><span class="badge ${cls}">${esc(label)} (${esc(arr.length)})</span> <code>${esc(arr.join(", "))}</code></p>`
-      : "";
-    $("modalBody").innerHTML = `
-      <p style="margin-bottom:10px;color:var(--muted)">SHA-256: <code>${esc(prev.sha256 || "-")}</code> · Incoming: <strong>${esc(prev.incomingRules || 0)}</strong>${prev.customIpsCount ? ` · Custom IPs: <strong>${esc(prev.customIpsCount)}</strong>` : ""}${sigBadge}</p>
-      ${listBlock("Added", prev.addedIds, "ok")}
-      ${listBlock("Updated", prev.updatedIds, "warn")}
-      ${listBlock("Removed", prev.removedIds, "fail")}
-      ${(!prev.addedIds?.length && !prev.updatedIds?.length && !prev.removedIds?.length) ? `<p style="color:var(--muted)">${esc(t("modal_no_changes"))}</p>` : ""}
-    `;
-    $("modalFoot").innerHTML = `<button class="btn" id="btnCloseSubPrev">${esc(t("modal_close"))}</button>`;
-    $("modalBackdrop").classList.remove("hidden");
-    $("btnCloseSubPrev").onclick = closeModal;
+  function parseTokenList(raw) {
+    return String(raw || "").split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
   }
 
-  function openDeleteSubModal(id) {
-    $("modalTitle").textContent = t("subs_del_title", { id });
+  function openRuleEditorModal(initialRule = null) {
+    const isEdit = Boolean(initialRule);
+    const existingIds = asArray(state.snapshot?.rules).map((r) => String(r.id || "").trim().toLowerCase());
+    let showAdv = Boolean(
+      initialRule && (
+        initialRule.port ||
+        initialRule.probeUrl ||
+        asArray(initialRule.resolveDomains).length > 0 ||
+        initialRule.note ||
+        initialRule.forceCloudflare
+      )
+    );
+    let forceCF = Boolean(initialRule?.forceCloudflare);
+
+    setModalHeader(isEdit ? t("rules.editorTitleEdit") : t("rules.editorTitleNew"));
     $("modalBody").innerHTML = `
-      <p style="margin-bottom:12px">${esc(t("subs_del_body", { id }))}</p>
-      <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
-        <input id="chkKeepSubRules" type="checkbox" />
-        <span>${esc(t("subs_del_keep_checkbox"))}</span>
-      </label>
+      <div class="nh-stack-sm">
+        <div id="ruleModalError" class="nh-alert nh-alert-danger hidden" role="alert"></div>
+        <div class="nh-grid-2" style="gap:10px">
+          <label class="nh-field">
+            <span class="nh-field-label">${esc(t("rules.fieldId"))}</span>
+            <input id="rmId" class="nh-input mono" value="${esc(initialRule?.id || "")}" placeholder="my-service" ${isEdit ? "disabled" : ""} />
+          </label>
+          <label class="nh-field">
+            <span class="nh-field-label">${esc(t("rules.fieldGroup"))}</span>
+            <input id="rmGroup" class="nh-input" value="${esc(initialRule?.group || "Custom")}" placeholder="Custom" />
+          </label>
+        </div>
+        <label class="nh-field">
+          <span class="nh-field-label">${esc(t("rules.fieldName"))}</span>
+          <input id="rmName" class="nh-input" value="${esc(initialRule?.name || "")}" placeholder="My Service" />
+        </label>
+        <label class="nh-field">
+          <span class="nh-field-label">${esc(t("rules.fieldDomains"))}</span>
+          <textarea id="rmDomains" class="nh-textarea mono" rows="3" placeholder="example.com&#10;api.example.com">${esc(asArray(initialRule?.domains).join("\n"))}</textarea>
+        </label>
+        <label class="nh-field">
+          <span class="nh-field-label">${esc(t("rules.fieldStaticIps"))}</span>
+          <input id="rmStaticIps" class="nh-input mono" value="${esc(asArray(initialRule?.staticIPs).join(", "))}" placeholder="104.16.132.229" />
+        </label>
+        <div style="padding-top:4px">
+          <button type="button" class="nh-inline-disclosure" id="rmAdvToggle" aria-expanded="${showAdv ? "true" : "false"}">
+            <span id="rmAdvChevron">${icon(showAdv ? "chevronDown" : "chevronRight", "", 14)}</span>
+            <span>${esc(t("rules.advancedToggle"))}</span>
+          </button>
+          <div id="rmAdvPanel" class="nh-stack-sm ${showAdv ? "" : "hidden"}" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--divider)">
+            <div class="nh-grid-2" style="gap:10px">
+              <label class="nh-field">
+                <span class="nh-field-label">${esc(t("rules.fieldPort"))}</span>
+                <input id="rmPort" class="nh-input tabular-nums" inputmode="numeric" value="${esc(initialRule?.port ? String(initialRule.port) : "")}" placeholder="443" />
+              </label>
+              <label class="nh-field">
+                <span class="nh-field-label">${esc(t("rules.fieldProbeUrl"))}</span>
+                <input id="rmProbeUrl" class="nh-input" value="${esc(initialRule?.probeUrl || "")}" placeholder="https://example.com/" />
+              </label>
+            </div>
+            <label class="nh-field">
+              <span class="nh-field-label">${esc(t("rules.fieldResolveDomains"))}</span>
+              <input id="rmResolveDomains" class="nh-input mono" value="${esc(asArray(initialRule?.resolveDomains).join(", "))}" placeholder="edge.example.com" />
+            </label>
+            <label class="nh-field">
+              <span class="nh-field-label">${esc(t("rules.fieldNote"))}</span>
+              <input id="rmNote" class="nh-input" value="${esc(initialRule?.note || "")}" />
+            </label>
+            <div class="nh-flex-between" style="padding-top:2px">
+              <span style="font-size:12.5px">${esc(t("rules.fieldForceCloudflare"))}</span>
+              <button type="button" role="switch" id="rmForceCF" class="nh-switch" aria-checked="${forceCF ? "true" : "false"}" aria-label="${esc(t("rules.fieldForceCloudflare"))}">
+                <span class="nh-switch-thumb"></span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
     `;
     $("modalFoot").innerHTML = `
-      <button class="btn" id="btnDelSubCancel">${esc(t("modal_close"))}</button>
-      <button class="btn btn-danger" id="btnDelSubConfirm">${esc(t("subs_del_confirm_btn"))}</button>
+      <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnRuleModalCancel">${esc(t("common.cancel"))}</button>
+      <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="btnRuleModalSave">${esc(t("common.save"))}</button>
     `;
-    $("modalBackdrop").classList.remove("hidden");
-    $("btnDelSubCancel").onclick = closeModal;
-    $("btnDelSubConfirm").onclick = async () => {
-      const keepRules = $("chkKeepSubRules").checked;
-      const q = keepRules ? "?removeRules=false" : "";
+    showMainModal({ size: "md" });
+
+    $("rmAdvToggle").onclick = () => {
+      showAdv = !showAdv;
+      $("rmAdvToggle").setAttribute("aria-expanded", showAdv ? "true" : "false");
+      $("rmAdvChevron").innerHTML = icon(showAdv ? "chevronDown" : "chevronRight", "", 14);
+      if (showAdv) $("rmAdvPanel").classList.remove("hidden");
+      else $("rmAdvPanel").classList.add("hidden");
+    };
+    $("rmForceCF").onclick = () => {
+      forceCF = !forceCF;
+      $("rmForceCF").setAttribute("aria-checked", forceCF ? "true" : "false");
+    };
+    $("btnRuleModalCancel").onclick = () => closeModal();
+    $("btnRuleModalSave").onclick = async () => {
+      const errBox = $("ruleModalError");
+      const showErr = (m) => {
+        if (errBox) {
+          errBox.textContent = m;
+          errBox.classList.remove("hidden");
+        }
+      };
+      const cleanId = ($("rmId")?.value || "").trim();
+      const cleanName = ($("rmName")?.value || "").trim();
+      const cleanGroup = ($("rmGroup")?.value || "").trim() || "Custom";
+      const cleanDomains = parseTokenList($("rmDomains")?.value || "");
+      if (!cleanId || !cleanName || cleanDomains.length === 0) {
+        showErr(t("rules.invalidRequired"));
+        return;
+      }
+      if (!isEdit && existingIds.includes(cleanId.toLowerCase())) {
+        showErr(t("rules.duplicateId"));
+        return;
+      }
+      const rawPort = ($("rmPort")?.value || "").trim();
+      let parsedPort = 0;
+      if (rawPort) {
+        const n = parseStrictInt(rawPort);
+        if (n === null || n < 1 || n > 65535) {
+          showErr(t("rules.invalidPort"));
+          return;
+        }
+        parsedPort = n;
+      }
+      const payload = {
+        name: cleanName,
+        group: cleanGroup,
+        domains: cleanDomains,
+        staticIPs: parseTokenList($("rmStaticIps")?.value || ""),
+        resolveDomains: parseTokenList($("rmResolveDomains")?.value || ""),
+        probeUrl: ($("rmProbeUrl")?.value || "").trim(),
+        port: parsedPort,
+        forceCloudflare: forceCF,
+        note: ($("rmNote")?.value || "").trim(),
+      };
+      const saveBtn = $("btnRuleModalSave");
+      if (saveBtn) saveBtn.disabled = true;
+      modalState.mainDisableClose = true;
       try {
-        await api("DELETE", `/api/v1/subscriptions/${encodeURIComponent(id)}${q}`);
-        closeModal();
-        toast(t("toast_sub_deleted"));
+        if (isEdit) {
+          await api("PATCH", `/api/v1/rules/${encodeURIComponent(cleanId)}`, payload);
+        } else {
+          await api("POST", "/api/v1/rules", { id: cleanId, enabled: true, ...payload });
+        }
+        modalState.mainDisableClose = false;
+        closeModal(true);
+        toast(t("toast.ruleSaved"));
         await loadSnapshot();
       } catch (e) {
-        toast(e.message, true);
+        modalState.mainDisableClose = false;
+        if (saveBtn) saveBtn.disabled = false;
+        showErr(e.message);
       }
     };
   }
 
   function openImportRulesModal() {
-    $("modalTitle").textContent = t("rules_import_title");
+    let mode = "paste";
+    let showVerify = false;
+    let allowOverwrite = false;
+
+    setModalHeader(t("rules.importTitle"));
     $("modalBody").innerHTML = `
-      <div style="display:flex;flex-direction:column;gap:10px">
-        <input id="impUrl" placeholder="${esc(t("rules_import_url_ph"))}" />
-        <textarea id="impYaml" rows="8" placeholder="${esc(t("rules_import_yaml_ph"))}" style="width:100%;background:var(--panel-alt);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:10px;font-family:monospace"></textarea>
-        <input id="impSha256" placeholder="${esc(t("rules_import_sha256_ph"))}" />
-        <input id="impEd25519Pub" placeholder="${esc(t("rules_import_ed25519_pub_ph"))}" />
-        <input id="impEd25519Sig" placeholder="${esc(t("rules_import_ed25519_sig_ph"))}" />
-        <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:13px">
-          <input id="impAllowOverwrite" type="checkbox" />
-          <span>${esc(t("rules_import_overwrite"))}</span>
-        </label>
+      <div class="nh-stack-sm">
+        <div id="impError" class="nh-alert nh-alert-danger hidden" role="alert"></div>
+        <div class="nh-segmented is-full" role="tablist" aria-label="${esc(t("rules.importTitle"))}">
+          <button type="button" class="nh-seg-btn" role="tab" id="impTabPaste" aria-selected="true">${esc(t("rules.importModePaste"))}</button>
+          <button type="button" class="nh-seg-btn" role="tab" id="impTabUrl" aria-selected="false">${esc(t("rules.importModeUrl"))}</button>
+        </div>
+
+        <div id="impPasteBox" class="nh-stack-sm">
+          <div class="nh-flex-between">
+            <input id="impFileInput" type="file" accept=".yaml,.yml,.json,.txt" class="hidden" />
+            <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnImpChooseFile">${icon("upload", "", 13)}${esc(t("rules.importChooseFile"))}</button>
+            <span id="impFileName" class="mono truncate" style="font-size:11.5px;color:var(--text-secondary)"></span>
+          </div>
+          <textarea id="impYaml" class="nh-textarea mono" rows="6" placeholder="${esc(t("rules.importPlaceholder"))}"></textarea>
+        </div>
+
+        <div id="impUrlBox" class="hidden">
+          <input id="impUrl" class="nh-input mono" style="width:100%" placeholder="${esc(t("rules.importUrlPlaceholder"))}" />
+        </div>
+
+        <div style="padding-top:4px">
+          <button type="button" class="nh-inline-disclosure" id="impVerifyToggle" aria-expanded="false">
+            <span id="impVerifyChevron">${icon("chevronRight", "", 14)}</span>
+            <span>${esc(t("rules.importVerifyToggle"))}</span>
+          </button>
+          <div id="impVerifyPanel" class="nh-stack-sm hidden" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--divider)">
+            <label class="nh-field">
+              <span class="nh-field-label">${esc(t("rules.fieldSha256"))}</span>
+              <input id="impSha256" class="nh-input mono" placeholder="64-hex SHA-256" />
+            </label>
+            <label class="nh-field">
+              <span class="nh-field-label">${esc(t("rules.fieldEd25519Key"))}</span>
+              <input id="impEd25519Pub" class="nh-input mono" placeholder="hex / base64" />
+            </label>
+            <label class="nh-field">
+              <span class="nh-field-label">${esc(t("rules.fieldSignature"))}</span>
+              <input id="impEd25519Sig" class="nh-input mono" placeholder="hex / base64" />
+            </label>
+            <div class="nh-flex-between">
+              <span style="font-size:12.5px">${esc(t("rules.fieldAllowOverwrite"))}</span>
+              <button type="button" role="switch" id="impAllowOverwrite" class="nh-switch" aria-checked="false" aria-label="${esc(t("rules.fieldAllowOverwrite"))}">
+                <span class="nh-switch-thumb"></span>
+              </button>
+            </div>
+          </div>
+        </div>
       </div>
     `;
     $("modalFoot").innerHTML = `
-      <button class="btn" id="btnImpCancel">${esc(t("modal_close"))}</button>
-      <button class="btn btn-primary" id="btnImpGo">${esc(t("rules_import_submit"))}</button>
+      <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnImpCancel">${esc(t("common.cancel"))}</button>
+      <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="btnImpGo">${esc(t("rules.importBtn"))}</button>
     `;
-    $("modalBackdrop").classList.remove("hidden");
-    $("btnImpCancel").onclick = closeModal;
-    $("btnImpGo").onclick = async () => {
+    showMainModal({ size: "md" });
+
+    const setMode = (next) => {
+      mode = next;
+      $("impTabPaste").setAttribute("aria-selected", mode === "paste" ? "true" : "false");
+      $("impTabUrl").setAttribute("aria-selected", mode === "url" ? "true" : "false");
+      if (mode === "paste") {
+        $("impPasteBox").classList.remove("hidden");
+        $("impUrlBox").classList.add("hidden");
+      } else {
+        $("impPasteBox").classList.add("hidden");
+        $("impUrlBox").classList.remove("hidden");
+      }
+    };
+    $("impTabPaste").onclick = () => setMode("paste");
+    $("impTabUrl").onclick = () => setMode("url");
+    $("btnImpChooseFile").onclick = () => {
+      const fi = $("impFileInput");
+      if (fi && typeof fi.click === "function") fi.click();
+    };
+    $("impFileInput").onchange = async (e) => {
+      const file = e?.target?.files?.[0];
+      if (!file) return;
       try {
-        const payload = {
-          url: $("impUrl").value.trim(),
-          content: $("impYaml").value,
-        };
-        const sha = $("impSha256").value.trim();
-        const pub = $("impEd25519Pub").value.trim();
-        const sig = $("impEd25519Sig").value.trim();
-        if (sha) payload.expectedSha256 = sha;
-        if (pub) payload.ed25519PublicKey = pub;
-        if (sig) payload.signature = sig;
-        if ($("impAllowOverwrite").checked) payload.allowOverwrite = true;
+        const text = await file.text();
+        if ($("impYaml")) $("impYaml").value = text;
+        if ($("impFileName")) $("impFileName").textContent = file.name || "";
+      } catch {}
+    };
+    $("impVerifyToggle").onclick = () => {
+      showVerify = !showVerify;
+      $("impVerifyToggle").setAttribute("aria-expanded", showVerify ? "true" : "false");
+      $("impVerifyChevron").innerHTML = icon(showVerify ? "chevronDown" : "chevronRight", "", 14);
+      if (showVerify) $("impVerifyPanel").classList.remove("hidden");
+      else $("impVerifyPanel").classList.add("hidden");
+    };
+    $("impAllowOverwrite").onclick = () => {
+      allowOverwrite = !allowOverwrite;
+      $("impAllowOverwrite").setAttribute("aria-checked", allowOverwrite ? "true" : "false");
+    };
+    $("btnImpCancel").onclick = () => closeModal();
+    $("btnImpGo").onclick = async () => {
+      const errBox = $("impError");
+      const payload = {};
+      if (mode === "paste") {
+        payload.content = ($("impYaml")?.value || "").trim();
+      } else {
+        payload.url = ($("impUrl")?.value || "").trim();
+      }
+      if (!payload.content && !payload.url) return;
+      const sha = ($("impSha256")?.value || "").trim();
+      const pub = ($("impEd25519Pub")?.value || "").trim();
+      const sig = ($("impEd25519Sig")?.value || "").trim();
+      if (sha) payload.expectedSha256 = sha;
+      if (pub) payload.ed25519PublicKey = pub;
+      if (sig) payload.signature = sig;
+      if (allowOverwrite) payload.allowOverwrite = true;
+
+      const btn = $("btnImpGo");
+      if (btn) btn.disabled = true;
+      modalState.mainDisableClose = true;
+      try {
         const res = await api("POST", "/api/v1/rules/import", payload);
-        toast(t("toast_rules_imported", { count: res.imported || 0 }));
-        closeModal();
+        modalState.mainDisableClose = false;
+        closeModal(true);
+        const imported = Number(res?.imported || 0);
+        const customIps = Number(res?.customIpsImported || 0);
+        const ipFeeds = Number(res?.ipFeedsImported || 0);
+        if (customIps > 0 || ipFeeds > 0) {
+          toast(t("toast.rulesImportedDetail", { imported, customIps, ipFeeds }));
+        } else {
+          toast(t("toast.rulesImported", { count: imported }));
+        }
+        const warns = asArray(res?.warnings).map((w) => String(w || "").trim()).filter(Boolean);
+        if (warns.length > 0) {
+          toast(warns.join("; "), "warn");
+        }
         await loadSnapshot();
-      } catch (e) { toast(e.message, true); }
+      } catch (e) {
+        modalState.mainDisableClose = false;
+        if (btn) btn.disabled = false;
+        if (errBox) {
+          errBox.textContent = e.message;
+          errBox.classList.remove("hidden");
+        }
+      }
     };
   }
 
-  function openUpdateModal(info, errMsg) {
-    $("modalTitle").textContent = t("update_modal_title");
+  function generateUniqueSubId(name, existingIds) {
+    const base = String(name || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "")
+      .slice(0, 44) || `sub-${Date.now()}`;
+    if (!existingIds.has(base)) return base;
+    for (let i = 2; i < 1000; i++) {
+      const suffix = `-${i}`;
+      const cand = `${base.slice(0, 48 - suffix.length)}${suffix}`;
+      if (!existingIds.has(cand)) return cand;
+    }
+    return `sub-${Date.now()}`;
+  }
+
+  function openSubscriptionModal(editingSub = null) {
+    const isEdit = Boolean(editingSub);
+    let autoApply = Boolean(editingSub?.autoApply);
+    let showVerify = Boolean(editingSub?.expectedSha256 || editingSub?.ed25519PublicKey || editingSub?.signature);
+    const intervalVal = isEdit ? String(editingSub.updateIntervalSec ?? 0) : "3600";
+
+    setModalHeader(isEdit ? t("rules.editSub") : t("rules.addSub"));
+    $("modalBody").innerHTML = `
+      <div class="nh-stack-sm">
+        <div id="subModalError" class="nh-alert nh-alert-danger hidden" role="alert"></div>
+        <label class="nh-field">
+          <span class="nh-field-label">${esc(t("rules.subName"))}</span>
+          <input id="smName" class="nh-input" value="${esc(editingSub?.name || "")}" />
+        </label>
+        <label class="nh-field">
+          <span class="nh-field-label">${esc(t("rules.subUrl"))}</span>
+          <input id="smUrl" class="nh-input mono" value="${esc(editingSub?.url || "")}" placeholder="https://..." />
+        </label>
+        <div class="nh-grid-2" style="gap:10px">
+          <label class="nh-field">
+            <span class="nh-field-label">${esc(t("rules.subInterval"))}</span>
+            <input id="smInterval" type="number" min="0" max="${LIMITS.SUBSCRIPTION_MAX_INTERVAL_SEC}" step="1" class="nh-input tabular-nums" value="${esc(intervalVal)}" />
+          </label>
+          <label class="nh-field">
+            <span class="nh-field-label">${esc(t("rules.subGroupPrefix"))}</span>
+            <input id="smPrefix" class="nh-input" value="${esc(editingSub?.groupPrefix || "")}" />
+          </label>
+        </div>
+        <div class="nh-flex-between" style="padding-top:2px">
+          <span style="font-size:12.5px">${esc(t("rules.subAutoApply"))}</span>
+          <button type="button" role="switch" id="smAutoApply" class="nh-switch" aria-checked="${autoApply ? "true" : "false"}" aria-label="${esc(t("rules.subAutoApply"))}">
+            <span class="nh-switch-thumb"></span>
+          </button>
+        </div>
+        <div style="padding-top:4px">
+          <button type="button" class="nh-inline-disclosure" id="smVerifyToggle" aria-expanded="${showVerify ? "true" : "false"}">
+            <span id="smVerifyChevron">${icon(showVerify ? "chevronDown" : "chevronRight", "", 14)}</span>
+            <span>${esc(t("rules.importVerifyToggle"))}</span>
+          </button>
+          <div id="smVerifyPanel" class="nh-stack-sm ${showVerify ? "" : "hidden"}" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--divider)">
+            <label class="nh-field">
+              <span class="nh-field-label">${esc(t("rules.fieldSha256"))}</span>
+              <input id="smSha256" class="nh-input mono" value="${esc(editingSub?.expectedSha256 || "")}" placeholder="64-hex SHA-256" />
+            </label>
+            <label class="nh-field">
+              <span class="nh-field-label">${esc(t("rules.fieldEd25519Key"))}</span>
+              <input id="smEd25519Key" class="nh-input mono" value="${esc(editingSub?.ed25519PublicKey || "")}" placeholder="hex / base64" />
+            </label>
+            <label class="nh-field">
+              <span class="nh-field-label">${esc(t("rules.fieldSignature"))}</span>
+              <input id="smSignature" class="nh-input mono" value="${esc(editingSub?.signature || "")}" placeholder="hex / base64" />
+            </label>
+          </div>
+        </div>
+      </div>
+    `;
+    $("modalFoot").innerHTML = `
+      <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnSubModalCancel">${esc(t("common.cancel"))}</button>
+      <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="btnSubModalSave">${esc(t("common.save"))}</button>
+    `;
+    showMainModal({ size: "md" });
+
+    $("smAutoApply").onclick = () => {
+      autoApply = !autoApply;
+      $("smAutoApply").setAttribute("aria-checked", autoApply ? "true" : "false");
+    };
+    $("smVerifyToggle").onclick = () => {
+      showVerify = !showVerify;
+      $("smVerifyToggle").setAttribute("aria-expanded", showVerify ? "true" : "false");
+      $("smVerifyChevron").innerHTML = icon(showVerify ? "chevronDown" : "chevronRight", "", 14);
+      if (showVerify) $("smVerifyPanel").classList.remove("hidden");
+      else $("smVerifyPanel").classList.add("hidden");
+    };
+    $("btnSubModalCancel").onclick = () => closeModal();
+    $("btnSubModalSave").onclick = async () => {
+      const errBox = $("subModalError");
+      const showErr = (m) => {
+        if (errBox) {
+          errBox.textContent = m;
+          errBox.classList.remove("hidden");
+        }
+      };
+      const cleanName = ($("smName")?.value || "").trim();
+      const cleanUrl = ($("smUrl")?.value || "").trim();
+      if (!cleanName || !cleanUrl) return;
+      const parsedInterval = parseStrictInt($("smInterval")?.value ?? "");
+      const validInt = parsedInterval !== null && (
+        parsedInterval === 0 ||
+        (parsedInterval >= LIMITS.SUBSCRIPTION_MIN_INTERVAL_SEC && parsedInterval <= LIMITS.SUBSCRIPTION_MAX_INTERVAL_SEC)
+      );
+      if (!validInt) {
+        showErr(t("rules.subIntervalInvalid"));
+        return;
+      }
+      const patch = {
+        name: cleanName,
+        url: cleanUrl,
+        updateIntervalSec: parsedInterval,
+        autoApply,
+        groupPrefix: ($("smPrefix")?.value || "").trim(),
+        expectedSha256: ($("smSha256")?.value || "").trim(),
+        ed25519PublicKey: ($("smEd25519Key")?.value || "").trim(),
+        signature: ($("smSignature")?.value || "").trim(),
+      };
+      const btn = $("btnSubModalSave");
+      if (btn) btn.disabled = true;
+      modalState.mainDisableClose = true;
+      try {
+        if (isEdit) {
+          await api("PATCH", `/api/v1/subscriptions/${encodeURIComponent(editingSub.id)}`, patch);
+        } else {
+          const existingIds = new Set(asArray(state.snapshot?.subscriptions).map((s) => s.id));
+          const slug = generateUniqueSubId(cleanName, existingIds);
+          await api("POST", "/api/v1/subscriptions", { id: slug, enabled: true, ...patch });
+        }
+        modalState.mainDisableClose = false;
+        closeModal(true);
+        toast(t("toast.subSaved"));
+        await loadSnapshot();
+      } catch (e) {
+        modalState.mainDisableClose = false;
+        if (btn) btn.disabled = false;
+        showErr(e.message);
+      }
+    };
+  }
+
+  function openSubPreviewModal(prev) {
+    if (!prev) return;
+    const sigInvalid = prev.signatureValid === false;
+    const added = asArray(prev.addedIds);
+    const updated = asArray(prev.updatedIds);
+    const removed = asArray(prev.removedIds);
+
+    const renderGroup = (label, ids, toneColor) => {
+      if (ids.length === 0) return "";
+      return `
+        <div class="nh-stack-sm" style="gap:6px">
+          <div style="font-size:11.5px;font-weight:500;color:${toneColor}">${esc(label)} (${ids.length})</div>
+          <div class="nh-flex-row" style="padding:8px;border-radius:8px;background:var(--bg);border:1px solid var(--divider);max-height:110px;overflow-y:auto">
+            ${ids.map((id) => `<span class="nh-chip mono" style="font-size:11px;padding:2px 6px">${esc(id)}</span>`).join("")}
+          </div>
+        </div>
+      `;
+    };
+
+    setModalHeader(t("rules.subPreviewTitle"), prev.subscriptionId || "");
+    $("modalBody").innerHTML = `
+      <div class="nh-stack-sm select-text">
+        ${sigInvalid ? `<div class="nh-alert nh-alert-danger" id="subSigInvalidAlert" role="alert">${icon("alert", "", 15)}<span>${esc(t("rules.subSigInvalidBlocked"))}${prev.signatureError ? ` (${esc(prev.signatureError)})` : ""}</span></div>` : ""}
+        <div class="nh-flex-row">
+          <span class="nh-badge nh-badge-success">${esc(t("rules.subPreviewAdded"))}: ${added.length}</span>
+          <span class="nh-badge nh-badge-primary">${esc(t("rules.subPreviewUpdated"))}: ${updated.length}</span>
+          <span class="nh-badge nh-badge-danger">${esc(t("rules.subPreviewRemoved"))}: ${removed.length}</span>
+          ${typeof prev.signatureValid === "boolean"
+            ? `<span class="nh-badge ${prev.signatureValid ? "nh-badge-success" : "nh-badge-danger"}">${esc(prev.signatureValid ? t("rules.subSigValid") : t("rules.subSigInvalid"))}</span>`
+            : ""}
+        </div>
+        ${renderGroup(t("rules.subPreviewAdded"), added, "var(--success)")}
+        ${renderGroup(t("rules.subPreviewUpdated"), updated, "var(--primary-text)")}
+        ${renderGroup(t("rules.subPreviewRemoved"), removed, "var(--danger)")}
+        ${prev.sha256 ? `<div class="mono" style="font-size:11.5px;color:var(--muted);word-break:break-all">SHA-256: ${esc(prev.sha256)}</div>` : ""}
+      </div>
+    `;
+    $("modalFoot").innerHTML = `
+      <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnCloseSubPrev">${esc(t("common.close"))}</button>
+      <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="btnSubSyncApplyNow" ${sigInvalid ? "disabled" : ""}>${esc(t("rules.subSyncApply"))}</button>
+    `;
+    showMainModal({ size: "md", initialFocus: "container" });
+
+    $("btnCloseSubPrev").onclick = () => closeModal();
+    $("btnSubSyncApplyNow").onclick = async () => {
+      if (sigInvalid || !prev.subscriptionId) return;
+      const runSyncApply = async () => {
+        const btn = $("btnSubSyncApplyNow");
+        if (btn) btn.disabled = true;
+        modalState.mainDisableClose = true;
+        try {
+          const res = await api("POST", `/api/v1/subscriptions/${encodeURIComponent(prev.subscriptionId)}/sync`, {
+            force: Boolean(state.subForceSync),
+            apply: true,
+          });
+          modalState.mainDisableClose = false;
+          closeModal(true);
+          if (res?.applyOutcome) {
+            await handleHostsApplyOutcome(res.applyOutcome, { action: "apply" });
+          } else {
+            toast(t("toast.subSynced"));
+          }
+          await loadSnapshot();
+        } catch (e) {
+          modalState.mainDisableClose = false;
+          if (btn) btn.disabled = false;
+          toast(t("toast.actionFailed", { error: e.message }), true);
+        }
+      };
+      if (state.snapshot?.modes?.sniGuard && !state.snapshot?.ca?.systemTrusted) {
+        await ensureCaTrustedThen(runSyncApply);
+      } else {
+        await runSyncApply();
+      }
+    };
+  }
+
+  function openDeleteSubModal(sub) {
+    const id = typeof sub === "string" ? sub : sub.id;
+    const name = typeof sub === "string" ? sub : (sub.name || sub.id);
+    openConfirmDialog({
+      title: t("rules.deleteSubTitle"),
+      description: t("rules.deleteSubDesc", { name }),
+      confirmLabel: t("common.delete"),
+      cancelLabel: t("common.cancel"),
+      danger: true,
+      bodyHtml: `
+        <label class="nh-flex-row" style="cursor:pointer;font-size:12.5px">
+          <input id="chkKeepSubRules" type="checkbox" />
+          <span>${esc(t("rules.keepImportedRules"))}</span>
+        </label>
+      `,
+      onConfirm: async () => {
+        const keepRules = Boolean($("chkKeepSubRules")?.checked);
+        const q = keepRules ? "?removeRules=false" : "?removeRules=true";
+        await api("DELETE", `/api/v1/subscriptions/${encodeURIComponent(id)}${q}`);
+        toast(t("toast.subDeleted"));
+        await loadSnapshot();
+        return true;
+      },
+    });
+  }
+
+  function openMetricsModal(metricsText) {
+    setModalHeader(t("activity.metricsTitle"), "/api/v1/metrics");
+    $("modalBody").innerHTML = `<pre class="nh-pre-box" id="metricsModalPre">${esc(metricsText || "")}</pre>`;
+    $("modalFoot").innerHTML = `
+      <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnMetricsRefresh">${icon("refresh", "", 13)}${esc(t("common.refresh"))}</button>
+      <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnMetricsCopy">${icon("copy", "", 13)}${esc(t("common.copy"))}</button>
+      <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnMetricsDownload">${icon("download", "", 13)}${esc(t("common.saveFile"))}</button>
+      <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="btnMetricsClose">${esc(t("common.close"))}</button>
+    `;
+    showMainModal({ size: "lg", initialFocus: "container" });
+    $("btnMetricsRefresh").onclick = async () => {
+      try {
+        const txt = await api("GET", "/api/v1/metrics", undefined, { rawText: true });
+        state.metricsText = txt;
+        if ($("metricsModalPre")) $("metricsModalPre").textContent = txt || "";
+      } catch (e) {
+        toast(t("toast.actionFailed", { error: e.message }), true);
+      }
+    };
+    $("btnMetricsCopy").onclick = () => copyText($("metricsModalPre")?.textContent || "", t("common.copied"));
+    $("btnMetricsDownload").onclick = () => {
+      downloadFile("networkhelper-metrics.txt", $("metricsModalPre")?.textContent || "", "text/plain;charset=utf-8");
+    };
+    $("btnMetricsClose").onclick = () => closeModal();
+  }
+
+  function openUpdateModal(info, errMsg = "") {
     const curVer = info?.currentVersion || state.webuiCfg?.version || "";
     const curVerText = curVer ? (curVer.startsWith("v") ? curVer : `v${curVer}`) : "—";
-    let statusBadge = "";
-    let bodyExtra = "";
-    if (errMsg) {
-      statusBadge = `<span class="badge fail">${esc(t("update_status_error"))}</span>`;
-      bodyExtra = `<p style="margin-top:10px;color:var(--danger);font-size:13px">${esc(errMsg)}</p>`;
-    } else if (info?.noReleaseYet) {
-      statusBadge = `<span class="badge">${esc(t("update_status_none"))}</span>`;
-    } else if (info?.updateAvailable) {
-      statusBadge = `<span class="badge warn">${esc(t("update_status_available"))}</span>`;
-      const shaBadge = info.sha256Available
-        ? `<span class="badge ok">${esc(t("update_sha256_verified"))}</span>`
-        : `<span class="badge warn">${esc(t("update_sha256_missing"))}</span>`;
-      bodyExtra = `
-        <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-          ${shaBadge}
-          ${info.assetName ? `<code>${esc(info.assetName)}</code>` : ""}
-        </div>
-        <p style="margin-top:12px;color:var(--muted);font-size:12.5px">${esc(t("update_cli_hint"))}</p>
-        <code class="update-cmd">nhctl update apply</code>
-        ${info.releaseNotes ? `<div class="update-notes">${esc(info.releaseNotes)}</div>` : ""}
-      `;
-    } else {
-      statusBadge = `<span class="badge ok">${esc(t("update_status_uptodate"))}</span>`;
-    }
-
-    const latestText = info?.latestVersion ? `v${info.latestVersion}` : "-";
-    const safeReleaseUrl = (typeof info?.releaseUrl === "string" && info.releaseUrl.startsWith("https://github.com/Codfish789/NetworkHelper-TUI/releases/"))
+    const latestText = info?.latestVersion ? (String(info.latestVersion).startsWith("v") ? info.latestVersion : `v${info.latestVersion}`) : "—";
+    const pubDate = formatShortTime(info?.publishedAt);
+    const safeTuiUrl = (typeof info?.releaseUrl === "string" && info.releaseUrl.startsWith("https://github.com/Codfish789/NetworkHelper-TUI/releases/"))
       ? info.releaseUrl
       : "";
 
-    let coreSection = "";
+    let tuiBadge = `<span class="nh-badge nh-badge-success">${icon("checkCircle", "", 12)}${esc(t("update.upToDate"))}</span>`;
+    if (errMsg) {
+      tuiBadge = `<span class="nh-badge nh-badge-danger">${esc(t("update.failed"))}</span>`;
+    } else if (info?.updateAvailable) {
+      tuiBadge = `<span class="nh-badge nh-badge-danger"><span class="nh-dot nh-pulse-dot"></span>${esc(t("update.availableBadge", { version: String(info.latestVersion || "").replace(/^v/, "") }))}</span>`;
+    } else if (info?.noReleaseYet) {
+      tuiBadge = `<span class="nh-badge nh-badge-neutral">${esc(t("update.noReleaseYet"))}</span>`;
+    }
+
+    const metaChips = [];
+    if (pubDate !== "—") metaChips.push(`<span>${esc(t("update.publishedAt", { date: pubDate }))}</span>`);
+    if (info?.assetName) {
+      const sizeStr = info.assetSize ? ` (${fmtBytes(info.assetSize)})` : "";
+      metaChips.push(`<span class="nh-chip mono" style="font-size:11px;padding:2px 6px">${esc(info.assetName + sizeStr)}</span>`);
+    }
+    if (info?.updateAvailable) {
+      if (info.sha256Available || info.sha256) {
+        metaChips.push(`<span class="nh-badge nh-badge-success">${icon("shieldCheck", "", 12)}${esc(t("update.sha256Provided"))}</span>`);
+      } else {
+        metaChips.push(`<span class="nh-badge nh-badge-warn">${esc(t("update.sha256Missing"))}</span>`);
+      }
+      if (info.signatureVerified || info.signatureAvailable) {
+        metaChips.push(`<span class="nh-badge nh-badge-success">${icon("shieldCheck", "", 12)}${esc(t("update.signatureVerified"))}</span>`);
+      }
+    }
+
+    let coreHtml = "";
     const coreInfo = info?.core;
     const coreErr = info?.coreError;
     if (coreInfo || coreErr) {
       const cCur = coreInfo?.currentVersion || state.snapshot?.info?.version || "";
       const cCurText = cCur ? (cCur.startsWith("v") ? cCur : `v${cCur}`) : "—";
-      const cLatestText = coreInfo?.latestVersion ? `v${coreInfo.latestVersion}` : "-";
+      const cLatest = coreInfo?.latestVersion ? (String(coreInfo.latestVersion).startsWith("v") ? coreInfo.latestVersion : `v${coreInfo.latestVersion}`) : "—";
       const safeCoreUrl = (typeof coreInfo?.releaseUrl === "string" && coreInfo.releaseUrl.startsWith("https://github.com/Codfish789/NetworkHelper-Core/releases/"))
         ? coreInfo.releaseUrl
         : "";
-      let cBadge = "";
-      let cExtra = "";
-      if (coreErr) {
-        cBadge = `<span class="badge fail">${esc(t("update_status_error"))}</span>`;
-        cExtra = `<p style="margin-top:6px;color:var(--danger);font-size:12px">${esc(coreErr)}</p>`;
-      } else if (coreInfo?.noReleaseYet) {
-        cBadge = `<span class="badge">${esc(t("update_status_none"))}</span>`;
-      } else if (coreInfo?.updateAvailable) {
-        cBadge = `<span class="badge warn">${esc(t("update_status_available"))}</span>`;
-        cExtra = `
-          <div style="margin-top:8px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <code class="update-cmd">nhctl core update apply</code>
-            ${safeCoreUrl ? `<a class="btn btn-sm" href="${esc(safeCoreUrl)}" target="_blank" rel="noopener noreferrer">${esc(t("update_open_release"))}</a>` : ""}
-          </div>
-        `;
-      } else {
-        cBadge = `<span class="badge ok">${esc(t("update_status_uptodate"))}</span>`;
-      }
-      coreSection = `
-        <hr style="border:none;border-top:1px solid var(--border);margin:14px 0" />
-        <div id="coreUpdateSection">
-          <div style="font-size:12px;font-weight:600;margin-bottom:6px">${esc(t("update_core_heading"))}</div>
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
-            <div>
-              <span style="color:var(--muted);font-size:12px">${esc(t("update_current_ver"))}:</span> <strong>${esc(cCurText)}</strong>
-              <span style="margin:0 8px;color:var(--muted)">·</span>
-              <span style="color:var(--muted);font-size:12px">${esc(t("update_latest_ver"))}:</span> <strong>${esc(cLatestText)}</strong>
-            </div>
+      let cBadge = `<span class="nh-badge nh-badge-success">${icon("checkCircle", "", 12)}${esc(t("update.upToDate"))}</span>`;
+      if (coreErr) cBadge = `<span class="nh-badge nh-badge-danger">${esc(t("update.failed"))}</span>`;
+      else if (coreInfo?.updateAvailable) cBadge = `<span class="nh-badge nh-badge-danger"><span class="nh-dot nh-pulse-dot"></span>${esc(t("update.availableBadge", { version: String(coreInfo.latestVersion || "").replace(/^v/, "") }))}</span>`;
+      else if (coreInfo?.noReleaseYet) cBadge = `<span class="nh-badge nh-badge-neutral">${esc(t("update.noReleaseYet"))}</span>`;
+
+      coreHtml = `
+        <div class="nh-card-subtle nh-divider-box select-text" id="coreUpdateSection" style="padding:14px">
+          <div class="nh-flex-between" style="margin-bottom:8px">
+            <span style="font-size:12.5px;font-weight:600">${esc(t("update.coreHeading"))}</span>
             ${cBadge}
           </div>
-          ${cExtra}
+          <div class="nh-flex-row" style="gap:12px;font-size:12.5px">
+            <div><span style="color:var(--muted);font-size:11px;display:block">${esc(t("update.currentVersion"))}</span><span class="mono tabular-nums" style="font-weight:600">${esc(cCurText)}</span></div>
+            ${!coreInfo?.noReleaseYet ? `<span style="color:var(--muted)">→</span><div><span style="color:var(--muted);font-size:11px;display:block">${esc(t("update.latestVersion"))}</span><span class="mono tabular-nums" style="font-weight:600">${esc(cLatest)}</span></div>` : ""}
+          </div>
+          ${coreErr ? `<div class="nh-alert nh-alert-danger" style="margin-top:8px" role="alert">${icon("alert", "", 14)}<span>${esc(coreErr)}</span></div>` : ""}
+          ${coreInfo?.updateAvailable ? `
+            <div style="margin-top:10px" class="nh-stack-sm">
+              <div style="font-size:12px;color:var(--text-secondary)">${esc(t("update.cliHintCore"))}</div>
+              <div class="nh-flex-row">
+                <code class="nh-code-cmd">nhctl core update apply</code>
+                ${safeCoreUrl ? `<a class="nh-btn nh-btn-secondary nh-btn-xs" href="${esc(safeCoreUrl)}" target="_blank" rel="noopener noreferrer">${icon("arrowUpRight", "", 12)}${esc(t("update.openRelease"))}</a>` : ""}
+              </div>
+            </div>` : ""}
         </div>
       `;
     }
 
+    setModalHeader(t("update.title"));
     $("modalBody").innerHTML = `
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px">
-        <div>
-          <span style="color:var(--muted);font-size:12px">${esc(t("update_current_ver"))}:</span> <strong>${esc(curVerText)}</strong>
-          <span style="margin:0 8px;color:var(--muted)">·</span>
-          <span style="color:var(--muted);font-size:12px">${esc(t("update_latest_ver"))}:</span> <strong>${esc(latestText)}</strong>
+      <div class="nh-stack select-text">
+        <div class="nh-card-subtle nh-divider-box" style="padding:14px">
+          <div class="nh-flex-between" style="margin-bottom:8px">
+            <span style="font-size:12.5px;font-weight:600">${esc(t("update.tuiHeading"))}</span>
+            ${tuiBadge}
+          </div>
+          <div class="nh-flex-row" style="gap:12px;font-size:12.5px">
+            <div><span style="color:var(--muted);font-size:11px;display:block">${esc(t("update.currentVersion"))}</span><span class="mono tabular-nums" style="font-weight:600">${esc(curVerText)}</span></div>
+            ${info && !info.noReleaseYet ? `<span style="color:var(--muted)">→</span><div><span style="color:var(--muted);font-size:11px;display:block">${esc(t("update.latestVersion"))}</span><span class="mono tabular-nums" style="font-weight:600">${esc(latestText)}</span></div>` : ""}
+          </div>
+          ${metaChips.length > 0 ? `<div class="nh-flex-row" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--divider);font-size:11.5px;color:var(--text-secondary)">${metaChips.join("")}</div>` : ""}
+          ${info?.updateAvailable ? `
+            <div style="margin-top:10px" class="nh-stack-sm">
+              <div style="font-size:12px;color:var(--text-secondary)">${esc(t("update.cliHintTui"))}</div>
+              <div><code class="nh-code-cmd">nhctl update apply</code></div>
+            </div>` : ""}
         </div>
-        ${statusBadge}
+
+        ${errMsg ? `<div class="nh-alert nh-alert-danger" role="alert">${icon("alert", "", 15)}<span>${esc(errMsg)}</span></div>` : ""}
+
+        ${info?.releaseNotes ? `
+          <div class="nh-stack-sm" style="gap:6px">
+            <div class="nh-section-title">${esc(t("update.releaseNotes"))}</div>
+            <pre class="nh-pre-box" style="max-height:190px">${esc(info.releaseNotes)}</pre>
+          </div>` : ""}
+
+        ${coreHtml}
       </div>
-      ${bodyExtra}
-      ${coreSection}
     `;
     $("modalFoot").innerHTML = `
-      ${safeReleaseUrl ? `<a class="btn" href="${esc(safeReleaseUrl)}" target="_blank" rel="noopener noreferrer">${esc(t("update_open_release"))}</a>` : ""}
-      <button class="btn" id="btnUpdateRecheck">${esc(t("update_check_again"))}</button>
-      <button class="btn btn-primary" id="btnCloseUpdate">${esc(t("modal_close"))}</button>
+      <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnCloseUpdate">${esc(t("common.close"))}</button>
+      ${safeTuiUrl ? `<a class="nh-btn nh-btn-secondary nh-btn-sm" href="${esc(safeTuiUrl)}" target="_blank" rel="noopener noreferrer">${icon("arrowUpRight", "", 13)}${esc(t("update.openRelease"))}</a>` : ""}
+      <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="btnUpdateRecheck">${icon("refresh", "", 13)}${esc(t("update.checkForUpdates"))}</button>
     `;
-    $("modalBackdrop").classList.remove("hidden");
-    $("btnCloseUpdate").onclick = closeModal;
+    showMainModal({ size: "md", initialFocus: "container" });
+
+    $("btnCloseUpdate").onclick = () => closeModal();
     $("btnUpdateRecheck").onclick = async () => {
       const btn = $("btnUpdateRecheck");
       if (btn) {
         btn.disabled = true;
-        btn.textContent = t("update_checking");
+        btn.textContent = t("update.checking");
       }
       try {
         const nextInfo = await W.checkForUpdates({ refresh: true });
@@ -308,26 +1111,20 @@
     };
   }
 
-  function openTextModal(title, subtitle, content) {
-    $("modalTitle").textContent = title;
-    $("modalBody").innerHTML = `
-      ${subtitle ? `<p style="margin-bottom:10px;color:var(--muted);font-size:12px">${esc(subtitle)}</p>` : ""}
-      <pre class="log-box" style="max-height:420px;overflow:auto;white-space:pre-wrap;word-break:break-word">${esc(content || "")}</pre>
-    `;
-    $("modalFoot").innerHTML = `<button class="btn btn-primary" id="btnCloseTextModal">${esc(t("modal_close"))}</button>`;
-    $("modalBackdrop").classList.remove("hidden");
-    $("btnCloseTextModal").onclick = closeModal;
-  }
-
   Object.assign(W, {
+    handleGlobalModalKeydown,
     closeModal,
+    closeConfirmDialog,
+    openConfirmDialog,
     openAuthModal,
     openPreviewModal,
-    openHealthModal,
+    openBackupPreviewModal,
+    openRuleEditorModal,
+    openImportRulesModal,
+    openSubscriptionModal,
     openSubPreviewModal,
     openDeleteSubModal,
-    openImportRulesModal,
+    openMetricsModal,
     openUpdateModal,
-    openTextModal,
   });
 })();

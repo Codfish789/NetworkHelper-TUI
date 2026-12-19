@@ -26,12 +26,67 @@
     restartRequired: false,
   };
 
+  const LIMITS = {
+    SCHEDULER_MIN_INTERVAL_SEC: 10,
+    SCHEDULER_MAX_INTERVAL_SEC: 604800,
+    SPEED_TEST_MIN_INTERVAL_SEC: 60,
+    SPEED_TEST_MAX_INTERVAL_SEC: 86400,
+    IP_UPDATE_MIN_INTERVAL_SEC: 60,
+    IP_UPDATE_MAX_INTERVAL_SEC: 604800,
+    IP_UPDATE_MIN_ATTEMPTS: 1,
+    IP_UPDATE_MAX_ATTEMPTS: 120,
+    IP_UPDATE_MIN_BACKOFF_SEC: 0,
+    IP_UPDATE_MAX_BACKOFF_SEC: 3600,
+    SUBSCRIPTION_MIN_INTERVAL_SEC: 60,
+    SUBSCRIPTION_MAX_INTERVAL_SEC: 2592000,
+    LOG_MIN_FILE_MB: 1,
+    LOG_MAX_FILE_MB: 100,
+    LOG_MIN_BACKUPS: 1,
+    LOG_MAX_BACKUPS: 20,
+    PROXY_MIN_RESPONSE_HEADER_TIMEOUT_SEC: 0,
+    PROXY_MAX_RESPONSE_HEADER_TIMEOUT_SEC: 3600,
+  };
+
+  const VALID_ACCENTS = ["blue", "indigo", "emerald", "slate"];
+  const savedAccent = localStorage.getItem("nh_accent") || "blue";
+
   const state = {
     lang: I18N.normalize(localStorage.getItem("nh_lang") || navigator.language || "en-US"),
     theme: localStorage.getItem("nh_theme") || "auto",
-    activeView: "overview",
-    logsTab: "live",
+    resolvedTheme: "light",
+    accent: VALID_ACCENTS.includes(savedAccent) ? savedAccent : "blue",
+
+    // 5-page Desktop IA
+    activeView: "home",
+    homeTab: "mappings",
+    homeSearch: "",
+    homeQuickIp: "",
+    homeQuickDomain: "",
+    homeQuickError: "",
+
+    rulesTab: "rules",
+    rulesSearch: "",
+    rulesOpenGroups: new Set(),
+    rulesInitOpen: false,
+    subForceSync: false,
+
     cdnProviderTab: "cloudflare",
+    proxyNewIp: "",
+    proxyIpError: "",
+    proxyCaHintsOpen: false,
+
+    activityTab: "diagnostics",
+    diagFreshProbe: false,
+    diagSpeedTest: false,
+    diagDnsDomain: "",
+    diagResolveDomain: "",
+    diagResolveFresh: true,
+
+    settingsAdvancedOpen: false,
+    settingsAboutPathsOpen: false,
+    webuiFormDirty: false,
+    webuiFormDraft: null,
+
     snapshot: null,
     webuiCfg: { ...DEFAULT_WEBUI_CFG },
     backupsList: [],
@@ -40,22 +95,32 @@
     hostsRawStale: false,
     hostsRawDraft: null,
     hostsRawFeedback: null,
+
     doctorReport: null,
+    healthReport: null,
     jobsList: [],
     metricsText: null,
     dnsResolveResult: null,
     proxyUpstreams: null,
     proxySniCache: null,
+    resolverBench: [],
+
     logsList: [],
     logsHydrated: false,
     logsReqSeq: 0,
     logsReplaceReqSeq: 0,
     logsClearSeq: 0,
-    logFilterLevel: "",
+    logFilterLevel: "all",
     logFilterComponent: "",
     logFilterSearch: "",
+    logAutoScroll: true,
+    logScrollPaused: false,
+
     auditList: [],
-    resolverBench: [],
+    auditLimit: 200,
+    auditOutcome: "all",
+    auditQuery: "",
+
     lastEventCursor: null,
     lastInstanceId: "",
     sessionEpoch: 0,
@@ -69,8 +134,10 @@
     pendingLocalPreviewStarts: 0,
     earlyCompletedPreviewJobs: new Map(),
     handledApplyJobIds: new Set(),
+
     formDrafts: {},
     refreshTimer: null,
+    sseState: "connecting",
     sse: null,
     sseReconnectTimer: null,
     sseBackoffMs: 1500,
@@ -82,47 +149,104 @@
     navSeq: 0,
     navAbort: null,
     viewFormDirty: false,
+
     updateInfo: null,
     updateChecking: false,
+    updateCheckedAt: "",
   };
+
+  // Lucide-compatible inline SVG path dictionary (24x24 viewBox, zero external dependencies)
+  const ICON_PATHS = {
+    zap: '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />',
+    home: '<path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8" /><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />',
+    sliders: '<line x1="21" x2="14" y1="4" y2="4" /><line x1="10" x2="3" y1="4" y2="4" /><line x1="21" x2="12" y1="12" y2="12" /><line x1="8" x2="3" y1="12" y2="12" /><line x1="21" x2="16" y1="20" y2="20" /><line x1="12" x2="3" y1="20" y2="20" /><line x1="14" x2="14" y1="2" y2="6" /><line x1="8" x2="8" y1="10" y2="14" /><line x1="16" x2="16" y1="18" y2="22" />',
+    shield: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />',
+    shieldCheck: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" /><path d="m9 12 2 2 4-4" />',
+    activity: '<path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2" />',
+    settings: '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" /><circle cx="12" cy="12" r="3" />',
+    sun: '<circle cx="12" cy="12" r="4" /><path d="M12 2v2" /><path d="M12 20v2" /><path d="m4.93 4.93 1.41 1.41" /><path d="m17.66 17.66 1.41 1.41" /><path d="M2 12h2" /><path d="M20 12h2" /><path d="m6.34 17.66-1.41 1.41" /><path d="m19.07 4.93-1.41 1.41" />',
+    moon: '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />',
+    monitor: '<rect width="20" height="14" x="2" y="3" rx="2" /><line x1="8" x2="16" y1="21" y2="21" /><line x1="12" x2="12" y1="17" y2="21" />',
+    download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="7 10 12 15 17 10" /><line x1="12" x2="12" y1="15" y2="3" />',
+    arrowDownToLine: '<path d="M12 17V3" /><path d="m6 11 6 6 6-6" /><path d="M19 21H5" />',
+    arrowDown: '<path d="M12 5v14" /><path d="m19 12-7 7-7-7" />',
+    upload: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" /><polyline points="17 8 12 3 7 8" /><line x1="12" x2="12" y1="3" y2="15" />',
+    refresh: '<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5" /><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" /><path d="M16 16h5v5" />',
+    square: '<rect width="14" height="14" x="5" y="5" rx="2" />',
+    play: '<polygon points="6 3 20 12 6 21 6 3" />',
+    eye: '<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" /><circle cx="12" cy="12" r="3" />',
+    plus: '<path d="M5 12h14" /><path d="M12 5v14" />',
+    trash: '<path d="M3 6h18" /><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6" /><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2" />',
+    edit: '<path d="M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z" /><path d="m15 5 4 4" />',
+    rotate: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5" />',
+    copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2" /><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />',
+    check: '<path d="M20 6 9 17l-5-5" />',
+    checkCircle: '<circle cx="12" cy="12" r="10" /><path d="m9 12 2 2 4-4" />',
+    minus: '<path d="M5 12h14" />',
+    search: '<circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" />',
+    x: '<path d="M18 6 6 18" /><path d="m6 6 12 12" />',
+    chevronDown: '<path d="m6 9 6 6 6-6" />',
+    chevronRight: '<path d="m9 18 6-6-6-6" />',
+    globe: '<circle cx="12" cy="12" r="10" /><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" /><path d="M2 12h20" />',
+    clock: '<circle cx="12" cy="12" r="10" /><polyline points="12 6 12 12 16 14" />',
+    alert: '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3" /><path d="M12 9v4" /><path d="M12 17h.01" />',
+    arrowUpRight: '<path d="M7 7h10v10" /><path d="M7 17 17 7" />',
+    arrowRight: '<path d="M5 12h14" /><path d="m12 5 7 7-7 7" />',
+    terminal: '<polyline points="4 17 10 11 4 5" /><line x1="12" x2="20" y1="19" y2="19" />',
+    fileText: '<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z" /><path d="M14 2v4a2 2 0 0 0 2 2h4" /><path d="M10 9H8" /><path d="M16 13H8" /><path d="M16 17H8" />',
+    lock: '<rect width="18" height="11" x="3" y="11" rx="2" ry="2" /><path d="M7 11V7a5 5 0 0 1 10 0v4" />',
+    logOut: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><polyline points="16 17 21 12 16 7" /><line x1="21" x2="9" y1="12" y2="12" />',
+    save: '<path d="M15.2 3a2 2 0 0 1 1.4.6l3.8 3.8a2 2 0 0 1 .6 1.4V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2z" /><path d="M17 21v-7a1 1 0 0 0-1-1H8a1 1 0 0 0-1 1v7" /><path d="M7 3v4a1 1 0 0 0 1 1h7" />',
+    undo: '<path d="M9 14 4 9l5-5" /><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11" />',
+    history: '<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /><path d="M3 3v5h5" /><path d="M12 7v5l4 2" />',
+    heartPulse: '<path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" /><path d="M3.22 12H9.5l.5-1 2 4.5 2-7 1.5 3.5h5.27" />',
+    stethoscope: '<path d="M11 2v2" /><path d="M5 2v2" /><path d="M5 3H4a2 2 0 0 0-2 2v4a6 6 0 0 0 12 0V5a2 2 0 0 0-2-2h-1" /><path d="M8 15a6 6 0 0 0 12 0v-3" /><circle cx="20" cy="10" r="2" />',
+    eraser: '<path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21" /><path d="M22 21H7" /><path d="m5 11 9 9" />',
+    key: '<path d="m15.5 7.5 2.3 2.3a1 1 0 0 0 1.4 0l2.1-2.1a1 1 0 0 0 0-1.4L19 4" /><path d="m21 2-9.6 9.6" /><circle cx="7.5" cy="15.5" r="5.5" />',
+    code: '<polyline points="16 18 22 12 16 6" /><polyline points="8 6 2 12 8 18" />',
+    gamepad: '<line x1="6" x2="10" y1="11" y2="11" /><line x1="8" x2="8" y1="9" y2="13" /><line x1="15" x2="15.01" y1="12" y2="12" /><line x1="18" x2="18.01" y1="10" y2="10" /><path d="M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5z" />',
+    cloud: '<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z" />',
+    loader: '<path d="M21 12a9 9 0 1 1-6.219-8.56" />',
+    listChecks: '<path d="m3 17 2 2 4-4" /><path d="m3 7 2 2 4-4" /><path d="M13 6h8" /><path d="M13 12h8" /><path d="M13 18h8" />',
+    shieldAlert: '<path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" /><path d="M12 8v4" /><path d="M12 16h.01" />',
+  };
+
+  function icon(name, cls = "", size = 14) {
+    const inner = ICON_PATHS[name] || ICON_PATHS.globe;
+    const classes = cls ? `nh-svg ${cls}` : "nh-svg";
+    return `<svg class="${esc(classes)}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${inner}</svg>`;
+  }
 
   const $ = (id) => document.getElementById(id);
   const t = (key, params) => I18N.t(state.lang, key, params);
   const token = () => sessionStorage.getItem("nh_webui_token") || "";
   const asArray = (v) => (Array.isArray(v) ? v : []);
-  const fmtMs = (v) => (typeof v === "number" && Number.isFinite(v) ? v.toFixed(1) + " ms" : "-");
-  const fmtSpeed = (v) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? v.toFixed(1) + " KB/s" : "-");
-  const fmtBytes = (v) => {
+
+  function esc(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+
+  function fmtMs(v) {
+    return typeof v === "number" && Number.isFinite(v) ? `${v.toFixed(1)} ms` : "—";
+  }
+
+  function fmtSpeed(speedKBps) {
+    if (typeof speedKBps !== "number" || !Number.isFinite(speedKBps) || speedKBps <= 0) {
+      return "—";
+    }
+    if (speedKBps >= 1024) {
+      return `${(speedKBps / 1024).toFixed(2)} MB/s`;
+    }
+    return `${speedKBps.toFixed(0)} KB/s`;
+  }
+
+  function fmtBytes(v) {
     const n = Number(v);
     if (!Number.isFinite(n) || n < 0) return "0 B";
     if (n < 1024) return `${Math.round(n)} B`;
     if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+    if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(2)} MB`;
     return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-  };
-
-  function formatLogFields(fields) {
-    if (!fields || typeof fields !== "object" || Array.isArray(fields)) return "";
-    const keys = Object.keys(fields).sort();
-    if (keys.length === 0) return "";
-    return keys.map((k) => {
-      const v = fields[k];
-      let vs;
-      if (v === null || v === undefined) {
-        vs = "null";
-      } else if (typeof v === "string") {
-        vs = v === "" || /[\s"=]/.test(v) ? JSON.stringify(v) : v;
-      } else if (typeof v === "object") {
-        try { vs = JSON.stringify(v); } catch { vs = String(v); }
-      } else {
-        vs = String(v);
-      }
-      return `${k}=${vs}`;
-    }).join(" ");
-  }
-
-  function esc(s) {
-    return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
 
   function isValidTimestamp(ts) {
@@ -137,6 +261,44 @@
     return ts.slice(0, 19).replace("T", " ");
   }
 
+  function formatShortTime(raw, locale) {
+    if (!isValidTimestamp(raw)) return "—";
+    try {
+      const d = new Date(raw);
+      return d.toLocaleString(locale || state.lang || undefined, {
+        month: "short",
+        day: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+      });
+    } catch {
+      return formatTimestamp(raw) || "—";
+    }
+  }
+
+  function pickEarliestNextTime(entries, nowMs = Date.now()) {
+    let bestFuture = null;
+    let bestAny = null;
+    for (const entry of asArray(entries)) {
+      if (!entry?.running || !isValidTimestamp(entry.nextAt)) continue;
+      const ms = new Date(entry.nextAt).getTime();
+      if (ms >= nowMs && (!bestFuture || ms < bestFuture.ms)) {
+        bestFuture = { raw: entry.nextAt, ms };
+      }
+      if (!bestAny || ms < bestAny.ms) {
+        bestAny = { raw: entry.nextAt, ms };
+      }
+    }
+    return bestFuture ? bestFuture.raw : (bestAny ? bestAny.raw : "");
+  }
+
+  function parseStrictInt(raw) {
+    const s = String(raw ?? "").trim();
+    if (s === "" || !/^-?\d+$/.test(s)) return null;
+    const n = Number(s);
+    return Number.isSafeInteger(n) ? n : null;
+  }
+
   function parseStrictIPv4(raw) {
     const parts = raw.split(".");
     if (parts.length !== 4) return null;
@@ -148,6 +310,25 @@
       octets.push(n);
     }
     return octets;
+  }
+
+  function isRoutablePublicIPv4(octets) {
+    const [a, b, c] = octets;
+    if (a === 0) return false;
+    if (a === 10) return false;
+    if (a === 100 && b >= 64 && b <= 127) return false;
+    if (a === 127) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 172 && b >= 16 && b <= 31) return false;
+    if (a === 192 && b === 0 && c === 0) return false;
+    if (a === 192 && b === 0 && c === 2) return false;
+    if (a === 192 && b === 88 && c === 99) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 198 && (b === 18 || b === 19)) return false;
+    if (a === 198 && b === 51 && c === 100) return false;
+    if (a === 203 && b === 0 && c === 113) return false;
+    if (a >= 224) return false;
+    return true;
   }
 
   function parseStrictIPv6(raw) {
@@ -188,6 +369,31 @@
     return [...head, ...Array(missing).fill(0), ...tail];
   }
 
+  function isRoutablePublicIPv6(groups) {
+    const [g0, g1, g2, g3, g4, g5, g6, g7] = groups;
+    if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) {
+      return isRoutablePublicIPv4([(g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff]);
+    }
+    if ((g0 & 0xe000) !== 0x2000) return false;
+    if (g0 === 0x2001 && g1 === 0x0000) return false;
+    if (g0 === 0x2001 && g1 === 0x0002 && g2 === 0x0000) return false;
+    if (g0 === 0x2001 && g1 >= 0x0010 && g1 <= 0x002f) return false;
+    if (g0 === 0x2001 && g1 === 0x0db8) return false;
+    if (g0 === 0x2002) return false;
+    return true;
+  }
+
+  function isValidPublicIP(raw) {
+    const s = String(raw ?? "").trim();
+    if (!s || /\s/.test(s) || s.includes("/")) return false;
+    if (s.includes(":")) {
+      const v6 = parseStrictIPv6(s);
+      return v6 ? isRoutablePublicIPv6(v6) : false;
+    }
+    const v4 = parseStrictIPv4(s);
+    return v4 ? isRoutablePublicIPv4(v4) : false;
+  }
+
   function isValidHostsIP(raw) {
     const s = String(raw ?? "").trim();
     if (!s || /\s/.test(s) || s.includes("/")) return false;
@@ -206,6 +412,68 @@
     if (h.length === 0 || h.length > 255) return false;
     if (h === "." || h.includes("..")) return false;
     return /^[A-Za-z0-9._-]+$/.test(h);
+  }
+
+  function isValidLoopbackListen(raw) {
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed || /\s/.test(trimmed)) return false;
+    let host = "";
+    let portStr = "";
+    if (trimmed.startsWith("[")) {
+      const closeIdx = trimmed.indexOf("]:");
+      if (closeIdx <= 1) return false;
+      host = trimmed.slice(1, closeIdx);
+      portStr = trimmed.slice(closeIdx + 2);
+    } else {
+      const colonIdx = trimmed.lastIndexOf(":");
+      if (colonIdx <= 0 || trimmed.indexOf(":") !== colonIdx) return false;
+      host = trimmed.slice(0, colonIdx);
+      portStr = trimmed.slice(colonIdx + 1);
+    }
+    const lower = host.trim().toLowerCase();
+    let isLoop = false;
+    if (lower === "localhost") {
+      isLoop = true;
+    } else if (lower.includes(":")) {
+      const groups = parseStrictIPv6(lower);
+      isLoop = Boolean(groups && groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1);
+    } else {
+      const v4 = parseStrictIPv4(lower);
+      isLoop = Boolean(v4 && v4[0] === 127);
+    }
+    if (!isLoop) return false;
+    if (!/^[1-9]\d{0,4}$/.test(portStr)) return false;
+    const port = Number(portStr);
+    return Number.isInteger(port) && port >= 1 && port <= 65535;
+  }
+
+  function extractLogFieldEntries(fields) {
+    if (!fields || typeof fields !== "object" || Array.isArray(fields)) return [];
+    const keys = Object.keys(fields).sort();
+    const out = [];
+    for (const k of keys) {
+      const v = fields[k];
+      if (v === null || v === undefined) continue;
+      let vs;
+      if (typeof v === "string") {
+        vs = v;
+      } else if (typeof v === "number" || typeof v === "boolean") {
+        vs = String(v);
+      } else {
+        try { vs = JSON.stringify(v); } catch { vs = String(v); }
+      }
+      if (vs !== "") out.push([k, vs]);
+    }
+    return out;
+  }
+
+  function formatLogFields(fields) {
+    const entries = extractLogFieldEntries(fields);
+    if (entries.length === 0) return "";
+    return entries.map(([k, v]) => {
+      const quoted = /[\s"=]/.test(v) ? JSON.stringify(v) : v;
+      return `${k}=${quoted}`;
+    }).join(" ");
   }
 
   function mergeLogsEntries(fetched, existing) {
@@ -242,18 +510,51 @@
     }
   }
 
+  async function copyText(text, successMsg) {
+    if (!text) return false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(text);
+        toast(successMsg || t("toast.copied"));
+        return true;
+      }
+    } catch {}
+    toast(t("toast.actionFailed", { error: "Clipboard unavailable" }), true);
+    return false;
+  }
+
   function toast(msg, level = false) {
+    const stack = $("toastStack");
+    if (!stack) return;
     const el = document.createElement("div");
-    let cls = "toast";
+    let tone = "success";
     if (level === true || level === "err" || level === "error") {
-      cls += " err";
+      tone = "error";
     } else if (level === "warn") {
-      cls += " warn";
+      tone = "warn";
+    } else if (level === "info") {
+      tone = "info";
     }
-    el.className = cls;
-    el.textContent = msg;
-    $("toastStack").appendChild(el);
-    setTimeout(() => el.remove(), 3800);
+    el.className = `nh-toast is-${tone}`;
+    if (tone === "error") {
+      el.setAttribute("role", "alert");
+    } else {
+      el.setAttribute("role", "status");
+    }
+    const dot = document.createElement("span");
+    dot.className = "nh-toast-dot";
+    const textSpan = document.createElement("span");
+    textSpan.className = "nh-toast-msg";
+    textSpan.textContent = String(msg ?? "");
+    const bar = document.createElement("span");
+    bar.className = "nh-toast-bar";
+    el.appendChild(dot);
+    el.appendChild(textSpan);
+    el.appendChild(bar);
+    stack.appendChild(el);
+    setTimeout(() => {
+      if (typeof el.remove === "function") el.remove();
+    }, 3900);
   }
 
   function cloneValues(obj) {
@@ -315,6 +616,32 @@
     return Object.values(state.formDrafts || {}).some((d) => Boolean(d && d.dirty));
   }
 
+  function isPageDirty(page) {
+    if (page === "home") {
+      return Boolean(state.hostsRawDirty);
+    }
+    if (page === "settings") {
+      const settingsKeys = ["scheduler", "speedTestSchedule", "ipAutoUpdate", "advanced"];
+      const anySettingsDraft = settingsKeys.some((k) => Boolean(state.formDrafts[k]?.dirty));
+      return Boolean(anySettingsDraft || state.webuiFormDirty);
+    }
+    return false;
+  }
+
+  function updateDirtyIndicators() {
+    if (typeof document.querySelectorAll !== "function") return;
+    document.querySelectorAll("[data-dirty-dot]").forEach((dot) => {
+      const page = dot.dataset?.dirtyDot || dot.getAttribute?.("data-dirty-dot") || "";
+      if (!page) return;
+      if (isPageDirty(page)) {
+        dot.classList.remove("hidden");
+        dot.setAttribute("title", t("settings.unsavedChanges"));
+      } else {
+        dot.classList.add("hidden");
+      }
+    });
+  }
+
   function resetPreviewOwnership() {
     state.ownedPreviewRequestIds = new Set();
     state.ownedPreviewJobIds = new Set();
@@ -338,23 +665,22 @@
     state.logsHydrated = false;
     resetPreviewOwnership();
     state.formDrafts = {};
-  }
-
-  function markDirtyOnInput(ids) {
-    ids.forEach((id) => {
-      const el = $(id);
-      if (!el) return;
-      el.addEventListener("input", () => { state.viewFormDirty = true; });
-      el.addEventListener("change", () => { state.viewFormDirty = true; });
-    });
+    state.webuiFormDirty = false;
+    updateDirtyIndicators();
   }
 
   function isUserEditingForm() {
-    if (state.viewFormDirty || state.hostsRawDirty || state.hostsRawStale || hasAnyDirtyForm()) return true;
+    if (state.viewFormDirty || state.hostsRawDirty || state.hostsRawStale || state.webuiFormDirty || hasAnyDirtyForm()) {
+      return true;
+    }
     const active = document.activeElement;
     const root = $("viewContainer");
-    if (!active || !root || !root.contains(active)) return false;
+    if (!active || !root || typeof root.contains !== "function" || !root.contains(active)) return false;
     return active.tagName === "INPUT" || active.tagName === "TEXTAREA" || active.tagName === "SELECT";
+  }
+
+  function isLogsViewActive() {
+    return state.activeView === "activity" && state.activityTab === "logs";
   }
 
   function closeLogSSE() {
@@ -382,6 +708,65 @@
     }
   }
 
+  function updateSseChrome(nextState) {
+    if (nextState) state.sseState = nextState;
+    const dot = $("sseDot");
+    const labelMap = {
+      live: t("sse.live"),
+      reconnecting: t("sse.reconnecting"),
+      offline: t("sse.offline"),
+      connecting: t("sse.connecting"),
+    };
+    const label = labelMap[state.sseState] || t("sse.connecting");
+    if (dot) {
+      dot.className = `nh-sse-dot is-${state.sseState}`;
+      dot.title = label;
+      dot.setAttribute("aria-label", label);
+    }
+    const reconnectBanner = $("reconnectBanner");
+    if (reconnectBanner) {
+      if (state.snapshot && (state.sseState === "reconnecting" || state.sseState === "offline")) {
+        reconnectBanner.classList.remove("hidden");
+      } else {
+        reconnectBanner.classList.add("hidden");
+      }
+    }
+  }
+
+  function updateVersionBadge() {
+    const verEl = $("tuiVersion");
+    const ver = state.webuiCfg?.version || state.updateInfo?.currentVersion || "";
+    if (verEl) {
+      verEl.textContent = ver ? (ver.startsWith("v") ? ver : `v${ver}`) : "—";
+    }
+
+    const tuiAvail = Boolean(state.updateInfo?.updateAvailable);
+    const coreAvail = Boolean(state.updateInfo?.core?.updateAvailable);
+    const anyAvail = tuiAvail || coreAvail;
+    const latestVer = tuiAvail
+      ? (state.updateInfo?.latestVersion || "")
+      : (coreAvail ? (state.updateInfo?.core?.latestVersion || "") : "");
+
+    const wrap = $("updateBannerWrap");
+    const btn = $("btnUpdateBanner");
+    const lbl = $("updateBannerLabel");
+    if (wrap) {
+      if (anyAvail) {
+        wrap.classList.remove("hidden");
+      } else {
+        wrap.classList.add("hidden");
+      }
+    }
+    if (btn && anyAvail) {
+      const text = latestVer
+        ? t("update.downloadVersion", { version: latestVer.replace(/^v/, "") })
+        : t("update.downloadUpdate");
+      if (lbl) lbl.textContent = text;
+      btn.title = text;
+      btn.setAttribute("aria-label", text);
+    }
+  }
+
   function clearSessionState(preserveAuthActive = false) {
     closeSSE();
     if (state.refreshTimer) {
@@ -402,6 +787,7 @@
     state.hostsRawDraft = null;
     state.hostsRawFeedback = null;
     state.doctorReport = null;
+    state.healthReport = null;
     state.jobsList = [];
     state.metricsText = null;
     state.dnsResolveResult = null;
@@ -409,7 +795,7 @@
     state.proxySniCache = null;
     state.logsList = [];
     state.logsHydrated = false;
-    state.logFilterLevel = "";
+    state.logFilterLevel = "all";
     state.logFilterComponent = "";
     state.logFilterSearch = "";
     state.auditList = [];
@@ -417,6 +803,8 @@
     state.lastEventCursor = null;
     state.lastInstanceId = "";
     state.viewFormDirty = false;
+    state.webuiFormDirty = false;
+    state.webuiFormDraft = null;
     state.formDrafts = {};
     resetPreviewOwnership();
     state.updateInfo = null;
@@ -426,13 +814,9 @@
       authActive: preserveAuthActive ? true : state.webuiCfg.authActive,
       requireAuth: preserveAuthActive ? true : state.webuiCfg.requireAuth,
     };
-    $("coreVersion").textContent = "Disconnected";
-    $("modeBadge").textContent = "MODE: --";
-    $("hostsBadge").textContent = "HOSTS: --";
-    $("hostsBadge").className = "badge";
-    $("jobBanner").classList.add("hidden");
-    $("sseBadge").textContent = t("sse_connecting");
+    updateSseChrome("offline");
     updateVersionBadge();
+    updateDirtyIndicators();
     if (W.renderView) W.renderView();
   }
 
@@ -469,12 +853,13 @@
     const text = await res.text();
     let parsed = null;
     try { parsed = text ? JSON.parse(text) : null; } catch {}
+
     // Only trigger WebUI authentication lockout on genuine WebUI-originated 401 responses.
     if (res.status === 401 && parsed?.error?.code === "WEBUI_UNAUTHORIZED") {
       sessionStorage.removeItem("nh_webui_token");
       clearSessionState(true);
-      if (W.openAuthModal) W.openAuthModal();
     }
+
     if (opts.rawText) {
       if (!res.ok) {
         const err = new Error(parsed?.error?.message || text || `HTTP ${res.status}`);
@@ -498,31 +883,6 @@
     return parsed;
   }
 
-  function updateVersionBadge() {
-    const verEl = $("tuiVersion");
-    const ver = state.webuiCfg?.version || state.updateInfo?.currentVersion || "";
-    if (verEl) {
-      verEl.textContent = ver ? (ver.startsWith("v") ? ver : `v${ver}`) : "—";
-    }
-    const dot = $("updateAvailableDot");
-    if (dot) {
-      if (state.updateInfo?.updateAvailable || state.updateInfo?.core?.updateAvailable) {
-        dot.classList.remove("hidden");
-      } else {
-        dot.classList.add("hidden");
-      }
-    }
-    const btn = $("btnCheckUpdate");
-    if (btn) {
-      btn.disabled = Boolean(state.updateChecking);
-      if (state.updateChecking) {
-        btn.classList.add("is-checking");
-      } else {
-        btn.classList.remove("is-checking");
-      }
-    }
-  }
-
   async function checkForUpdates(opts = {}) {
     if (state.updateChecking) return state.updateInfo;
     if (state.webuiCfg.authActive && !token()) return null;
@@ -533,6 +893,7 @@
       const info = await api("GET", url, undefined, { signal: opts.signal });
       if (info && typeof info === "object") {
         state.updateInfo = info;
+        state.updateCheckedAt = new Date().toISOString();
       }
       return state.updateInfo;
     } catch (e) {
@@ -541,6 +902,9 @@
     } finally {
       state.updateChecking = false;
       updateVersionBadge();
+      if (state.activeView === "settings" && !isUserEditingForm() && W.renderView) {
+        W.renderView();
+      }
     }
   }
 
@@ -571,6 +935,7 @@
       state.hostsRawDirty = false;
       state.hostsRawStale = false;
       state.hostsRawDraft = null;
+      updateDirtyIndicators();
     }
     return state.hostsRaw;
   }
@@ -648,12 +1013,14 @@
     if (!fb) return;
     if (!feedback || !feedback.msg) {
       fb.textContent = "";
-      fb.className = "badge inline-feedback hidden";
+      fb.className = "nh-alert hidden";
       return;
     }
-    const lvl = feedback.level || (feedback.isErr ? "fail" : "ok");
+    const tone = feedback.level === "fail" || feedback.isErr
+      ? "danger"
+      : (feedback.level === "warn" ? "warn" : "success");
     fb.textContent = feedback.msg;
-    fb.className = "badge inline-feedback " + lvl;
+    fb.className = `nh-alert nh-alert-${tone}`;
   }
 
   async function handleHostsApplyOutcome(out, opts = {}) {
@@ -663,8 +1030,8 @@
 
     if (!outcome.committed) {
       const failMsg = detailText
-        ? t("hosts_write_failed_detail", { detail: detailText })
-        : t("hosts_write_failed");
+        ? t("home.hostsWriteFailedDetail", { detail: detailText })
+        : t("home.hostsWriteFailed");
       if (action === "manual") {
         applyHostsRawFeedbackDOM({ msg: failMsg, level: "fail", isErr: true });
       }
@@ -672,7 +1039,7 @@
       return { outcome, reloadError: null };
     }
 
-    const shouldReloadRaw = action === "manual" || state.activeView === "overview" || state.hostsRaw !== null;
+    const shouldReloadRaw = action === "manual" || state.hostsRaw !== null || (state.activeView === "home" && state.homeTab === "editor");
     const preservedText = opts.editorContent !== undefined
       ? String(opts.editorContent)
       : ($("hostsRawContent")
@@ -702,36 +1069,37 @@
           state.hostsRawDirty = true;
         }
       }
+      updateDirtyIndicators();
     }
 
     if (reloadError) {
       const reloadMsg = outcome.partial
-        ? t("hosts_committed_warn_reload_failed", { detail: detailText || t("hosts_partial_generic"), error: reloadError.message })
-        : t("hosts_committed_reload_failed", { error: reloadError.message });
+        ? t("home.hostsCommittedWarnReloadFailed", { detail: detailText || "partial", error: reloadError.message })
+        : t("home.hostsCommittedReloadFailed", { error: reloadError.message });
       applyHostsRawFeedbackDOM({ msg: reloadMsg, level: "fail", isErr: true });
       toast(reloadMsg, true);
-      if (state.activeView === "overview" && W.renderView) {
+      if (state.activeView === "home" && W.renderView) {
         W.renderView();
       }
       return { outcome, reloadError };
     }
 
     if (hasUnsavedManualDraft) {
-      applyHostsRawFeedbackDOM({ msg: t("hosts_raw_stale_reload_required"), level: "warn", isErr: false });
-      if (state.activeView === "overview" && W.renderView) {
+      applyHostsRawFeedbackDOM({ msg: t("home.hostsStaleBanner"), level: "warn", isErr: false });
+      if (state.activeView === "home" && W.renderView) {
         W.renderView();
       }
     }
 
     if (outcome.partial) {
-      const detail = detailText || t("hosts_partial_generic");
+      const detail = detailText || "partial";
       let warnMsg;
       if (action === "manual") {
-        warnMsg = t("toast_hosts_raw_saved_warn", { detail });
+        warnMsg = t("toast.hostsSavedPartial", { detail });
       } else if (action === "restore" || action === "backup_restore") {
-        warnMsg = t("toast_hosts_restored_warn", { detail });
+        warnMsg = t("toast.restoredPartial", { detail });
       } else {
-        warnMsg = t("toast_hosts_committed_warn", { detail });
+        warnMsg = t("toast.appliedPartial", { detail });
       }
       if (shouldReloadRaw && !hasUnsavedManualDraft) {
         applyHostsRawFeedbackDOM({ msg: warnMsg, level: "warn", isErr: false });
@@ -740,16 +1108,15 @@
       return { outcome, reloadError: null };
     }
 
-    const flushStatus = out?.flush?.status || "ok";
     let okMsg;
     if (action === "manual") {
-      okMsg = t("toast_hosts_raw_saved");
+      okMsg = t("toast.hostsSaved");
     } else if (action === "backup_restore") {
-      okMsg = t("toast_backup_restored");
+      okMsg = t("toast.backupRestored");
     } else if (action === "restore") {
-      okMsg = t("toast_hosts_restored_ok", { flush: flushStatus });
+      okMsg = t("toast.optimizationStopped");
     } else {
-      okMsg = t("toast_hosts_committed_ok", { count: out?.entryCount ?? 0, flush: flushStatus });
+      okMsg = t("toast.appliedSuccess", { count: out?.entryCount ?? 0 });
     }
     if (action === "manual") {
       applyHostsRawFeedbackDOM({ msg: okMsg, level: "ok", isErr: false });
@@ -758,6 +1125,68 @@
     }
     toast(okMsg);
     return { outcome, reloadError: null };
+  }
+
+  async function ensureCaTrustedThen(actionFn) {
+    if (state.snapshot?.ca?.systemTrusted) {
+      await actionFn();
+      return true;
+    }
+    if (!W.openConfirmDialog) {
+      await actionFn();
+      return true;
+    }
+    return new Promise((resolve) => {
+      W.openConfirmDialog({
+        title: t("proxy.certRequiredTitle"),
+        description: t("proxy.certRequiredDesc"),
+        confirmLabel: t("proxy.certInstallAndEnable"),
+        cancelLabel: t("common.cancel"),
+        danger: false,
+        onConfirm: async () => {
+          const st = await api("POST", "/api/v1/ca/install", {});
+          await loadSnapshot();
+          if (!st?.systemTrusted && !state.snapshot?.ca?.systemTrusted) {
+            toast(t("toast.caTrustRequired"), true);
+            resolve(false);
+            return false;
+          }
+          toast(t("toast.caUpdated"));
+          await actionFn();
+          resolve(true);
+          return true;
+        },
+        onCancel: () => resolve(false),
+      });
+    });
+  }
+
+  async function startDirectApply(opts = {}) {
+    const payload = {
+      source: "webui",
+      fresh: Boolean(opts.fresh),
+      withSpeed: Boolean(opts.withSpeed),
+    };
+    if (opts.force === true) payload.force = true;
+    if (Array.isArray(opts.ruleIds) && opts.ruleIds.length > 0) {
+      payload.ruleIds = opts.ruleIds;
+    }
+    const job = await api("POST", "/api/v1/hosts/apply", payload);
+    if (job && state.snapshot) {
+      state.snapshot.activeJob = job;
+      updateChrome();
+    }
+    toast(t("toast.applyStarted"), "info");
+    return job;
+  }
+
+  async function stopOptimization() {
+    const out = await api("POST", "/api/v1/hosts/restore", { fromBackup: false });
+    const handled = await handleHostsApplyOutcome(out, { action: "restore" });
+    if (handled.outcome.committed) {
+      await loadSnapshot(Boolean(handled.reloadError));
+    }
+    return handled;
   }
 
   async function fetchLogs(signal, opts = {}) {
@@ -769,7 +1198,6 @@
     const afterSeq = typeof opts?.afterSeq === "number" && opts.afterSeq > 0
       ? opts.afterSeq
       : (typeof opts?.sinceSeq === "number" && opts.sinceSeq > 0 ? opts.sinceSeq : 0);
-    // Never let a non-replacing full hydration supersede an active replace: true resync fetch.
     if (!replace && afterSeq === 0 && state.logsReplaceReqSeq > 0 && state.logsReplaceReqSeq === state.logsReqSeq) {
       return state.logsList;
     }
@@ -778,14 +1206,13 @@
       : (replace ? 1000 : 500);
     const params = new URLSearchParams();
     params.set("limit", String(limit));
-    if (afterSeq > 0) {
-      params.set("sinceSeq", String(afterSeq));
-    }
+    if (afterSeq > 0) params.set("sinceSeq", String(afterSeq));
+    if (opts?.component) params.set("component", String(opts.component));
+    if (opts?.query) params.set("q", String(opts.query));
+
     const reqSeq = ++state.logsReqSeq;
     const reqEpoch = state.sessionEpoch;
-    if (replace) {
-      state.logsReplaceReqSeq = reqSeq;
-    }
+    if (replace) state.logsReplaceReqSeq = reqSeq;
     try {
       const fetched = asArray(await api("GET", `/api/v1/logs?${params.toString()}`, undefined, { signal }));
       if (reqEpoch !== state.sessionEpoch || reqSeq !== state.logsReqSeq) {
@@ -888,31 +1315,11 @@
   }
 
   function updateChrome() {
-    const snapshot = state.snapshot;
-    if (!snapshot) return;
-    $("coreVersion").textContent = `Core ${snapshot.info.version} (${snapshot.info.os}/${snapshot.info.arch})`;
-    const eff = snapshot.modes?.effectiveMode || snapshot.hosts.mode;
-    const modeLabels = {
-      hosts_optimize: t("mode_hosts_optimize"),
-      sni_guard: t("mode_sni_guard"),
-      combined: t("mode_combined"),
-      disabled: t("mode_disabled"),
-    };
-    $("modeBadge").textContent = `MODE: ${modeLabels[eff] || String(eff || "").toUpperCase()}`;
-    const hb = $("hostsBadge");
-    hb.textContent = `HOSTS: ${snapshot.hosts.entryCount} (${snapshot.hosts.writable ? t("status_writable") : t("status_readonly")})`;
-    hb.className = "badge " + (snapshot.hosts.writable ? "ok" : "warn");
-
-    const job = snapshot.activeJob;
-    const banner = $("jobBanner");
-    if (job && (job.status === "running" || job.status === "canceling")) {
-      banner.classList.remove("hidden");
-      $("jobTitle").textContent = `${String(job.kind || "").toUpperCase()} (${job.status})`;
-      $("jobMessage").textContent = `${job.message || job.phase || ""} ${job.total ? `(${job.done}/${job.total})` : ""}`;
-      const pct = job.total > 0 ? Math.max(8, Math.round((job.done / job.total) * 100)) : 35;
-      $("jobBar").style.width = pct + "%";
-    } else {
-      banner.classList.add("hidden");
+    updateVersionBadge();
+    updateSseChrome();
+    updateDirtyIndicators();
+    if (W.updateActiveJobBanner) {
+      W.updateActiveJobBanner();
     }
   }
 
@@ -925,14 +1332,83 @@
   }
 
   function normalizeSnapshot(next) {
-    next.rules = asArray(next.rules);
+    next.config = (next.config && typeof next.config === "object") ? next.config : {};
+    next.modes = next.modes || { hostsOptimize: false, sniGuard: false, effectiveMode: "disabled" };
+    next.rules = asArray(next.rules).map((r) => ({
+      ...r,
+      domains: asArray(r.domains),
+      resolveDomains: asArray(r.resolveDomains),
+      staticIPs: asArray(r.staticIPs),
+    }));
     next.groups = asArray(next.groups);
     next.subscriptions = asArray(next.subscriptions);
-    next.lastResults = asArray(next.lastResults);
-    if (next.hosts) next.hosts.entries = asArray(next.hosts.entries);
-    if (next.cloudflare) {
-      next.cloudflare.customIps = asArray(next.cloudflare.customIps);
-      next.cloudflare.providers = asArray(next.cloudflare.providers);
+    next.lastResults = asArray(next.lastResults).map((r) => ({
+      ...r,
+      cdnProviders: asArray(r.cdnProviders),
+    }));
+    next.hosts = {
+      path: "",
+      mode: "ip",
+      entryCount: 0,
+      writable: false,
+      digest: "",
+      ...(next.hosts || {}),
+      entries: asArray(next.hosts?.entries),
+    };
+    next.proxy = {
+      running: false,
+      listen: "",
+      httpListen: "",
+      sniMode: "auto",
+      allowAll: false,
+      allowedCount: 0,
+      restartRequired: false,
+      activeConns: 0,
+      httpsRequests: 0,
+      httpRequests: 0,
+      tunneledConns: 0,
+      certCacheSize: 0,
+      ...(next.proxy || {}),
+    };
+    next.ca = {
+      exists: false,
+      systemTrusted: false,
+      nssTrusted: false,
+      certPath: "",
+      ...(next.ca || {}),
+    };
+    next.redirect = {
+      supported: false,
+      needed: false,
+      installed: false,
+      targetPort: 443,
+      ...(next.redirect || {}),
+    };
+    next.scheduler = {
+      running: false,
+      refreshIntervalSec: 1800,
+      healthCheckSec: 300,
+      refreshOnStartup: false,
+      runCount: 0,
+      healthCount: 0,
+      ...(next.scheduler || {}),
+      recentEvents: asArray(next.scheduler?.recentEvents),
+    };
+    next.cloudflare = {
+      enabled: false,
+      poolSize: 0,
+      ...(next.cloudflare || {}),
+      customIps: asArray(next.cloudflare?.customIps),
+      sampleIps: asArray(next.cloudflare?.sampleIps),
+      providers: asArray(next.cloudflare?.providers).map((p) => ({
+        ...p,
+        customIps: asArray(p.customIps),
+        sampleIps: asArray(p.sampleIps),
+      })),
+    };
+    if (next.ipAutoUpdate) {
+      next.ipAutoUpdate.customFeedUrls = asArray(next.ipAutoUpdate.customFeedUrls);
+      next.ipAutoUpdate.recentEvents = asArray(next.ipAutoUpdate.recentEvents);
     }
     if (next.speedTestSchedule) {
       next.speedTestSchedule.recentEvents = asArray(next.speedTestSchedule.recentEvents);
@@ -971,20 +1447,22 @@
       if (!instanceChanged && W.syncSettingsFormDrafts) {
         W.syncSettingsFormDrafts(next);
       }
-      if (state.activeView === "overview") {
+      if (state.activeView === "home") {
         await loadBackups();
         if (reqEpoch !== state.sessionEpoch || reqSeq < state.snapshotAppliedSeq) {
           return false;
         }
         const hostsDigestChanged = Boolean(next.hosts?.digest && state.hostsRaw?.digest !== next.hosts.digest);
-        if (!isUserEditingForm() && !state.hostsRawDirty && !state.hostsRawStale && (!state.hostsRaw || hostsDigestChanged)) {
+        if (state.homeTab === "editor" && !isUserEditingForm() && !state.hostsRawDirty && !state.hostsRawStale && (!state.hostsRaw || hostsDigestChanged)) {
           try { await loadHostsRaw(); } catch {}
+        } else if (state.hostsRaw && hostsDigestChanged && state.hostsRawDirty) {
+          state.hostsRawStale = true;
         }
         if (reqEpoch !== state.sessionEpoch || reqSeq < state.snapshotAppliedSeq) {
           return false;
         }
       }
-      if (state.activeView === "logs" && state.logsTab === "live" && !state.logsHydrated && !state.logsReplaceReqSeq) {
+      if (isLogsViewActive() && !state.logsHydrated && !state.logsReplaceReqSeq) {
         try { await hydrateLogs(); } catch {}
         if (reqEpoch !== state.sessionEpoch || reqSeq < state.snapshotAppliedSeq) {
           return false;
@@ -1000,7 +1478,7 @@
         return false;
       }
       if (!fromBackground) {
-        toast("Snapshot failed: " + e.message, true);
+        toast(t("toast.actionFailed", { error: e.message }), true);
       }
       return false;
     }
@@ -1013,7 +1491,7 @@
       state.logsList.push(entry);
       if (state.logsList.length > 1000) state.logsList.splice(0, state.logsList.length - 1000);
     }
-    if (state.activeView === "logs" && state.logsTab === "live") {
+    if (isLogsViewActive()) {
       if (W.updateLogsOutput) W.updateLogsOutput();
       else if (W.renderView) W.renderView();
     }
@@ -1021,7 +1499,7 @@
 
   function scheduleLogSSEReconnect() {
     if (state.logSseReconnectTimer) return;
-    if (state.activeView !== "logs" || state.logsTab !== "live") return;
+    if (!isLogsViewActive()) return;
     if (state.webuiCfg.authActive && !token()) return;
     const delay = state.logSseBackoffMs;
     state.logSseBackoffMs = Math.min(state.logSseBackoffMs * 2, 30000);
@@ -1033,7 +1511,7 @@
 
   async function connectLogSSE() {
     closeLogSSE();
-    if (state.activeView !== "logs" || state.logsTab !== "live") return;
+    if (!isLogsViewActive()) return;
     const seq = ++state.logSseConnSeq;
     let url = "/api/v1/logs/stream";
     if (state.webuiCfg.authActive) {
@@ -1085,7 +1563,7 @@
         url += `&ticket=${encodeURIComponent(ticketRes.ticket)}`;
       } catch {
         if (seq !== state.sseConnSeq) return;
-        $("sseBadge").textContent = t("sse_reconnecting");
+        updateSseChrome("reconnecting");
         scheduleSSEReconnect();
         return;
       }
@@ -1097,15 +1575,13 @@
     es.onopen = () => {
       if (seq !== state.sseConnSeq) { es.close(); return; }
       state.sseBackoffMs = 1500;
-      $("sseBadge").textContent = t("sse_live");
+      updateSseChrome("live");
     };
     es.onerror = () => {
       if (seq !== state.sseConnSeq) { es.close(); return; }
-      $("sseBadge").textContent = t("sse_reconnecting");
+      updateSseChrome("reconnecting");
       es.close();
-      if (state.sse === es) {
-        state.sse = null;
-      }
+      if (state.sse === es) state.sse = null;
       scheduleSSEReconnect();
     };
     const handle = async (ev) => {
@@ -1122,9 +1598,8 @@
         if (env.type === "resync_required") {
           state.lastEventCursor = typeof env.seq === "number" ? env.seq : 0;
           state.logsHydrated = false;
-          // Clear stale/cleared logs immediately so concurrent non-replacing hydration cannot resurrect them.
           state.logsList = [];
-          if (state.activeView === "logs" && state.logsTab === "live") {
+          if (isLogsViewActive()) {
             if (W.updateLogsOutput) W.updateLogsOutput();
             hydrateLogs(undefined, { replace: true }).then(() => {
               if (W.updateLogsOutput) W.updateLogsOutput();
@@ -1176,8 +1651,8 @@
             await handleHostsApplyOutcome(env.payload.report, { action: "apply" });
           }
         }
-        if (env.type === "job.completed" && env.payload?.kind === "health" && env.payload?.source === "webui" && env.payload?.report) {
-          if (W.openHealthModal) W.openHealthModal(env.payload.report);
+        if (env.type === "job.completed" && env.payload?.kind === "health" && env.payload?.report) {
+          state.healthReport = env.payload.report;
         }
         if (env.type === "job.completed" && env.payload?.kind === "resolvers" && Array.isArray(env.payload?.report)) {
           state.resolverBench = env.payload.report;
@@ -1200,7 +1675,7 @@
           state.logsClearSeq++;
           state.logsList = [];
           state.logsHydrated = true;
-          if (state.activeView === "logs" && state.logsTab === "live") {
+          if (isLogsViewActive()) {
             if (W.updateLogsOutput) W.updateLogsOutput();
             else if (W.renderView) W.renderView();
           }
@@ -1222,38 +1697,51 @@
     ].forEach((evType) => {
       es.addEventListener(evType, handle);
     });
-    if (state.activeView === "logs" && state.logsTab === "live") {
+    if (isLogsViewActive()) {
       connectLogSSE();
     }
   }
 
   Object.assign(W, {
     DEFAULT_WEBUI_CFG,
+    LIMITS,
+    VALID_ACCENTS,
     state,
     $,
     t,
     token,
+    icon,
+    esc,
     asArray,
     fmtMs,
     fmtSpeed,
     fmtBytes,
-    formatLogFields,
-    esc,
     isValidTimestamp,
     formatTimestamp,
+    formatShortTime,
+    pickEarliestNextTime,
+    parseStrictInt,
+    isValidPublicIP,
+    isRoutablePublicIP: isValidPublicIP,
     isValidHostsIP,
     isValidHostsDomain,
+    isValidLoopbackListen,
+    extractLogFieldEntries,
+    formatLogFields,
     mergeLogsEntries,
     downloadFile,
+    copyText,
     toast,
     cloneValues,
     valuesEqual,
     diffFields,
     isVersionConflictError,
     hasAnyDirtyForm,
+    isPageDirty,
+    updateDirtyIndicators,
     invalidateLogQueries,
-    markDirtyOnInput,
     isUserEditingForm,
+    isLogsViewActive,
     closeSSE,
     closeLogSSE,
     connectLogSSE,
@@ -1261,12 +1749,16 @@
     api,
     loadWebUIConfig,
     updateVersionBadge,
+    updateSseChrome,
     checkForUpdates,
     loadBackups,
     loadHostsRaw,
     classifyApplyOutcome,
     applyHostsRawFeedbackDOM,
     handleHostsApplyOutcome,
+    ensureCaTrustedThen,
+    startDirectApply,
+    stopOptimization,
     fetchLogs,
     hydrateLogs,
     startPreviewJob,

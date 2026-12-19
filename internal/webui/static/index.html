@@ -1,102 +1,182 @@
 <!doctype html>
-<html lang="en" data-theme="auto">
+<html lang="en" data-theme="light" data-accent="blue">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>NetworkHelper WebUI</title>
+  <title>NetworkHelper</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <div class="shell">
-    <aside class="sidebar">
-      <div class="brand">
-        <div class="brand-mark">NH</div>
-        <div>
-          <div class="brand-title">NetworkHelper</div>
-          <div class="brand-sub" id="coreVersion">Connecting…</div>
+  <div class="nh-shell">
+    <div class="nh-mobile-bar">
+      <button type="button" class="nh-icon-btn" id="btnMobileNav" aria-label="Menu" aria-expanded="false">
+        <svg class="nh-svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="4" y1="6" x2="20" y2="6" />
+          <line x1="4" y1="12" x2="20" y2="12" />
+          <line x1="4" y1="18" x2="20" y2="18" />
+        </svg>
+      </button>
+      <div class="nh-mobile-brand">
+        <span class="nh-brand-mark">
+          <svg class="nh-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+          </svg>
+        </span>
+        <span class="nh-brand-name">NetworkHelper</span>
+      </div>
+    </div>
+
+    <div class="nh-sidebar-backdrop hidden" id="sidebarBackdrop"></div>
+
+    <aside class="nh-sidebar" id="sidebar">
+      <div class="nh-brand">
+        <div class="nh-brand-mark">
+          <svg class="nh-svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
+          </svg>
         </div>
+        <span class="nh-brand-name">NetworkHelper</span>
       </div>
 
-      <nav class="nav" id="navMenu" aria-label="Main navigation">
-        <button class="nav-item active" aria-current="page" data-view="overview" data-i18n="nav_overview">Overview</button>
-        <button class="nav-item" data-view="rules" data-i18n="nav_rules">Rules &amp; Groups</button>
-        <button class="nav-item" data-view="subscriptions" data-i18n="nav_subs">Subscriptions</button>
-        <button class="nav-item" data-view="results" data-i18n="nav_results">Probe Results</button>
-        <button class="nav-item" data-view="resolvers" data-i18n="nav_resolvers">DNS Resolvers</button>
-        <button class="nav-item" data-view="proxy" data-i18n="nav_proxy">Local Proxy &amp; CA</button>
-        <button class="nav-item" data-view="scheduler" data-i18n="nav_scheduler">Scheduler</button>
-        <button class="nav-item" data-view="doctor" data-i18n="nav_doctor">Doctor</button>
-        <button class="nav-item" data-view="logs" data-i18n="nav_logs">Live Logs</button>
-        <button class="nav-item" data-view="settings" data-i18n="nav_settings">WebUI Settings</button>
+      <nav class="nh-nav" id="navMenu" aria-label="Primary">
+        <button type="button" class="nh-nav-item active" aria-current="page" data-view="home">
+          <svg class="nh-nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8" />
+            <path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+          </svg>
+          <span class="nh-nav-label" data-i18n="nav.home">Home</span>
+          <span class="nh-dirty-dot hidden" data-dirty-dot="home" aria-hidden="true"></span>
+        </button>
+
+        <button type="button" class="nh-nav-item" data-view="rules">
+          <svg class="nh-nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <line x1="21" x2="14" y1="4" y2="4" />
+            <line x1="10" x2="3" y1="4" y2="4" />
+            <line x1="21" x2="12" y1="12" y2="12" />
+            <line x1="8" x2="3" y1="12" y2="12" />
+            <line x1="21" x2="16" y1="20" y2="20" />
+            <line x1="12" x2="3" y1="20" y2="20" />
+            <line x1="14" x2="14" y1="2" y2="6" />
+            <line x1="8" x2="8" y1="10" y2="14" />
+            <line x1="16" x2="16" y1="18" y2="22" />
+          </svg>
+          <span class="nh-nav-label" data-i18n="nav.rules">Rules</span>
+          <span class="nh-dirty-dot hidden" data-dirty-dot="rules" aria-hidden="true"></span>
+        </button>
+
+        <button type="button" class="nh-nav-item" data-view="proxy">
+          <svg class="nh-nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
+          </svg>
+          <span class="nh-nav-label" data-i18n="nav.proxy">Proxy</span>
+          <span class="nh-dirty-dot hidden" data-dirty-dot="proxy" aria-hidden="true"></span>
+        </button>
+
+        <button type="button" class="nh-nav-item" data-view="activity">
+          <svg class="nh-nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2" />
+          </svg>
+          <span class="nh-nav-label" data-i18n="nav.activity">Activity</span>
+          <span class="nh-dirty-dot hidden" data-dirty-dot="activity" aria-hidden="true"></span>
+        </button>
+
+        <button type="button" class="nh-nav-item" data-view="settings">
+          <svg class="nh-nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" />
+            <circle cx="12" cy="12" r="3" />
+          </svg>
+          <span class="nh-nav-label" data-i18n="nav.settings">Settings</span>
+          <span class="nh-dirty-dot hidden" data-dirty-dot="settings" aria-hidden="true"></span>
+        </button>
       </nav>
 
-      <div class="sidebar-footer">
-        <div class="pill" id="sseBadge" aria-live="polite" data-i18n="sse_connecting">SSE: connecting</div>
-        <div class="footer-controls">
-          <select id="langSelect" class="btn-ghost" aria-label="Language" style="padding:4px 6px;border-radius:6px;background:var(--panel-alt);color:var(--text);border:1px solid var(--border)">
-            <option value="en-US">English</option>
-            <option value="zh-CN">简体中文</option>
-            <option value="zh-TW">繁體中文</option>
-            <option value="ja-JP">日本語</option>
-          </select>
-          <button class="btn-ghost" id="btnTheme" data-i18n="btn_theme">Theme</button>
+      <div class="nh-update-cta-wrap hidden" id="updateBannerWrap">
+        <button type="button" class="nh-update-cta" id="btnUpdateBanner">
+          <svg class="nh-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 17V3" />
+            <path d="m6 11 6 6 6-6" />
+            <path d="M19 21H5" />
+          </svg>
+          <span id="updateBannerLabel" class="truncate">Download Update</span>
+        </button>
+      </div>
+
+      <div class="nh-sidebar-footer">
+        <div class="nh-footer-meta">
+          <span class="nh-footer-ver tabular-nums" id="tuiVersion">—</span>
+          <span class="nh-sse-dot is-connecting" id="sseDot" role="status" title="SSE: connecting" aria-label="SSE: connecting"></span>
         </div>
-        <div class="footer-version-row">
-          <span class="footer-version" id="tuiVersion">—</span>
-          <button class="btn-icon update-check-btn" id="btnCheckUpdate" type="button" title="Check for updates" aria-label="Check for updates" data-i18n-title="update_check_btn">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
-              <path d="M3 3v5h5" />
-              <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16" />
-              <path d="M16 16h5v5" />
-            </svg>
-            <span class="update-dot hidden" id="updateAvailableDot" aria-hidden="true"></span>
-          </button>
-        </div>
+        <button type="button" class="nh-theme-btn" id="btnTheme" title="Theme" aria-label="Theme">
+          <span id="themeIconWrap" class="nh-theme-icon-wrap"></span>
+        </button>
       </div>
     </aside>
 
-    <main class="workspace">
-      <header class="topbar">
-        <div class="topbar-status">
-          <span class="badge" id="modeBadge">MODE: --</span>
-          <span class="badge" id="hostsBadge">HOSTS: --</span>
-        </div>
-        <div class="topbar-actions">
-          <label class="topbar-opt"><input type="checkbox" id="chkFreshProbe" /> <span data-i18n="probe_fresh_opt">Fresh</span></label>
-          <label class="topbar-opt"><input type="checkbox" id="chkSpeedProbe" /> <span data-i18n="probe_speed_opt">Speed</span></label>
-          <button class="btn" id="btnHealth" data-i18n="act_health">Health Check</button>
-          <button class="btn" id="btnProbe" data-i18n="act_probe">Probe Only</button>
-          <button class="btn btn-primary" id="btnPreview" data-i18n="act_preview">Preview &amp; Apply</button>
-          <button class="btn btn-danger" id="btnRestore" data-i18n="act_restore">Restore Hosts</button>
-        </div>
-      </header>
+    <main class="nh-workspace">
+      <div class="nh-reconnect-strip nh-banner hidden" id="reconnectBanner" role="status">
+        <span class="nh-reconnect-text">
+          <svg class="nh-svg" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 20h.01" />
+            <path d="M8.5 16.429a5 5 0 0 1 7 0" />
+            <path d="M5 12.859a10 10 0 0 1 5.17-2.69" />
+            <path d="M19 12.859a10 10 0 0 0-2.007-1.523" />
+            <path d="M2 8.82a15 15 0 0 1 4.177-2.643" />
+            <path d="M22 8.82a15 15 0 0 0-11.288-3.764" />
+            <path d="m2 2 20 20" />
+          </svg>
+          <span id="reconnectMsg" data-i18n="common.reconnecting">Connection interrupted. Reconnecting…</span>
+        </span>
+        <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnReconnectNow" data-i18n="common.retry">Retry</button>
+      </div>
 
-      <section class="job-banner hidden" id="jobBanner" aria-live="polite">
-        <div class="job-info">
-          <strong id="jobTitle">Running job…</strong>
-          <span id="jobMessage"></span>
-        </div>
-        <div class="job-bar-wrap"><div class="job-bar" id="jobBar"></div></div>
-        <button class="btn btn-danger" id="btnCancelJob" data-i18n="act_cancel">Cancel</button>
-      </section>
-
-      <section class="content" id="viewContainer"></section>
+      <div class="nh-view-scroll" id="viewScroll">
+        <div id="viewContainer"></div>
+      </div>
     </main>
   </div>
 
-  <div class="modal-backdrop hidden" id="modalBackdrop">
-    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
-      <div class="modal-head">
-        <h3 id="modalTitle">Preview Hosts Changes</h3>
-        <button class="btn-ghost" id="modalClose" aria-label="Close">&times;</button>
+  <div class="nh-backdrop hidden" id="modalBackdrop">
+    <div class="nh-modal" id="modalDialog" role="dialog" aria-modal="true" aria-labelledby="modalTitle" tabindex="-1">
+      <div class="nh-modal-head">
+        <div class="nh-modal-head-text">
+          <h2 id="modalTitle" class="nh-modal-title"></h2>
+          <p id="modalDesc" class="nh-modal-desc hidden"></p>
+        </div>
+        <button type="button" class="nh-icon-btn" id="modalClose" aria-label="Close">
+          <svg class="nh-svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 6 6 18" />
+            <path d="m6 6 12 12" />
+          </svg>
+        </button>
       </div>
-      <div class="modal-body" id="modalBody"></div>
-      <div class="modal-foot" id="modalFoot"></div>
+      <div class="nh-modal-body" id="modalBody"></div>
+      <div class="nh-modal-foot" id="modalFoot"></div>
     </div>
   </div>
 
-  <div class="toast-stack" id="toastStack" aria-live="polite" aria-atomic="false"></div>
+  <div class="nh-backdrop hidden" id="confirmBackdrop">
+    <div class="nh-modal nh-modal-sm" id="confirmDialog" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmDesc" tabindex="-1">
+      <div class="nh-modal-head">
+        <div class="nh-modal-head-text">
+          <h2 id="confirmTitle" class="nh-modal-title"></h2>
+        </div>
+        <button type="button" class="nh-icon-btn" id="confirmClose" aria-label="Close">
+          <svg class="nh-svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M18 6 6 18" />
+            <path d="m6 6 12 12" />
+          </svg>
+        </button>
+      </div>
+      <div class="nh-modal-body">
+        <p id="confirmDesc" class="nh-confirm-desc select-text"></p>
+        <div id="confirmExtra" class="nh-confirm-extra hidden"></div>
+      </div>
+      <div class="nh-modal-foot" id="confirmFoot"></div>
+    </div>
+  </div>
+
+  <div class="nh-toast-stack" id="toastStack" aria-live="polite" aria-atomic="false"></div>
+
   <script src="/i18n.js"></script>
   <script src="/api.js"></script>
   <script src="/modals.js"></script>
