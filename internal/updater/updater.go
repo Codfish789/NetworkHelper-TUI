@@ -117,6 +117,10 @@ type ApplyOptions struct {
 	GOOS             string // Optional override; defaults to runtime.GOOS.
 	GOARCH           string // Optional override; defaults to runtime.GOARCH.
 	PublicKey        string // Optional Ed25519 public key (hex, base64, or PKIX PEM); overrides NH_UPDATE_PUBKEY and pinned key.
+	// BeforeReplace is an optional hook invoked AFTER manifest signature verification,
+	// binary download, and constant-time SHA-256 verification succeed, right before
+	// replacing TargetExecutable.
+	BeforeReplace func(context.Context) error
 }
 
 // ApplyResult describes the outcome of applying a self-update.
@@ -942,7 +946,16 @@ func (c *client) applyChecked(ctx context.Context, check CheckResult, opts Apply
 		return res, fmt.Errorf("%w for %s (expected %s, got %s)", ErrChecksumMismatch, assetName, expectedHex, hex.EncodeToString(actualDigest))
 	}
 
-	// 4. Atomically replace the executable.
+	// 4. Optional pre-replacement hook (e.g. stop running Core right before swapping binaries so
+	// download/signature/checksum traffic can continue using the active Core acceleration).
+	if opts.BeforeReplace != nil {
+		if err := opts.BeforeReplace(ctx); err != nil {
+			_ = os.Remove(tmpPath)
+			return res, fmt.Errorf("prepare target executable %s: %w", targetPath, err)
+		}
+	}
+
+	// 5. Atomically replace the executable.
 	if err := replaceExecutable(tmpPath, targetPath); err != nil {
 		_ = os.Remove(tmpPath)
 		return res, fmt.Errorf("replace executable %s: %w", targetPath, err)

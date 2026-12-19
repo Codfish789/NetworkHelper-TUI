@@ -124,19 +124,27 @@ func TestCoreUpdaterAndApplySignatureEnforcement(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Missing signature fails closed when PublicKey is supplied.
+	// Missing signature fails closed when PublicKey is supplied and never triggers BeforeReplace.
 	includeSig = false
+	beforeCalled := 0
 	if _, err := c.applyUpdate(context.Background(), ApplyOptions{
 		CurrentVersion:   "1.4.0",
 		TargetExecutable: target,
 		GOOS:             "linux",
 		GOARCH:           "amd64",
 		PublicKey:        pubHex,
+		BeforeReplace: func(context.Context) error {
+			beforeCalled++
+			return nil
+		},
 	}); !errors.Is(err, ErrSignatureMissing) {
 		t.Fatalf("expected ErrSignatureMissing, got %v", err)
 	}
+	if beforeCalled != 0 {
+		t.Fatalf("BeforeReplace must not be called when signature is missing (called %d times)", beforeCalled)
+	}
 
-	// Corrupt signature fails closed when PublicKey is supplied.
+	// Corrupt signature fails closed when PublicKey is supplied and never triggers BeforeReplace.
 	includeSig = true
 	corruptSig = true
 	if _, err := c.applyUpdate(context.Background(), ApplyOptions{
@@ -145,23 +153,69 @@ func TestCoreUpdaterAndApplySignatureEnforcement(t *testing.T) {
 		GOOS:             "linux",
 		GOARCH:           "amd64",
 		PublicKey:        pubHex,
+		BeforeReplace: func(context.Context) error {
+			beforeCalled++
+			return nil
+		},
 	}); !errors.Is(err, ErrSignatureInvalid) {
 		t.Fatalf("expected ErrSignatureInvalid, got %v", err)
 	}
+	if beforeCalled != 0 {
+		t.Fatalf("BeforeReplace must not be called when signature is invalid (called %d times)", beforeCalled)
+	}
 
-	// Valid signature succeeds and sets SignatureVerified=true.
+	// Failing BeforeReplace aborts replacement and preserves existing binary.
 	corruptSig = false
+	beforeErr := errors.New("stop failed")
+	if _, err := c.applyUpdate(context.Background(), ApplyOptions{
+		CurrentVersion:   "1.4.0",
+		TargetExecutable: target,
+		GOOS:             "linux",
+		GOARCH:           "amd64",
+		PublicKey:        pubHex,
+		BeforeReplace: func(context.Context) error {
+			beforeCalled++
+			if got, rerr := os.ReadFile(target); rerr != nil || string(got) != "old-core" {
+				t.Errorf("expected old binary to remain intact during BeforeReplace, got %q (err=%v)", string(got), rerr)
+			}
+			return beforeErr
+		},
+	}); !errors.Is(err, beforeErr) {
+		t.Fatalf("expected BeforeReplace error, got %v", err)
+	}
+	if beforeCalled != 1 {
+		t.Fatalf("expected BeforeReplace called once, got %d", beforeCalled)
+	}
+	if got, rerr := os.ReadFile(target); rerr != nil || string(got) != "old-core" {
+		t.Fatalf("expected target untouched after BeforeReplace error, got %q (err=%v)", string(got), rerr)
+	}
+
+	// Valid signature succeeds, runs BeforeReplace right before swap, and sets SignatureVerified=true.
+	beforeCalled = 0
 	res, err := c.applyUpdate(context.Background(), ApplyOptions{
 		CurrentVersion:   "1.4.0",
 		TargetExecutable: target,
 		GOOS:             "linux",
 		GOARCH:           "amd64",
 		PublicKey:        pubHex,
+		BeforeReplace: func(context.Context) error {
+			beforeCalled++
+			if got, rerr := os.ReadFile(target); rerr != nil || string(got) != "old-core" {
+				t.Errorf("expected old binary intact when BeforeReplace runs, got %q (err=%v)", string(got), rerr)
+			}
+			return nil
+		},
 	})
 	if err != nil {
 		t.Fatalf("applyUpdate with valid sig failed: %v", err)
 	}
+	if beforeCalled != 1 {
+		t.Fatalf("expected BeforeReplace called once, got %d", beforeCalled)
+	}
 	if !res.Updated || !res.SignatureVerified || res.UpdatedVersion != "1.5.0" {
 		t.Fatalf("unexpected ApplyResult: %+v", res)
+	}
+	if got, rerr := os.ReadFile(target); rerr != nil || string(got) != string(binBytes) {
+		t.Fatalf("expected updated binary written after BeforeReplace, got %q (err=%v)", string(got), rerr)
 	}
 }

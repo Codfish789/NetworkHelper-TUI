@@ -160,7 +160,38 @@ func TestCLICompletionAndNewCommands(t *testing.T) {
 	coreUpdaterCheckFn = func(_ context.Context, cur string) (updater.CheckResult, error) {
 		return updater.CheckResult{CurrentVersion: cur, LatestVersion: "1.5.0", UpdateAvailable: true, AssetName: "networkhelper-core-linux-amd64"}, nil
 	}
+	// 1. Download/signature failure must NOT stop the running Core service.
 	coreUpdaterApplyFn = func(_ context.Context, _ updater.CheckResult, opts updater.ApplyOptions) (updater.ApplyResult, error) {
+		if stopped {
+			t.Errorf("service must stay running while downloading/verifying Core update")
+		}
+		if opts.BeforeReplace == nil {
+			t.Errorf("expected BeforeReplace hook to be wired")
+		}
+		return updater.ApplyResult{}, errors.New("network timeout")
+	}
+	if code := run(append(base, "core", "update", "apply", "--yes", "--json")); code != 1 {
+		t.Fatalf("expected exit 1 on download failure, got %d", code)
+	}
+	if stopped || startCalls != 0 {
+		t.Fatalf("expected Core service untouched on download failure, stopped=%v startCalls=%d", stopped, startCalls)
+	}
+
+	// 2. Once download & verification succeed, BeforeReplace stops the service right before swap;
+	// if restart fails, rollback restores old-binary and restarts cleanly.
+	coreUpdaterApplyFn = func(ctx context.Context, _ updater.CheckResult, opts updater.ApplyOptions) (updater.ApplyResult, error) {
+		if stopped {
+			t.Errorf("service must still be running before BeforeReplace runs")
+		}
+		if opts.BeforeReplace == nil {
+			return updater.ApplyResult{}, errors.New("missing BeforeReplace")
+		}
+		if err := opts.BeforeReplace(ctx); err != nil {
+			return updater.ApplyResult{}, err
+		}
+		if !stopped {
+			t.Errorf("expected BeforeReplace to stop Core service before swap")
+		}
 		if err := os.WriteFile(opts.TargetExecutable, []byte("new-broken-binary"), 0o700); err != nil {
 			return updater.ApplyResult{}, err
 		}

@@ -3,7 +3,9 @@ package tui
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -726,20 +728,12 @@ func (a *App) menuUpdate(ctx context.Context) {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "canceled"))
 				continue
 			}
-			origBytes, _ := os.ReadFile(targetBin)
-			if wasSvc {
-				if serr := coremgr.StopService(ctx); serr != nil {
-					a.printOpFailed(serr)
-					continue
-				}
-			} else {
-				_ = a.currentClient().ShutdownCore(ctx)
-				t := time.NewTimer(500 * time.Millisecond)
-				select {
-				case <-ctx.Done():
-					t.Stop()
-					return
-				case <-t.C:
+			var backupPath string
+			coreStopped := false
+			cleanupBackup := func() {
+				if backupPath != "" {
+					_ = os.Remove(backupPath)
+					backupPath = ""
 				}
 			}
 			restart := func() error {
@@ -753,26 +747,60 @@ func (a *App) menuUpdate(ctx context.Context) {
 				})
 				return rerr
 			}
+			beforeReplace := func(stopCtx context.Context) error {
+				if bp, berr := backupBinaryFileToTemp(targetBin); berr == nil {
+					backupPath = bp
+				} else {
+					return fmt.Errorf("backup %s: %w", targetBin, berr)
+				}
+				if wasSvc {
+					if serr := coremgr.StopService(stopCtx); serr != nil {
+						return serr
+					}
+					coreStopped = true
+					return nil
+				}
+				_ = a.currentClient().ShutdownCore(stopCtx)
+				coreStopped = true
+				t := time.NewTimer(500 * time.Millisecond)
+				select {
+				case <-stopCtx.Done():
+					t.Stop()
+					return stopCtx.Err()
+				case <-t.C:
+				}
+				return nil
+			}
 			res, aerr := tuiApplyCoreUpdateFn(ctx, check, updater.ApplyOptions{
 				CurrentVersion:   snap.Info.Version,
 				TargetExecutable: targetBin,
+				BeforeReplace:    beforeReplace,
 			})
 			if aerr != nil {
-				if len(origBytes) > 0 {
-					_ = os.WriteFile(targetBin, origBytes, 0o755)
+				if coreStopped {
+					if backupPath != "" {
+						_ = restoreBinaryFileFromTemp(backupPath, targetBin)
+						backupPath = ""
+					}
+					_ = restart()
 				}
-				_ = restart()
+				cleanupBackup()
 				a.printOpFailed(aerr)
 				continue
 			}
-			if rerr := restart(); rerr != nil {
-				if len(origBytes) > 0 {
-					_ = os.WriteFile(targetBin, origBytes, 0o755)
-					_ = restart()
+			if res.Updated && coreStopped {
+				if rerr := restart(); rerr != nil {
+					if backupPath != "" {
+						_ = restoreBinaryFileFromTemp(backupPath, targetBin)
+						backupPath = ""
+						_ = restart()
+					}
+					cleanupBackup()
+					a.printOpFailed(fmt.Errorf("restart failed (rolled back): %w", rerr))
+					continue
 				}
-				a.printOpFailed(fmt.Errorf("restart failed (rolled back): %w", rerr))
-				continue
 			}
+			cleanupBackup()
 			fmt.Fprintln(a.out, sanitizeTerminalText(res.Message))
 		}
 	}
@@ -831,4 +859,64 @@ func (a *App) showSupportBundle(ctx context.Context) {
 		return
 	}
 	fmt.Fprintln(a.out, i18n.T(a.lang, "bundle_saved", sanitizeTerminalText(absDest), len(raw)))
+}
+
+func backupBinaryFileToTemp(src string) (string, error) {
+	info, err := os.Stat(src)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(src), ".networkhelper-core-backup-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if _, err := io.Copy(tmp, in); err != nil {
+		cleanup()
+		return "", err
+	}
+	_ = tmp.Chmod(info.Mode().Perm())
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return tmpPath, nil
+}
+
+func restoreBinaryFileFromTemp(backupPath, targetPath string) error {
+	if strings.TrimSpace(backupPath) == "" {
+		return nil
+	}
+	if err := os.Rename(backupPath, targetPath); err == nil {
+		return nil
+	}
+	_ = os.Remove(targetPath)
+	if err := os.Rename(backupPath, targetPath); err == nil {
+		return nil
+	}
+	raw, err := os.ReadFile(backupPath)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(targetPath, raw, 0o755); err != nil {
+		return err
+	}
+	_ = os.Remove(backupPath)
+	return nil
 }

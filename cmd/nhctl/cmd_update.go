@@ -421,11 +421,8 @@ func runCoreUpdateCommand(ctx context.Context, cli *client.Client, g globalOpts,
 			}
 		}
 
-		backupPath, err := backupBinaryFile(targetBin)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "core update backup error: %s\n", termutil.Sanitize(err.Error()))
-			return 1
-		}
+		var backupPath string
+		coreStopped := false
 		defer func() {
 			if backupPath != "" {
 				_ = os.Remove(backupPath)
@@ -447,41 +444,57 @@ func runCoreUpdateCommand(ctx context.Context, cli *client.Client, g globalOpts,
 			return nil
 		}
 
-		if wasServiceRunning {
-			if err := coreMgrStopServiceFn(ctx); err != nil {
-				fmt.Fprintf(os.Stderr, "core update stop service error: %s\n", termutil.Sanitize(err.Error()))
-				return 1
+		// Keep Core running while downloading and cryptographically verifying the release
+		// (so GitHub acceleration/SNI proxy stays online), and stop it only right before swap.
+		beforeReplace := func(stopCtx context.Context) error {
+			bp, berr := backupBinaryFile(targetBin)
+			if berr != nil {
+				return fmt.Errorf("backup %s: %w", targetBin, berr)
 			}
-		} else if wasRunning && cli != nil {
-			_ = cli.ShutdownCore(ctx)
-			timer := time.NewTimer(500 * time.Millisecond)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return 1
-			case <-timer.C:
+			backupPath = bp
+			if wasServiceRunning {
+				if serr := coreMgrStopServiceFn(stopCtx); serr != nil {
+					return fmt.Errorf("stop service: %w", serr)
+				}
+				coreStopped = true
+				return nil
 			}
+			if wasRunning && cli != nil {
+				_ = cli.ShutdownCore(stopCtx)
+				coreStopped = true
+				timer := time.NewTimer(500 * time.Millisecond)
+				select {
+				case <-stopCtx.Done():
+					timer.Stop()
+					return stopCtx.Err()
+				case <-timer.C:
+				}
+			}
+			return nil
 		}
 
 		res, err := coreUpdaterApplyFn(ctx, check, updater.ApplyOptions{
 			CurrentVersion:   curVer,
 			TargetExecutable: targetBin,
 			PublicKey:        pubKey,
+			BeforeReplace:    beforeReplace,
 		})
 		if err != nil {
-			if rberr := restoreBinaryBackup(backupPath, targetBin); rberr != nil {
-				fmt.Fprintf(os.Stderr, "core update rollback warning: %s\n", termutil.Sanitize(rberr.Error()))
-			} else {
-				backupPath = ""
-			}
-			if rerr := restartCore(); rerr != nil {
-				fmt.Fprintf(os.Stderr, "core update restart warning after failure: %s\n", termutil.Sanitize(rerr.Error()))
+			if coreStopped {
+				if rberr := restoreBinaryBackup(backupPath, targetBin); rberr != nil {
+					fmt.Fprintf(os.Stderr, "core update rollback warning: %s\n", termutil.Sanitize(rberr.Error()))
+				} else {
+					backupPath = ""
+				}
+				if rerr := restartCore(); rerr != nil {
+					fmt.Fprintf(os.Stderr, "core update restart warning after failure: %s\n", termutil.Sanitize(rerr.Error()))
+				}
 			}
 			fmt.Fprintf(os.Stderr, "core update apply error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
 
-		if res.Updated {
+		if res.Updated && coreStopped {
 			if rerr := restartCore(); rerr != nil {
 				if rberr := restoreBinaryBackup(backupPath, targetBin); rberr != nil {
 					fmt.Fprintf(os.Stderr, "core update rollback error: %s\n", termutil.Sanitize(rberr.Error()))
