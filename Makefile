@@ -1,7 +1,15 @@
 VERSION ?= 1.4.3
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 DATE    ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)
+UPDATE_PUBKEY      ?= $(NH_UPDATE_PUBKEY)
+CORE_UPDATE_PUBKEY ?= $(NH_CORE_UPDATE_PUBKEY)
 LDFLAGS  = -s -w -X github.com/Codfish789/NetworkHelper-TUI/internal/buildinfo.Version=$(VERSION) -X github.com/Codfish789/NetworkHelper-TUI/internal/buildinfo.Commit=$(COMMIT) -X github.com/Codfish789/NetworkHelper-TUI/internal/buildinfo.BuildDate=$(DATE)
+ifneq ($(strip $(UPDATE_PUBKEY)),)
+LDFLAGS += -X github.com/Codfish789/NetworkHelper-TUI/internal/updater.PinnedPublicKey=$(strip $(UPDATE_PUBKEY))
+endif
+ifneq ($(strip $(CORE_UPDATE_PUBKEY)),)
+LDFLAGS += -X github.com/Codfish789/NetworkHelper-TUI/internal/updater.CorePinnedPublicKey=$(strip $(CORE_UPDATE_PUBKEY))
+endif
 
 .PHONY: build test race vet fmt dist clean
 
