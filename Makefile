@@ -1,4 +1,4 @@
-VERSION ?= 1.5.0
+VERSION ?= 1.6.0
 COMMIT  ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo dev)
 DATE    ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || echo unknown)
 UPDATE_PUBKEY      ?= $(NH_UPDATE_PUBKEY)
