@@ -2428,7 +2428,7 @@
             </div>
             <div class="nh-setting-row">
               <span class="nh-setting-title">${esc(t("settings.licenseLabel"))}</span>
-              <span style="color:var(--text-secondary)">GPL-3.0-only</span>
+              <span style="color:var(--text-secondary)">MITNC-1.0</span>
             </div>
             ${aboutPathsHtml}
           </div>

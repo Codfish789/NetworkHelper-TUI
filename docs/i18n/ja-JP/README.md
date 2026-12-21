@@ -157,4 +157,4 @@ node --test internal/webui/webui_static_test.mjs
 
 - [アーキテクチャ](ARCHITECTURE.md)
 - [セキュリティポリシー](SECURITY.md)
-- **GNU General Public License v3.0 only**（`GPL-3.0-only`）のもとでライセンスされています — 詳細は [LICENSE](../../../LICENSE) を参照してください。
+- **MIT + NO CLAUDE License**（`MITNC-1.0` / `LicenseRef-MITNC-1.0`）のもとでライセンスされています — 詳細は [LICENSE](../../../LICENSE) を参照してください。

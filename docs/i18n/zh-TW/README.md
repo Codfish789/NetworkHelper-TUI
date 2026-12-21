@@ -157,4 +157,4 @@ node --test internal/webui/webui_static_test.mjs
 
 - [架構設計](ARCHITECTURE.md)
 - [安全性政策](SECURITY.md)
-- 本專案採用 **GNU General Public License v3.0 only**（`GPL-3.0-only`）授權 — 詳見 [LICENSE](../../../LICENSE)。
+- 本專案採用 **MIT + NO CLAUDE License**（`MITNC-1.0` / `LicenseRef-MITNC-1.0`）授權 — 詳見 [LICENSE](../../../LICENSE)。

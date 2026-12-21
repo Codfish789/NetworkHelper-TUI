@@ -157,4 +157,4 @@ node --test internal/webui/webui_static_test.mjs
 
 - [架构设计](ARCHITECTURE.md)
 - [安全策略](SECURITY.md)
-- 本项目采用 **GNU General Public License v3.0 only**（`GPL-3.0-only`）许可协议 — 详见 [LICENSE](../../../LICENSE)。
+- 本项目采用 **MIT + NO CLAUDE License**（`MITNC-1.0` / `LicenseRef-MITNC-1.0`）许可协议 — 详见 [LICENSE](../../../LICENSE)。

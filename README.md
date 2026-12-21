@@ -157,4 +157,4 @@ node --test internal/webui/webui_static_test.mjs
 
 - [Architecture](ARCHITECTURE.md)
 - [Security Policy](SECURITY.md)
-- Licensed under the **GNU General Public License v3.0 only** (`GPL-3.0-only`) — see [LICENSE](LICENSE).
+- Licensed under the **MIT + NO CLAUDE License** (`MITNC-1.0` / `LicenseRef-MITNC-1.0`) — see [LICENSE](LICENSE).
