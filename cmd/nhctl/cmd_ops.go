@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -92,7 +93,7 @@ func runModeCommand(ctx context.Context, cli *client.Client, subArgs []string, a
 	mfs := flag.NewFlagSet("mode", flag.ContinueOnError)
 	hoFlag := mfs.Bool("hosts-optimize", false, "enable/disable Hosts Optimize")
 	sgFlag := mfs.Bool("sni-guard", false, "enable/disable SNI Guard")
-	sniModeStr := mfs.String("proxy-sni-mode", "", "Proxy SNI mode (auto|real|random|empty|fragment)")
+	sniModeStr := mfs.String("proxy-sni-mode", "", "Proxy SNI mode (auto|real|random|empty|fragment|passthrough)")
 	if err := mfs.Parse(subArgs); err != nil {
 		return 2
 	}
@@ -112,13 +113,13 @@ func runModeCommand(ctx context.Context, cli *client.Client, subArgs []string, a
 	if *sniModeStr != "" {
 		m := strings.ToLower(strings.TrimSpace(*sniModeStr))
 		if !isValidProxySNIMode(m) {
-			fmt.Fprintf(os.Stderr, "invalid --proxy-sni-mode %q (use auto|real|random|empty|fragment)\n", *sniModeStr)
+			fmt.Fprintf(os.Stderr, "invalid --proxy-sni-mode %q (use auto|real|random|empty|fragment|passthrough)\n", *sniModeStr)
 			return 2
 		}
 		patch["proxySniMode"] = m
 	}
 	if len(patch) == 1 {
-		fmt.Fprintln(os.Stderr, "specify --hosts-optimize[=true|false], --sni-guard[=true|false], and/or --proxy-sni-mode=auto|real|random|empty|fragment")
+		fmt.Fprintln(os.Stderr, "specify --hosts-optimize[=true|false], --sni-guard[=true|false], and/or --proxy-sni-mode=auto|real|random|empty|fragment|passthrough")
 		return 2
 	}
 	if _, err := cli.PatchConfig(ctx, patch); err != nil {
@@ -168,6 +169,118 @@ func runDoctorCommand(ctx context.Context, cli *client.Client, subArgs []string,
 	}
 	if rep.Problems > 0 {
 		return 1
+	}
+	return 0
+}
+
+func extractDiagnoseDomain(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.Contains(s, "://") {
+		if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
+			s = u.Hostname()
+		}
+	} else {
+		if idx := strings.IndexAny(s, "/?#"); idx >= 0 {
+			s = s[:idx]
+		}
+		if colon := strings.LastIndexByte(s, ':'); colon > 0 && !strings.Contains(s, "]") {
+			s = s[:colon]
+		}
+	}
+	s = strings.Trim(strings.ToLower(strings.TrimSpace(s)), ".")
+	return s
+}
+
+func runDiagnoseCommand(ctx context.Context, cli *client.Client, subArgs []string, asJSON bool) int {
+	dfs := flag.NewFlagSet("diagnose", flag.ContinueOnError)
+	fresh := dfs.Bool("fresh", false, "Bypass DNS cache and run fresh resolution")
+	reordered := reorderBoolFlagsFirst(subArgs, map[string]bool{"fresh": true})
+	if err := dfs.Parse(reordered); err != nil {
+		return 2
+	}
+	if dfs.NArg() != 1 {
+		fmt.Fprintln(os.Stderr, "usage: nhctl diagnose [--fresh] <domain>")
+		return 2
+	}
+	domain := extractDiagnoseDomain(dfs.Arg(0))
+	if domain == "" {
+		fmt.Fprintln(os.Stderr, "usage: nhctl diagnose [--fresh] <domain>")
+		return 2
+	}
+	rep, err := cli.DiagnoseDomain(ctx, client.DomainDiagnoseRequest{
+		Domain: domain,
+		Fresh:  *fresh,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "diagnose error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	if asJSON {
+		printJSON(rep)
+		return 0
+	}
+	fmt.Printf("Domain     : %s\n", termutil.Sanitize(rep.Domain))
+	if rep.MatchedRuleID != "" || rep.MatchedRuleName != "" {
+		fmt.Printf("Rule       : %s (%s)\n", termutil.Sanitize(rep.MatchedRuleName), termutil.Sanitize(rep.MatchedRuleID))
+	}
+	fmt.Printf("Modes      : effective=%s, sniMode=%s\n", termutil.Sanitize(rep.EffectiveMode), termutil.Sanitize(rep.EffectiveSNIMode))
+	if rep.HostsMappedIP != "" {
+		fmt.Printf("Hosts IP   : %s\n", termutil.Sanitize(rep.HostsMappedIP))
+	}
+	if len(rep.ResolvedIPs) > 0 {
+		cleanIPs := make([]string, 0, len(rep.ResolvedIPs))
+		for _, ip := range rep.ResolvedIPs {
+			cleanIPs = append(cleanIPs, termutil.Sanitize(ip))
+		}
+		fmt.Printf("Resolved   : %s\n", strings.Join(cleanIPs, ", "))
+	} else {
+		fmt.Println("Resolved   : (none)")
+	}
+	if rep.SelectedIP != "" {
+		if rep.TCPLatencyMs > 0 {
+			fmt.Printf("Selected   : %s (TCP %.1fms)\n", termutil.Sanitize(rep.SelectedIP), rep.TCPLatencyMs)
+		} else {
+			fmt.Printf("Selected   : %s\n", termutil.Sanitize(rep.SelectedIP))
+		}
+	}
+	if len(rep.Strategies) > 0 {
+		fmt.Println("Strategies :")
+		for _, st := range rep.Strategies {
+			status := "FAIL"
+			latStr := "     -"
+			detail := ""
+			if st.OK {
+				status = "OK"
+				latStr = fmt.Sprintf("%6.1fms", st.LatencyMs)
+			} else {
+				var parts []string
+				if st.ErrorKind != "" {
+					parts = append(parts, termutil.Sanitize(st.ErrorKind))
+				}
+				if st.Error != "" {
+					parts = append(parts, termutil.Sanitize(st.Error))
+				}
+				detail = strings.Join(parts, ": ")
+			}
+			if detail != "" {
+				fmt.Printf("  %-12s [%-4s] %8s  %s\n", termutil.Sanitize(st.Strategy), status, latStr, detail)
+			} else {
+				fmt.Printf("  %-12s [%-4s] %8s\n", termutil.Sanitize(st.Strategy), status, latStr)
+			}
+		}
+	}
+	if rep.HTTPStatus > 0 {
+		fmt.Printf("HTTP       : %d\n", rep.HTTPStatus)
+	}
+	fmt.Printf("Verdict    : %s (%dms)\n", termutil.Sanitize(rep.Verdict), rep.DurationMs)
+	if rep.RecommendedAction != "" && rep.RecommendedAction != "none" {
+		fmt.Printf("Recommend  : %s\n", termutil.Sanitize(rep.RecommendedAction))
+	}
+	if rep.Summary != "" {
+		fmt.Printf("Summary    : %s\n", termutil.Sanitize(rep.Summary))
 	}
 	return 0
 }

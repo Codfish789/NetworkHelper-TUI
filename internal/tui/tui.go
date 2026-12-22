@@ -33,6 +33,7 @@ type App struct {
 	cli                 *client.Client
 	cliProvider         *client.Provider
 	ownsProvider        bool
+	injectedClient      bool
 	web                 *webui.Server
 	webCfgPath          string
 	lang                i18n.Lang
@@ -98,6 +99,7 @@ func New(opts Options) *App {
 	ownsProv := false
 	if opts.Client == nil && cliProv == nil {
 		cliProv = client.NewProvider(client.Config{
+			IPCPath:  opts.CoreIPC,
 			DataDir:  opts.DataDir,
 			Language: string(opts.Lang),
 		})
@@ -115,6 +117,7 @@ func New(opts Options) *App {
 		cli:                 opts.Client,
 		cliProvider:         cliProv,
 		ownsProvider:        ownsProv,
+		injectedClient:      opts.Client != nil && opts.ClientProvider == nil,
 		webCfgPath:          webCfgPath,
 		lang:                opts.Lang,
 		coreBin:             opts.CoreBinary,
@@ -135,6 +138,10 @@ func New(opts Options) *App {
 		TLSCertFile:        webCfg.TLSCertFile,
 		TLSKeyFile:         webCfg.TLSKeyFile,
 		PersistCore:        persistCore,
+		AutoCheckUpdates:   webCfg.AutoCheckUpdates,
+		CoreBinary:         opts.CoreBinary,
+		DataDir:            opts.DataDir,
+		CoreIPC:            opts.CoreIPC,
 		ConfigPath:         webCfgPath,
 		PersistedConfig:    opts.WebUIPersistedConfig,
 		Client:             opts.Client,
@@ -208,7 +215,7 @@ func (a *App) currentClient() *client.Client {
 		return c
 	}
 	// Defensive fallback if an external provider was already closed so Run() never panics on nil client.
-	fallback := client.New(client.Config{DataDir: a.dataDir, Language: string(a.lang)})
+	fallback := client.New(client.Config{IPCPath: a.coreIPC, DataDir: a.dataDir, Language: string(a.lang)})
 	a.cliMu.Lock()
 	if a.cli == nil {
 		a.cli = fallback
@@ -225,7 +232,12 @@ func (a *App) refreshClient() {
 		a.cliProvider.Refresh()
 		return
 	}
-	next := client.New(client.Config{DataDir: a.dataDir, Language: string(a.lang)})
+	if a.injectedClient {
+		// Preserve an explicitly injected *client.Client instead of replacing it with an
+		// auto-discovered default endpoint (e.g., 127.0.0.1:35566).
+		return
+	}
+	next := client.New(client.Config{IPCPath: a.coreIPC, DataDir: a.dataDir, Language: string(a.lang)})
 	a.cliMu.Lock()
 	old := a.cli
 	a.cli = next

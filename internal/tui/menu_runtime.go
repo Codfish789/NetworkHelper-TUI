@@ -247,9 +247,9 @@ func (a *App) menuProxyAndCA(ctx context.Context) {
 		}
 		mode := strings.ToLower(strings.TrimSpace(modeRaw))
 		switch mode {
-		case "auto", "real", "random", "empty", "fragment":
+		case "auto", "real", "random", "empty", "fragment", "passthrough":
 		default:
-			fmt.Fprintf(a.out, "Invalid proxy SNI mode: %q (use auto|real|random|empty|fragment)\n", sanitizeTerminalText(modeRaw))
+			fmt.Fprintf(a.out, "Invalid proxy SNI mode: %q (use auto|real|random|empty|fragment|passthrough)\n", sanitizeTerminalText(modeRaw))
 			return
 		}
 		if _, perr := a.currentClient().PatchConfig(ctx, map[string]any{

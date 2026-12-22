@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -22,11 +23,43 @@ import (
 )
 
 var (
-	tuiCheckUpdateFn     = updater.CheckLatest
-	tuiApplyUpdateFn     = updater.ApplyChecked
-	tuiCheckCoreUpdateFn = updater.CheckLatestCore
-	tuiApplyCoreUpdateFn = updater.ApplyCoreChecked
+	tuiCheckUpdateFn       = updater.CheckLatest
+	tuiApplyUpdateFn       = updater.ApplyChecked
+	tuiCheckCoreUpdateFn   = updater.CheckLatestCore
+	tuiApplyCoreUpdateFn   = updater.ApplyCoreChecked
+	tuiCoreStatusServiceFn = coremgr.StatusService
+	tuiCoreStopServiceFn   = coremgr.StopService
+	tuiCoreStartServiceFn  = coremgr.StartService
+	tuiCoreStartDetachedFn = coremgr.StartDetached
+	tuiCoreFindBinaryFn    = coremgr.FindCoreBinary
+	tuiCoreFindSvcBinaryFn = coremgr.FindCoreBinaryForService
+	tuiRunCoreVersionCmdFn = func(ctx context.Context, bin string) ([]byte, error) {
+		return exec.CommandContext(ctx, bin, "version").CombinedOutput()
+	}
 )
+
+func (a *App) detectCoreVersion(ctx context.Context) (version string, running bool, err error) {
+	if snap, serr := a.currentClient().Snapshot(ctx); serr == nil && strings.TrimSpace(snap.Info.Version) != "" {
+		return strings.TrimSpace(snap.Info.Version), true, nil
+	}
+	bin, ferr := tuiCoreFindBinaryFn(a.coreBin)
+	if ferr != nil {
+		return "", false, fmt.Errorf("cannot determine current Core version (Core unreachable and %w)", ferr)
+	}
+	vctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, oerr := tuiRunCoreVersionCmdFn(vctx, bin)
+	if oerr != nil {
+		return "", false, fmt.Errorf("cannot determine current Core version from %s: %w", bin, oerr)
+	}
+	for _, tok := range strings.Fields(string(out)) {
+		clean := strings.Trim(tok, ",;()[]{}")
+		if sv, perr := updater.ParseSemVer(clean); perr == nil {
+			return sv.String(), false, nil
+		}
+	}
+	return "", false, fmt.Errorf("could not parse SemVer from %s version output", bin)
+}
 
 func formatTUIApplyOutcomeDetails(out client.ApplyOutcome) string {
 	raw := out.OutcomeDetails()
@@ -671,15 +704,12 @@ func (a *App) menuUpdate(ctx context.Context) {
 				fmt.Fprintln(a.out, sanitizeTerminalText(res.Message))
 			}
 		case "3":
-			snap, err := a.currentClient().Snapshot(ctx)
-			if err != nil || strings.TrimSpace(snap.Info.Version) == "" {
-				if err == nil {
-					err = fmt.Errorf("Core did not report a version")
-				}
+			curVer, _, err := a.detectCoreVersion(ctx)
+			if err != nil {
 				a.printOpFailed(err)
 				continue
 			}
-			res, err := tuiCheckCoreUpdateFn(ctx, snap.Info.Version)
+			res, err := tuiCheckCoreUpdateFn(ctx, curVer)
 			if err != nil {
 				a.printOpFailed(err)
 			} else if res.NoReleaseYet {
@@ -690,27 +720,24 @@ func (a *App) menuUpdate(ctx context.Context) {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "update_uptodate", "networkhelper-core", sanitizeTerminalText(res.CurrentVersion)))
 			}
 		case "4":
-			snap, err := a.currentClient().Snapshot(ctx)
-			if err != nil || strings.TrimSpace(snap.Info.Version) == "" {
-				if err == nil {
-					err = fmt.Errorf("Core did not report a version")
-				}
+			curVer, wasRunning, err := a.detectCoreVersion(ctx)
+			if err != nil {
 				a.printOpFailed(err)
 				continue
 			}
-			svc := coremgr.StatusService(ctx)
+			svc := tuiCoreStatusServiceFn(ctx)
 			wasSvc := svc.Installed && svc.Running
 			var targetBin string
 			if wasSvc {
-				targetBin, err = coremgr.FindCoreBinaryForService(a.coreBin)
+				targetBin, err = tuiCoreFindSvcBinaryFn(a.coreBin)
 			} else {
-				targetBin, err = coremgr.FindCoreBinary(a.coreBin)
+				targetBin, err = tuiCoreFindBinaryFn(a.coreBin)
 			}
 			if err != nil {
 				a.printOpFailed(err)
 				continue
 			}
-			check, err := tuiCheckCoreUpdateFn(ctx, snap.Info.Version)
+			check, err := tuiCheckCoreUpdateFn(ctx, curVer)
 			if err != nil {
 				a.printOpFailed(err)
 				continue
@@ -738,14 +765,17 @@ func (a *App) menuUpdate(ctx context.Context) {
 			}
 			restart := func() error {
 				if wasSvc {
-					return coremgr.StartService(ctx)
+					return tuiCoreStartServiceFn(ctx)
 				}
-				_, rerr := coremgr.StartDetached(coremgr.LaunchOptions{
-					CoreBinary: targetBin,
-					DataDir:    a.dataDir,
-					ControlIPC: a.coreIPC,
-				})
-				return rerr
+				if wasRunning {
+					_, rerr := tuiCoreStartDetachedFn(coremgr.LaunchOptions{
+						CoreBinary: targetBin,
+						DataDir:    a.dataDir,
+						ControlIPC: a.coreIPC,
+					})
+					return rerr
+				}
+				return nil
 			}
 			beforeReplace := func(stopCtx context.Context) error {
 				if bp, berr := backupBinaryFileToTemp(targetBin); berr == nil {
@@ -754,25 +784,27 @@ func (a *App) menuUpdate(ctx context.Context) {
 					return fmt.Errorf("backup %s: %w", targetBin, berr)
 				}
 				if wasSvc {
-					if serr := coremgr.StopService(stopCtx); serr != nil {
+					if serr := tuiCoreStopServiceFn(stopCtx); serr != nil {
 						return serr
 					}
 					coreStopped = true
 					return nil
 				}
-				_ = a.currentClient().ShutdownCore(stopCtx)
-				coreStopped = true
-				t := time.NewTimer(500 * time.Millisecond)
-				select {
-				case <-stopCtx.Done():
-					t.Stop()
-					return stopCtx.Err()
-				case <-t.C:
+				if wasRunning {
+					_ = a.currentClient().ShutdownCore(stopCtx)
+					coreStopped = true
+					t := time.NewTimer(500 * time.Millisecond)
+					select {
+					case <-stopCtx.Done():
+						t.Stop()
+						return stopCtx.Err()
+					case <-t.C:
+					}
 				}
 				return nil
 			}
 			res, aerr := tuiApplyCoreUpdateFn(ctx, check, updater.ApplyOptions{
-				CurrentVersion:   snap.Info.Version,
+				CurrentVersion:   curVer,
 				TargetExecutable: targetBin,
 				BeforeReplace:    beforeReplace,
 			})

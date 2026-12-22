@@ -97,6 +97,8 @@ func canonicalCommandName(raw string) string {
 		return "resolvers"
 	case "job":
 		return "jobs"
+	case "diag":
+		return "diagnose"
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}

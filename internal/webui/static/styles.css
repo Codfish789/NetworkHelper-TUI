@@ -1106,6 +1106,17 @@ a:focus-visible {
   width: 100%;
 }
 
+.nh-segmented-responsive {
+  max-width: 100%;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  scrollbar-width: thin;
+}
+
+.nh-split-pane-first {
+  border-right: 1px solid var(--divider);
+}
+
 .nh-seg-btn {
   padding: 6px 12px;
   border: none;
@@ -2184,5 +2195,20 @@ a:focus-visible {
 
   .nh-rule-row {
     padding-left: 16px;
+  }
+
+  .nh-segmented-responsive {
+    flex-wrap: wrap;
+    overflow-x: visible;
+  }
+
+  .nh-segmented-responsive .nh-seg-btn {
+    flex: 1 1 auto;
+    text-align: center;
+  }
+
+  .nh-split-pane-first {
+    border-right: none;
+    border-bottom: 1px solid var(--divider);
   }
 }

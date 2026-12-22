@@ -8,7 +8,7 @@ import (
 	"github.com/Codfish789/NetworkHelper-TUI/internal/termutil"
 )
 
-const completionCommands = "tui webui status mode doctor health logs support-bundle test probe preview apply restore hosts backups audit rules sub config proxy redirect resolvers dns scheduler cf ip-update speed-test ca jobs metrics state service core update completion version help"
+const completionCommands = "tui webui status mode doctor diagnose health logs support-bundle test probe preview apply restore hosts backups audit rules sub config proxy redirect resolvers dns scheduler cf ip-update speed-test ca jobs metrics state service core update completion version help"
 
 const completionGlobalFlags = "--core-url --allow-insecure-core-url --core-ipc --secret-file --data-dir --core-bin --lang --timeout --json --webui-listen --allow-lan --webui-trust-proxy --webui-auth --webui-token-file --webui-tls-cert --webui-tls-key --help --version"
 
@@ -107,7 +107,7 @@ _nhctl_completions() {
             ;;
         proxy)
             if [[ "${sub}" == "sni-mode" ]]; then
-                COMPREPLY=( $(compgen -W "auto real random empty fragment" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "auto real random empty fragment passthrough" -- "${cur}") )
             else
                 COMPREPLY=( $(compgen -W "status start stop restart sni-mode upstreams sni-cache" -- "${cur}") )
             fi
@@ -186,6 +186,7 @@ _nhctl() {
     'status:Show Core status summary'
     'mode:View or update acceleration modes'
     'doctor:Run diagnostics'
+    'diagnose:Diagnose connectivity and TLS SNI strategies for a domain'
     'health:Run active hosts health check'
     'logs:View, stream, configure, or download Core logs'
     'support-bundle:Print redacted diagnostic bundle'
@@ -275,7 +276,7 @@ _nhctl() {
         logs:level|log:level) _values 'level' debug info warn error ;;
         logs:file|log:file) _values 'state' on off ;;
         config:set) _values 'key' ` + completionConfigKeys + ` ;;
-        proxy:sni-mode) _values 'mode' auto real random empty fragment ;;
+        proxy:sni-mode) _values 'mode' auto real random empty fragment passthrough ;;
         dns:cache) _values 'action' clear ;;
         core:update) _values 'action' check apply ;;
         core:persist) _values 'action' status on off ;;
@@ -300,7 +301,7 @@ complete -c nhctl -n '__fish_seen_subcommand_from rules' -a 'list toggle group a
 complete -c nhctl -n '__fish_seen_subcommand_from hosts' -a 'status raw set-raw add flush apply restore backups backup'
 complete -c nhctl -n '__fish_seen_subcommand_from backups backup' -a 'list show restore'
 complete -c nhctl -n '__fish_seen_subcommand_from proxy' -a 'status start stop restart sni-mode upstreams sni-cache'
-complete -c nhctl -n '__fish_seen_subcommand_from proxy; and __fish_seen_subcommand_from sni-mode' -a 'auto real random empty fragment'
+complete -c nhctl -n '__fish_seen_subcommand_from proxy; and __fish_seen_subcommand_from sni-mode' -a 'auto real random empty fragment passthrough'
 complete -c nhctl -n '__fish_seen_subcommand_from ca' -a 'status init install remove rotate export'
 complete -c nhctl -n '__fish_seen_subcommand_from dns' -a 'resolve cache'
 complete -c nhctl -n '__fish_seen_subcommand_from dns; and __fish_seen_subcommand_from cache' -a 'clear'
@@ -342,7 +343,7 @@ complete -c nhctl -l version -d 'Print version'
 const powershellCompletionScript = `# PowerShell completion for nhctl
 Register-ArgumentCompleter -Native -CommandName nhctl -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    $commands = @('tui','webui','status','mode','doctor','health','logs','support-bundle','test','probe','preview','apply','restore','hosts','backups','audit','rules','sub','config','proxy','redirect','resolvers','dns','scheduler','cf','ip-update','speed-test','ca','jobs','metrics','state','service','core','update','completion','version','help')
+    $commands = @('tui','webui','status','mode','doctor','diagnose','health','logs','support-bundle','test','probe','preview','apply','restore','hosts','backups','audit','rules','sub','config','proxy','redirect','resolvers','dns','scheduler','cf','ip-update','speed-test','ca','jobs','metrics','state','service','core','update','completion','version','help')
     $globalFlags = @('--core-url','--allow-insecure-core-url','--core-ipc','--secret-file','--data-dir','--core-bin','--lang','--timeout','--json','--webui-listen','--allow-lan','--webui-trust-proxy','--webui-auth','--webui-token-file','--webui-tls-cert','--webui-tls-key','--help','--version','--fresh','--speed','--commit','--force','--from-backup','--initial','--all','--yes','--file','-o','--out','--id','--cancel','--listen','--pubkey','--show')
     $tokens = @($commandAst.CommandElements | Select-Object -Skip 1 | ForEach-Object { $_.Extent.Text } | Where-Object { $_ -and $_ -notlike '-*' })
     if ($wordToComplete -and $tokens.Count -gt 0 -and $tokens[-1] -eq $wordToComplete) {
@@ -364,7 +365,7 @@ Register-ArgumentCompleter -Native -CommandName nhctl -ScriptBlock {
             'hosts'      { $candidates = @('status','raw','set-raw','add','flush','apply','restore','backups','backup') }
             'backups'    { $candidates = @('list','show','restore') }
             'backup'     { $candidates = @('list','show','restore') }
-            'proxy'      { $candidates = if ($sub -eq 'sni-mode') { @('auto','real','random','empty','fragment') } else { @('status','start','stop','restart','sni-mode','upstreams','sni-cache') } }
+            'proxy'      { $candidates = if ($sub -eq 'sni-mode') { @('auto','real','random','empty','fragment','passthrough') } else { @('status','start','stop','restart','sni-mode','upstreams','sni-cache') } }
             'ca'         { $candidates = @('status','init','install','remove','rotate','export') }
             'dns'        { $candidates = if ($sub -eq 'cache') { @('clear') } else { @('resolve','cache') } }
             'state'      { $candidates = @('reset') }

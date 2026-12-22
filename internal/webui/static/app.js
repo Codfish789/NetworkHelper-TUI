@@ -176,7 +176,9 @@
       await loadWebUIConfig();
       renderView();
       await connectSSE();
-      checkForUpdates({ silent: true });
+      if (state.webuiCfg.autoCheckUpdates !== false) {
+        checkForUpdates({ silent: true });
+      }
     };
 
     if ($("btnAuthGateSubmit")) $("btnAuthGateSubmit").onclick = submitGate;
@@ -510,6 +512,8 @@
       return;
     }
     await connectSSE();
-    checkForUpdates({ silent: true });
+    if (state.webuiCfg.autoCheckUpdates !== false) {
+      checkForUpdates({ silent: true });
+    }
   })();
 })();

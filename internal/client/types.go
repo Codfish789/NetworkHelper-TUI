@@ -145,7 +145,7 @@ type ProxyConfig struct {
 	Enabled                  bool     `yaml:"enabled" json:"enabled"`
 	Listen                   string   `yaml:"listen" json:"listen"`
 	HTTPListen               string   `yaml:"httpListen" json:"httpListen"`
-	SNIMode                  string   `yaml:"sniMode" json:"sniMode"` // auto | real | random | empty | fragment
+	SNIMode                  string   `yaml:"sniMode" json:"sniMode"` // auto | real | random | empty | fragment | passthrough
 	CADir                    string   `yaml:"caDir,omitempty" json:"caDir,omitempty"`
 	NSSUser                  string   `yaml:"nssUser,omitempty" json:"nssUser,omitempty"`
 	NSSDataHome              string   `yaml:"nssDataHome,omitempty" json:"nssDataHome,omitempty"`
@@ -281,6 +281,13 @@ type Rule struct {
 	Port            int      `json:"port,omitempty"`
 	ProbeURL        string   `json:"probeUrl,omitempty"`
 	ForceCloudflare bool     `json:"forceCloudflare,omitempty"`
+	SNIMode         string   `json:"sniMode,omitempty"`
+	Mode            string   `json:"mode,omitempty"`
+	PreferFamily    string   `json:"preferFamily,omitempty"`
+	TLSCheck        *bool    `json:"tlsCheck,omitempty"`
+	CDNProvider     string   `json:"cdnProvider,omitempty"`
+	CustomSNI       string   `json:"customSni,omitempty"`
+	ExcludeDomains  []string `json:"excludeDomains,omitempty"`
 	Note            string   `json:"note,omitempty"`
 	SubscriptionID  string   `json:"subscriptionId,omitempty"`
 	Builtin         bool     `json:"builtin,omitempty"`
@@ -296,6 +303,13 @@ type RulePatch struct {
 	Port            *int      `json:"port,omitempty"`
 	ProbeURL        *string   `json:"probeUrl,omitempty"`
 	ForceCloudflare *bool     `json:"forceCloudflare,omitempty"`
+	SNIMode         *string   `json:"sniMode,omitempty"`
+	Mode            *string   `json:"mode,omitempty"`
+	PreferFamily    *string   `json:"preferFamily,omitempty"`
+	TLSCheck        *bool     `json:"tlsCheck,omitempty"`
+	CDNProvider     *string   `json:"cdnProvider,omitempty"`
+	CustomSNI       *string   `json:"customSni,omitempty"`
+	ExcludeDomains  *[]string `json:"excludeDomains,omitempty"`
 	Note            *string   `json:"note,omitempty"`
 }
 
@@ -387,12 +401,16 @@ type CandidateMetric struct {
 	TCPReachable    bool            `json:"tcpReachable"`
 	TCPLatencyMs    float64         `json:"tcpLatencyMs"`
 	JitterMs        float64         `json:"jitterMs"`
+	TCPSuccesses    int             `json:"tcpSuccesses,omitempty"`
+	TCPAttempts     int             `json:"tcpAttempts,omitempty"`
+	PacketLoss      float64         `json:"packetLoss,omitempty"`
 	ICMPLatencyMs   float64         `json:"icmpLatencyMs,omitempty"`
 	TLSChecked      bool            `json:"tlsChecked"`
 	TLSValid        bool            `json:"tlsValid"`
 	TLSLatencyMs    float64         `json:"tlsLatencyMs,omitempty"`
 	TLSErrorKind    string          `json:"tlsErrorKind,omitempty"`
 	TLSError        string          `json:"tlsError,omitempty"`
+	HTTPStatus      int             `json:"httpStatus,omitempty"`
 	DomainTLSValid  map[string]bool `json:"domainTlsValid,omitempty"`
 	ResolvedDomains []string        `json:"resolvedDomains,omitempty"`
 	SpeedBytesSec   float64         `json:"speedBytesSec,omitempty"`
@@ -711,6 +729,37 @@ type DoctorReport struct {
 	Problems  int          `json:"problems"`
 	Warnings  int          `json:"warnings"`
 	Items     []DoctorItem `json:"items"`
+}
+
+type DomainDiagnoseRequest struct {
+	Domain string `json:"domain"`
+	Fresh  bool   `json:"fresh,omitempty"`
+}
+
+type DomainStrategyCheck struct {
+	Strategy  string  `json:"strategy"`
+	OK        bool    `json:"ok"`
+	LatencyMs float64 `json:"latencyMs,omitempty"`
+	ErrorKind string  `json:"errorKind,omitempty"`
+	Error     string  `json:"error,omitempty"`
+}
+
+type DomainDiagnoseReport struct {
+	Domain            string                `json:"domain"`
+	MatchedRuleID     string                `json:"matchedRuleId,omitempty"`
+	MatchedRuleName   string                `json:"matchedRuleName,omitempty"`
+	EffectiveMode     string                `json:"effectiveMode"`
+	EffectiveSNIMode  string                `json:"effectiveSniMode"`
+	HostsMappedIP     string                `json:"hostsMappedIp,omitempty"`
+	ResolvedIPs       []string              `json:"resolvedIps"`
+	SelectedIP        string                `json:"selectedIp,omitempty"`
+	TCPLatencyMs      float64               `json:"tcpLatencyMs,omitempty"`
+	Strategies        []DomainStrategyCheck `json:"strategies"`
+	HTTPStatus        int                   `json:"httpStatus,omitempty"`
+	Verdict           string                `json:"verdict"`
+	RecommendedAction string                `json:"recommendedAction,omitempty"`
+	Summary           string                `json:"summary"`
+	DurationMs        int64                 `json:"durationMs"`
 }
 
 type LoggingConfig struct {

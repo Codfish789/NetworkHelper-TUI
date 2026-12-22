@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -64,11 +66,19 @@ func TestScriptedTUISessionToggleAndQuit(t *testing.T) {
 }
 
 func TestTUINilClientDefaultAndTerminalSanitization(t *testing.T) {
+	// Point CoreIPC at a non-existent isolated local IPC path so the nil-client test exercises
+	// default ClientProvider initialization without probing a live host Core on :35566.
+	isolatedIPC := filepath.Join(t.TempDir(), "nh-unit-test-nonexistent.sock")
+	if runtime.GOOS == "windows" {
+		isolatedIPC = `\\.\pipe\nh-tui-unit-test-nonexistent`
+	}
+
 	// New(Options{}) with nil Client/ClientProvider must not panic when quitting cleanly.
 	var out bytes.Buffer
 	app := New(Options{
 		In:          strings.NewReader("q\n"),
 		Out:         &out,
+		CoreIPC:     isolatedIPC,
 		DataDir:     t.TempDir(),
 		Lang:        i18n.EN,
 		WebUIListen: "127.0.0.1:0",

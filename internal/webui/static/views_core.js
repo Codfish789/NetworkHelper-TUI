@@ -15,6 +15,7 @@
     isValidPublicIP,
     isValidHostsIP,
     isValidHostsDomain,
+    isPassthroughMode,
     downloadFile,
     copyText,
     toast,
@@ -215,6 +216,9 @@
     const isWorking = activeJob && (activeJob.kind === "preview" || activeJob.kind === "apply");
     const hasActiveJob = Boolean(activeJob && (activeJob.status === "running" || activeJob.status === "queued" || activeJob.status === "canceling"));
     const proxyLockedOn = Boolean(snap.modes?.sniGuard && snap.proxy?.running);
+    const passthroughActive = isPassthroughMode(snap);
+    const homeCaBadgeCls = snap.ca?.systemTrusted ? "nh-badge-success" : (passthroughActive ? "nh-badge-primary" : "nh-badge-warn");
+    const homeCaBadgeText = snap.ca?.systemTrusted ? t("home.trusted") : (passthroughActive ? t("proxy.passthroughNoCa") : t("home.untrusted"));
 
     const autoUpdateActive = Boolean(
       snap.scheduler?.running ||
@@ -422,7 +426,7 @@
                 <div class="mono nh-metric-sub truncate">${esc(snap.proxy?.listen || "—")}</div>
               </div>
               <div class="nh-flex-row" style="gap:6px;flex-shrink:0">
-                <span class="nh-badge ${snap.ca?.systemTrusted ? "nh-badge-success" : "nh-badge-warn"}"><span class="nh-dot"></span>${esc(snap.ca?.systemTrusted ? t("home.trusted") : t("home.untrusted"))}</span>
+                <span class="nh-badge ${homeCaBadgeCls}"><span class="nh-dot"></span>${esc(homeCaBadgeText)}</span>
                 <button type="button" class="nh-link-btn" id="btnHomeGoProxy" aria-label="${esc(t("home.goProxy"))}">${icon("arrowUpRight", "", 14)}</button>
               </div>
             </div>
@@ -465,7 +469,7 @@
     };
     if ($("btnHomeStart")) {
       $("btnHomeStart").onclick = async () => {
-        if (snap.modes?.sniGuard && !snap.ca?.systemTrusted) {
+        if (snap.modes?.sniGuard && !snap.ca?.systemTrusted && !isPassthroughMode(snap)) {
           await ensureCaTrustedThen(runOptimize);
         } else {
           await runOptimize();
@@ -474,7 +478,7 @@
     }
     if ($("btnHomeUpdate")) {
       $("btnHomeUpdate").onclick = async () => {
-        if (snap.modes?.sniGuard && !snap.ca?.systemTrusted) {
+        if (snap.modes?.sniGuard && !snap.ca?.systemTrusted && !isPassthroughMode(snap)) {
           await ensureCaTrustedThen(runOptimize);
         } else {
           await runOptimize();
@@ -510,7 +514,7 @@
             toast(t("toast.actionFailed", { error: e.message }), true);
           }
         };
-        if (sniGuard && !state.snapshot?.ca?.systemTrusted) {
+        if (sniGuard && !state.snapshot?.ca?.systemTrusted && !isPassthroughMode(state.snapshot)) {
           await ensureCaTrustedThen(applyMode);
         } else {
           await applyMode();
@@ -535,7 +539,7 @@
             toast(t("toast.actionFailed", { error: e.message }), true);
           }
         };
-        if (enable && !snap.ca?.systemTrusted) {
+        if (enable && !snap.ca?.systemTrusted && !isPassthroughMode(snap)) {
           await ensureCaTrustedThen(runToggle);
         } else {
           await runToggle();
@@ -897,7 +901,7 @@
                         <div class="nh-flex-row" style="gap:8px;flex-shrink:0">
                           ${telemetryHtml}
                           ${primaryDom ? `<span class="mono truncate select-text" title="${esc(doms.join(", "))}" style="font-size:12px;color:var(--text-secondary);max-width:190px">${esc(primaryDom)}${extraDom ? `<span style="color:var(--muted)">${esc(extraDom)}</span>` : ""}</span>` : ""}
-                          <button type="button" class="nh-icon-btn is-primary" data-probe-rule="${esc(rule.id)}" aria-label="${esc(t("common.probe"))} ${esc(rule.name)}" title="${!rule.enabled ? esc(t("rules.probeDisabledHint")) : esc(t("common.probe"))}" ${hasActiveJob || !rule.enabled ? "disabled" : ""}>${icon("play", "", 14)}</button>
+                          <button type="button" class="nh-icon-btn is-primary" data-probe-rule="${esc(rule.id)}" aria-label="${esc(t("common.probe"))} ${esc(rule.name)}" title="${esc(t("common.probe"))}" ${hasActiveJob ? "disabled" : ""}>${icon("play", "", 14)}</button>
                           <button type="button" class="nh-icon-btn" data-edit-rule="${esc(rule.id)}" aria-label="${esc(t("common.edit"))} ${esc(rule.name)}" title="${esc(t("common.edit"))}">${icon("edit", "", 14)}</button>
                           ${rule.builtin ? `<button type="button" class="nh-icon-btn" data-reset-rule="${esc(rule.id)}" aria-label="${esc(t("rules.resetRule"))} ${esc(rule.name)}" title="${esc(t("rules.resetRule"))}">${icon("rotate", "", 14)}</button>` : ""}
                           ${!rule.builtin ? `<button type="button" class="nh-icon-btn is-danger" data-del-rule="${esc(rule.id)}" aria-label="${esc(t("common.delete"))} ${esc(rule.name)}" title="${esc(t("common.delete"))}">${icon("trash", "", 14)}</button>` : ""}
@@ -1375,7 +1379,7 @@
     const raw = (typeof snap.config?.proxy?.sniMode === "string" && snap.config.proxy.sniMode)
       ? snap.config.proxy.sniMode
       : snap.proxy?.sniMode;
-    return ["auto", "real", "random", "empty", "fragment"].includes(raw) ? raw : "auto";
+    return ["auto", "real", "random", "empty", "fragment", "passthrough"].includes(raw) ? raw : "auto";
   }
 
   function renderProxyView(root) {
@@ -1384,9 +1388,10 @@
     const p = snap.proxy || {};
     const ca = snap.ca || {};
     const redir = snap.redirect || {};
-    const proxyLockedOn = Boolean(snap.modes?.sniGuard && p.running);
-    const caRemoveBlocked = Boolean(snap.modes?.sniGuard);
     const strategy = readConfiguredSniMode(snap);
+    const passthroughActive = strategy === "passthrough";
+    const proxyLockedOn = Boolean(snap.modes?.sniGuard && p.running);
+    const caRemoveBlocked = Boolean(snap.modes?.sniGuard && !passthroughActive);
     const certTone = !ca.exists ? "neutral" : (ca.systemTrusted ? "success" : "warn");
     const certLabel = !ca.exists ? t("proxy.certMissing") : (ca.systemTrusted ? t("proxy.certTrusted") : t("proxy.certUntrusted"));
     const caCertPath = ca.certPath || "networkhelper-root-ca.pem";
@@ -1490,19 +1495,29 @@
               <div class="nh-setting-desc">${esc(t("proxy.strategyDesc"))}</div>
             </div>
             <div class="nh-setting-ctrl">
-              <div class="nh-segmented" role="tablist" aria-label="${esc(t("proxy.strategyTitle"))}">
+              <div class="nh-segmented nh-segmented-responsive" role="tablist" aria-label="${esc(t("proxy.strategyTitle"))}">
                 ${[
                   { id: "auto", label: t("proxy.strategyAuto") },
                   { id: "real", label: t("proxy.strategyReal"), disabled: Boolean(snap.modes?.sniGuard), title: snap.modes?.sniGuard ? t("proxy.strategyRealDisabled") : "" },
                   { id: "random", label: t("proxy.strategyRandom") },
                   { id: "empty", label: t("proxy.strategyEmpty") },
                   { id: "fragment", label: t("proxy.strategyFragment") },
+                  { id: "passthrough", label: t("proxy.strategyPassthrough"), title: t("proxy.strategyPassthroughHint") },
                 ].map((opt) => `
                   <button type="button" class="nh-seg-btn" role="tab" data-sni-strategy="${esc(opt.id)}" aria-selected="${strategy === opt.id ? "true" : "false"}" ${opt.disabled ? "disabled" : ""} ${opt.title ? `title="${esc(opt.title)}"` : ""}>${esc(opt.label)}</button>
                 `).join("")}
               </div>
             </div>
           </div>
+
+          ${passthroughActive ? `
+            <div style="padding:10px 20px;border-bottom:1px solid var(--divider);background:var(--surface-subtle)">
+              <div class="nh-alert nh-alert-primary" style="padding:8px 12px" role="status">
+                ${icon("shieldCheck", "", 14)}
+                <span>${esc(t("proxy.passthroughCaNote"))}</span>
+              </div>
+            </div>
+          ` : ""}
 
           <div class="nh-setting-row">
             <div class="nh-setting-info">
@@ -1669,7 +1684,7 @@
             toast(t("toast.actionFailed", { error: e.message }), true);
           }
         };
-        if (enable && !ca.systemTrusted) {
+        if (enable && !ca.systemTrusted && !passthroughActive) {
           await ensureCaTrustedThen(runToggle);
         } else {
           await runToggle();

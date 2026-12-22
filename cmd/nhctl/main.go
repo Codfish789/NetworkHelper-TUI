@@ -260,9 +260,13 @@ func run(args []string) int {
 		if len(subArgs) > 0 && strings.EqualFold(strings.TrimSpace(subArgs[0]), "service") {
 			return runWebUIServiceCommand(ctx, g, seen, subArgs[1:])
 		}
+		if len(subArgs) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected webui arguments: %v\n", subArgs)
+			return 2
+		}
 		sess, hooks, onPersistChange, persistStatusFn := initCoreSession(ctx, prov, g, seen["core-url"], persistedWebCfg.PersistCore)
 		defer sess.OnSessionExit(context.Background(), hooks)
-		return runWebUICommand(ctx, prov, persistedWebCfg, effectiveWebCfg, webCfgPath, onPersistChange, persistStatusFn, subArgs)
+		return runWebUICommand(ctx, prov, g, persistedWebCfg, effectiveWebCfg, webCfgPath, onPersistChange, persistStatusFn, subArgs)
 
 	case "status":
 		return runStatusCommand(ctx, cli, subArgs, g.asJSON)
@@ -272,6 +276,9 @@ func run(args []string) int {
 
 	case "doctor":
 		return runDoctorCommand(ctx, cli, subArgs, g.asJSON)
+
+	case "diagnose", "diag":
+		return runDiagnoseCommand(ctx, cli, subArgs, g.asJSON)
 
 	case "health":
 		return runHealthCommand(ctx, cli, subArgs, g.asJSON)

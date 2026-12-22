@@ -1055,6 +1055,11 @@ func (c *Client) Doctor(ctx context.Context) (DoctorReport, error) {
 	return out, c.do(ctx, http.MethodGet, "/api/v1/doctor", nil, &out)
 }
 
+func (c *Client) DiagnoseDomain(ctx context.Context, req DomainDiagnoseRequest) (DomainDiagnoseReport, error) {
+	var out DomainDiagnoseReport
+	return out, c.doWithTimeout(ctx, c.longRequestTimeout(), http.MethodPost, "/api/v1/diagnostics/domain", req, &out)
+}
+
 func (c *Client) Logs(ctx context.Context, level string, limit int) ([]LogEntry, error) {
 	return c.LogsWithQuery(ctx, LogsQuery{
 		Level: level,

@@ -25,14 +25,23 @@ const minStaticTokenLen = 16
 // (auto-generating a 192-bit ephemeral token when no static token is configured);
 // all fields can be customized via webui.json, CLI flags, TUI, or the WebUI Settings view.
 type Config struct {
-	Listen      string `json:"listen"`
-	AllowLAN    bool   `json:"allowLan"`
-	TrustProxy  bool   `json:"trustProxy"`
-	RequireAuth bool   `json:"requireAuth"`
-	Token       string `json:"token,omitempty"`
-	TLSCertFile string `json:"tlsCertFile,omitempty"`
-	TLSKeyFile  string `json:"tlsKeyFile,omitempty"`
-	PersistCore bool   `json:"persistCore,omitempty"`
+	Listen           string `json:"listen"`
+	AllowLAN         bool   `json:"allowLan"`
+	TrustProxy       bool   `json:"trustProxy"`
+	RequireAuth      bool   `json:"requireAuth"`
+	Token            string `json:"token,omitempty"`
+	TLSCertFile      string `json:"tlsCertFile,omitempty"`
+	TLSKeyFile       string `json:"tlsKeyFile,omitempty"`
+	PersistCore      bool   `json:"persistCore,omitempty"`
+	AutoCheckUpdates *bool  `json:"autoCheckUpdates,omitempty"`
+}
+
+// AutoCheckUpdatesEnabled reports whether automatic WebUI startup update checks are enabled (default true).
+func (c Config) AutoCheckUpdatesEnabled() bool {
+	if c.AutoCheckUpdates == nil {
+		return true
+	}
+	return *c.AutoCheckUpdates
 }
 
 // DefaultConfig returns the default WebUI settings (127.0.0.1 loopback only, token auth enabled, trustProxy disabled).
@@ -56,7 +65,9 @@ func serverConfigEqual(a, b Config) bool {
 }
 
 func configEqual(a, b Config) bool {
-	return serverConfigEqual(a, b) && a.PersistCore == b.PersistCore
+	return serverConfigEqual(a, b) &&
+		a.PersistCore == b.PersistCore &&
+		a.AutoCheckUpdatesEnabled() == b.AutoCheckUpdatesEnabled()
 }
 
 func isValidStaticToken(tok string) bool {
@@ -119,6 +130,10 @@ func NormalizeConfig(cfg Config) Config {
 	cfg.Token = strings.TrimSpace(cfg.Token)
 	cfg.TLSCertFile = strings.TrimSpace(cfg.TLSCertFile)
 	cfg.TLSKeyFile = strings.TrimSpace(cfg.TLSKeyFile)
+	if cfg.AutoCheckUpdates != nil {
+		v := *cfg.AutoCheckUpdates
+		cfg.AutoCheckUpdates = &v
+	}
 	return cfg
 }
 

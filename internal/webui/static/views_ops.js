@@ -16,6 +16,9 @@
     formatTimestamp,
     formatShortTime,
     parseStrictInt,
+    extractHostname,
+    isPassthroughMode,
+    redactSecretsDeep,
     isValidLoopbackListen,
     extractLogFieldEntries,
     formatLogFields,
@@ -930,6 +933,53 @@
     }
   }
 
+  function formatDomainVerdict(verdict) {
+    switch (String(verdict || "").toLowerCase()) {
+      case "healthy": return { label: t("activity.domainDiagVerdictHealthy"), tone: "success" };
+      case "sni_blocked": return { label: t("activity.domainDiagVerdictSniBlocked"), tone: "warn" };
+      case "tcp_unreachable": return { label: t("activity.domainDiagVerdictTcpUnreachable"), tone: "danger" };
+      case "dns_failed": return { label: t("activity.domainDiagVerdictDnsFailed"), tone: "danger" };
+      case "http_error": return { label: t("activity.domainDiagVerdictHttpError"), tone: "warn" };
+      case "no_candidate": return { label: t("activity.domainDiagVerdictNoCandidate"), tone: "warn" };
+      default: return { label: String(verdict || "—"), tone: "neutral" };
+    }
+  }
+
+  function domainRecommendedActionMeta(action) {
+    switch (String(action || "").toLowerCase()) {
+      case "use_passthrough": return { id: "use_passthrough", label: t("activity.domainActionUsePassthrough"), cls: "nh-btn-primary" };
+      case "use_fragment": return { id: "use_fragment", label: t("activity.domainActionUseFragment"), cls: "nh-btn-primary" };
+      case "enable_sni_guard": return { id: "enable_sni_guard", label: t("activity.domainActionEnableSniGuard"), cls: "nh-btn-primary" };
+      case "refresh_cdn_pool": return { id: "refresh_cdn_pool", label: t("activity.domainActionRefreshCdn"), cls: "nh-btn-secondary" };
+      case "check_network": return { id: "check_network", label: t("activity.domainActionCheckNetwork"), cls: "nh-btn-secondary" };
+      default: return null;
+    }
+  }
+
+  function getDoctorQuickFix(item, snap) {
+    if (!item || item.status === "ok") return null;
+    const id = String(item.id || "").toLowerCase();
+    if (id === "ca-files") {
+      return { action: "ca-init", label: t("proxy.certInit"), cls: "nh-btn-secondary" };
+    }
+    if (id === "ca-trust") {
+      return { action: "ca-install", label: t("proxy.certInstall"), cls: "nh-btn-primary" };
+    }
+    if (id === "proxy-state") {
+      if (snap?.proxy?.restartRequired || /restart/i.test(String(item.detail || ""))) {
+        return { action: "proxy-restart", label: t("proxy.restartNow"), cls: "nh-btn-secondary" };
+      }
+      if (!snap?.proxy?.running) {
+        return { action: "proxy-start", label: t("settings.schedStart"), cls: "nh-btn-primary" };
+      }
+      return null;
+    }
+    if (id === "redirect") {
+      return { action: "redirect-install", label: t("proxy.redirectInstall"), cls: "nh-btn-secondary" };
+    }
+    return null;
+  }
+
   function renderDiagnosticsTab(snap) {
     const results = asArray(snap.lastResults);
     const health = state.healthReport;
@@ -938,6 +988,9 @@
     const doctorItems = asArray(doctor?.items);
     const resolvers = asArray(state.resolverBench);
     const dnsRes = state.dnsResolveResult;
+    const domainRep = state.diagTestResult;
+    const domainVerdict = domainRep ? formatDomainVerdict(domainRep.verdict) : null;
+    const domainAction = domainRep ? domainRecommendedActionMeta(domainRep.recommendedAction) : null;
     const upstreamEntries = state.proxyUpstreams && typeof state.proxyUpstreams === "object"
       ? Object.entries(state.proxyUpstreams).sort((a, b) => a[0].localeCompare(b[0]))
       : [];
@@ -966,6 +1019,66 @@
               <button type="button" role="switch" id="swDiagSpeed" class="nh-switch" aria-checked="${state.diagSpeedTest ? "true" : "false"}" aria-label="${esc(t("activity.speedTest"))}"><span class="nh-switch-thumb"></span></button>
             </div>
           </div>
+        </div>
+
+        <!-- Test a Domain (Interactive Single-Domain Diagnostics) -->
+        <div class="nh-card nh-card-pad-sm nh-stack-sm" id="diagDomainCard">
+          <div>
+            <h2 class="nh-card-title">${esc(t("activity.domainDiagTitle"))}</h2>
+            <p style="font-size:12px;color:var(--text-secondary);margin-top:2px">${esc(t("activity.domainDiagDesc"))}</p>
+          </div>
+          <div class="nh-flex-row">
+            <input id="diagDomainInput" class="nh-input nh-input-sm mono" style="flex:1;min-width:200px" value="${esc(state.diagTestDomain)}" placeholder="${esc(t("activity.domainDiagPlaceholder"))}" aria-label="${esc(t("activity.domainDiagPlaceholder"))}" ${state.diagTestLoading ? "disabled" : ""} />
+            <div class="nh-flex-row" style="gap:6px;font-size:12px;color:var(--text-secondary)">
+              <span>${esc(t("activity.domainDiagFresh"))}</span>
+              <button type="button" role="switch" id="swDiagDomainFresh" class="nh-switch" aria-checked="${state.diagTestFresh ? "true" : "false"}" aria-label="${esc(t("activity.domainDiagFresh"))}" ${state.diagTestLoading ? "disabled" : ""}><span class="nh-switch-thumb"></span></button>
+            </div>
+            <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="btnDiagDomainRun" ${state.diagTestLoading ? "disabled" : ""}>
+              ${icon(state.diagTestLoading ? "loader" : "stethoscope", state.diagTestLoading ? "nh-spin" : "", 13)}
+              <span>${esc(state.diagTestLoading ? t("activity.domainDiagRunning") : t("activity.domainDiagRun"))}</span>
+            </button>
+          </div>
+          ${state.diagTestError ? `<div class="nh-alert nh-alert-danger" id="diagDomainError" role="alert">${icon("alert", "", 14)}<span>${esc(state.diagTestError)}</span></div>` : ""}
+          ${domainRep ? `
+            <div class="nh-card-subtle nh-divider-box select-text nh-stack-sm" id="diagDomainOutput" style="padding:12px;font-size:12px">
+              <div class="nh-flex-between">
+                <div class="nh-flex-row" style="gap:8px">
+                  <span class="mono" style="font-weight:600;font-size:13px">${esc(domainRep.domain || "")}</span>
+                  <span class="nh-badge nh-badge-${domainVerdict.tone}"><span class="nh-dot"></span>${esc(domainVerdict.label)}</span>
+                  ${domainRep.httpStatus ? `<span class="nh-badge nh-badge-neutral mono">HTTP ${esc(domainRep.httpStatus)}</span>` : ""}
+                  <span class="nh-badge nh-badge-neutral tabular-nums">${esc(Number(domainRep.durationMs || 0))} ms</span>
+                </div>
+                ${domainAction ? `
+                  <button type="button" class="nh-btn ${domainAction.cls} nh-btn-xs" id="btnDiagRecommendedAction" data-diag-action="${esc(domainAction.id)}">
+                    ${icon("zap", "", 12)}
+                    <span>${esc(domainAction.label)}</span>
+                  </button>
+                ` : ""}
+              </div>
+              <div class="nh-flex-row" style="gap:12px;font-size:11.5px;color:var(--text-secondary)">
+                ${domainRep.matchedRuleName || domainRep.matchedRuleId ? `<span><strong>${esc(t("activity.domainDiagMatchedRule"))}:</strong> ${esc(domainRep.matchedRuleName || domainRep.matchedRuleId)}</span>` : ""}
+                <span><strong>${esc(t("activity.domainDiagEffective"))}:</strong> <span class="mono">${esc(domainRep.effectiveMode || "—")} / ${esc(domainRep.effectiveSniMode || "—")}</span></span>
+                ${domainRep.selectedIp ? `<span><strong>${esc(t("activity.domainDiagSelected"))}:</strong> <span class="mono">${esc(domainRep.selectedIp)}</span>${typeof domainRep.tcpLatencyMs === "number" && domainRep.tcpLatencyMs > 0 ? ` (${esc(fmtMs(domainRep.tcpLatencyMs))})` : ""}</span>` : ""}
+              </div>
+              ${asArray(domainRep.resolvedIps).length > 0 ? `
+                <div class="nh-flex-row" style="gap:6px;font-size:11.5px">
+                  <span style="color:var(--muted)">${esc(t("activity.domainDiagResolved"))}:</span>
+                  ${asArray(domainRep.resolvedIps).map((ip) => `<span class="nh-chip mono" style="font-size:11px;padding:1px 7px">${esc(ip)}</span>`).join("")}
+                </div>
+              ` : ""}
+              ${asArray(domainRep.strategies).length > 0 ? `
+                <div class="nh-flex-row" style="gap:6px;font-size:11.5px">
+                  <span style="color:var(--muted)">${esc(t("activity.domainDiagStrategies"))}:</span>
+                  ${asArray(domainRep.strategies).map((st) => {
+                    const detail = st.ok ? (typeof st.latencyMs === "number" && st.latencyMs > 0 ? ` ${fmtMs(st.latencyMs)}` : "") : (st.errorKind ? ` (${st.errorKind})` : "");
+                    const titleAttr = !st.ok && st.error ? ` title="${esc(st.error)}"` : "";
+                    return `<span class="nh-badge ${st.ok ? "nh-badge-success" : "nh-badge-danger"} mono"${titleAttr}>${esc(st.strategy)}${esc(detail)}</span>`;
+                  }).join("")}
+                </div>
+              ` : ""}
+              ${domainRep.summary ? `<div style="color:var(--text-secondary);line-height:1.45">${esc(domainRep.summary)}</div>` : ""}
+            </div>
+          ` : ""}
         </div>
 
         <!-- Latest Probe Results -->
@@ -1078,16 +1191,22 @@
             ${!doctor || doctorItems.length === 0
               ? `<div class="nh-empty"><p class="nh-empty-msg">${esc(t("activity.noCheckup"))}</p></div>`
               : `<div class="nh-list select-text">
-                  ${doctorItems.map((it) => `
-                    <div class="nh-list-row" style="align-items:flex-start">
-                      <div style="min-width:0;flex:1">
-                        <div style="font-size:12.5px;font-weight:500">${esc(it.name)}</div>
-                        <div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px;word-break:break-word">${esc(it.detail)}</div>
-                        ${it.hint ? `<div style="font-size:11px;color:var(--primary-text);margin-top:4px;word-break:break-word">${esc(t("activity.hintPrefix"))}: ${esc(it.hint)}</div>` : ""}
+                  ${doctorItems.map((it) => {
+                    const fix = getDoctorQuickFix(it, snap);
+                    return `
+                      <div class="nh-list-row" style="align-items:flex-start">
+                        <div style="min-width:0;flex:1">
+                          <div style="font-size:12.5px;font-weight:500">${esc(it.name)}</div>
+                          <div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px;word-break:break-word">${esc(it.detail)}</div>
+                          ${it.hint ? `<div style="font-size:11px;color:var(--primary-text);margin-top:4px;word-break:break-word">${esc(t("activity.hintPrefix"))}: ${esc(it.hint)}</div>` : ""}
+                        </div>
+                        <div class="nh-flex-row" style="gap:6px;flex-shrink:0">
+                          ${fix ? `<button type="button" class="nh-btn ${fix.cls} nh-btn-xs" data-doctor-fix="${esc(fix.action)}">${esc(fix.label)}</button>` : ""}
+                          <span class="nh-badge nh-badge-${it.status === "ok" ? "success" : (it.status === "warn" ? "warn" : (it.status === "fail" ? "danger" : "neutral"))}">${esc(formatStatusLabel(it.status))}</span>
+                        </div>
                       </div>
-                      <span class="nh-badge nh-badge-${it.status === "ok" ? "success" : (it.status === "warn" ? "warn" : (it.status === "fail" ? "danger" : "neutral"))}">${esc(formatStatusLabel(it.status))}</span>
-                    </div>
-                  `).join("")}
+                    `;
+                  }).join("")}
                 </div>`}
           </div>
 
@@ -1159,7 +1278,7 @@
           ${!proxyDiagLoaded
             ? `<div class="nh-empty"><p class="nh-empty-msg">${esc(t("activity.proxyDiagEmpty"))}</p></div>`
             : `<div class="nh-grid-2 select-text" style="gap:0">
-                <div style="padding:16px;border-right:1px solid var(--divider)" class="nh-stack-sm">
+                <div style="padding:16px" class="nh-stack-sm nh-split-pane-first">
                   <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary)">${esc(t("activity.proxyUpstreamsTitle"))} (${upstreamEntries.length})</div>
                   ${upstreamEntries.length === 0
                     ? `<p style="font-size:12px;color:var(--muted)">${esc(t("activity.noneRecorded"))}</p>`
@@ -1540,6 +1659,123 @@
             state.doctorReport = await api("GET", `/api/v1/doctor?lang=${encodeURIComponent(state.lang)}`);
             if (W.renderView) W.renderView();
           } catch (e) { toast(t("toast.actionFailed", { error: e.message }), true); }
+        };
+      }
+      root.querySelectorAll("[data-doctor-fix]").forEach((btn) => {
+        btn.onclick = async () => {
+          const action = btn.dataset.doctorFix;
+          btn.disabled = true;
+          try {
+            if (action === "ca-init") {
+              await api("POST", "/api/v1/ca/init", {});
+              toast(t("toast.caUpdated"));
+            } else if (action === "ca-install") {
+              await api("POST", "/api/v1/ca/install", {});
+              toast(t("toast.caUpdated"));
+            } else if (action === "proxy-start") {
+              await api("POST", "/api/v1/proxy/start", {});
+              toast(t("toast.proxyUpdated"));
+            } else if (action === "proxy-restart") {
+              await api("POST", "/api/v1/proxy/restart", {});
+              toast(t("toast.proxyUpdated"));
+            } else if (action === "redirect-install") {
+              await api("POST", "/api/v1/redirect/install", {});
+              toast(t("toast.redirectUpdated"));
+            } else {
+              toast(t("activity.doctorFixDone"));
+            }
+            await loadSnapshot();
+            state.doctorReport = await api("GET", `/api/v1/doctor?lang=${encodeURIComponent(state.lang)}`);
+            if (W.renderView) W.renderView();
+          } catch (e) {
+            btn.disabled = false;
+            toast(t("toast.actionFailed", { error: e.message }), true);
+          }
+        };
+      });
+      if ($("diagDomainInput")) {
+        $("diagDomainInput").oninput = () => {
+          state.diagTestDomain = $("diagDomainInput").value;
+          state.diagTestError = "";
+        };
+        $("diagDomainInput").onkeydown = (e) => {
+          if (e.key === "Enter") $("btnDiagDomainRun")?.onclick?.();
+        };
+      }
+      if ($("swDiagDomainFresh")) {
+        $("swDiagDomainFresh").onclick = () => {
+          state.diagTestFresh = !state.diagTestFresh;
+          $("swDiagDomainFresh").setAttribute("aria-checked", state.diagTestFresh ? "true" : "false");
+        };
+      }
+      if ($("btnDiagDomainRun")) {
+        $("btnDiagDomainRun").onclick = async () => {
+          const raw = ($("diagDomainInput")?.value || state.diagTestDomain || "").trim();
+          const domain = extractHostname(raw);
+          if (!domain) return;
+          state.diagTestDomain = domain;
+          state.diagTestLoading = true;
+          state.diagTestError = "";
+          if (W.renderView) W.renderView();
+          try {
+            state.diagTestResult = await api("POST", "/api/v1/diagnostics/domain", {
+              domain,
+              fresh: Boolean(state.diagTestFresh),
+            });
+          } catch (e) {
+            state.diagTestError = e.message;
+            toast(t("toast.actionFailed", { error: e.message }), true);
+          } finally {
+            state.diagTestLoading = false;
+            if (W.renderView) W.renderView();
+          }
+        };
+      }
+      if ($("btnDiagRecommendedAction")) {
+        $("btnDiagRecommendedAction").onclick = async () => {
+          const act = $("btnDiagRecommendedAction").dataset.diagAction;
+          if (!act) return;
+          const btn = $("btnDiagRecommendedAction");
+          btn.disabled = true;
+          try {
+            if (act === "use_passthrough" || act === "use_fragment") {
+              const sniMode = act === "use_passthrough" ? "passthrough" : "fragment";
+              await api("PATCH", "/api/v1/config", {
+                expectedVersion: state.snapshot?.configVersion,
+                proxySniMode: sniMode,
+              });
+              if (state.snapshot?.proxy?.running) {
+                await api("POST", "/api/v1/proxy/restart", {});
+              }
+              toast(t("toast.sniUpdated"));
+              await loadSnapshot();
+            } else if (act === "enable_sni_guard") {
+              const applySniGuard = async () => {
+                await api("PATCH", "/api/v1/config", {
+                  expectedVersion: state.snapshot?.configVersion,
+                  sniGuard: true,
+                });
+                toast(t("toast.modeUpdated"));
+                await loadSnapshot();
+              };
+              if (!state.snapshot?.ca?.systemTrusted && !isPassthroughMode(state.snapshot) && W.ensureCaTrustedThen) {
+                await W.ensureCaTrustedThen(applySniGuard);
+              } else {
+                await applySniGuard();
+              }
+            } else if (act === "refresh_cdn_pool") {
+              await api("POST", "/api/v1/cloudflare/refresh", {});
+              toast(t("toast.edgePoolRefreshed"));
+              await loadSnapshot();
+            } else if (act === "check_network") {
+              state.doctorReport = await api("GET", `/api/v1/doctor?lang=${encodeURIComponent(state.lang)}`);
+              if (W.renderView) W.renderView();
+            }
+          } catch (e) {
+            toast(t("toast.actionFailed", { error: e.message }), true);
+          } finally {
+            btn.disabled = false;
+          }
         };
       }
       if ($("btnDiagFlushDns")) {
@@ -2164,12 +2400,19 @@
         </section>
       `;
 
-      const paths = [
-        { label: "Hosts", value: snap.hosts?.path },
+      const rp = snap.info?.paths || {};
+      const aboutPaths = [
+        { label: t("settings.pathDataDir"), value: rp.dataDir },
+        { label: t("settings.pathConfigFile"), value: rp.configFile },
+        { label: t("settings.pathRulesFile"), value: rp.rulesFile },
+        { label: t("settings.pathStateFile"), value: rp.stateFile },
+        { label: t("settings.pathCaDir"), value: rp.caDir },
+        { label: t("settings.pathHostsFile"), value: rp.hostsFile || snap.hosts?.path },
+        { label: t("settings.pathIpcAddress"), value: rp.ipcAddress },
         { label: "Root CA", value: snap.ca?.certPath },
         { label: "Core Log", value: snap.logging?.filePath },
       ].filter((p) => Boolean(p.value));
-      if (paths.length > 0) {
+      if (aboutPaths.length > 0) {
         aboutPathsHtml = `
           <div style="border-top:1px solid var(--divider)">
             <button type="button" class="nh-disclosure-btn" id="btnToggleAboutPaths" aria-expanded="${state.settingsAboutPathsOpen ? "true" : "false"}" style="padding:10px 20px">
@@ -2178,7 +2421,7 @@
             </button>
             ${state.settingsAboutPathsOpen ? `
               <div class="nh-card-subtle nh-stack-sm select-text" style="padding:10px 20px 14px;gap:6px">
-                ${paths.map((item, idx) => `
+                ${aboutPaths.map((item, idx) => `
                   <div class="nh-flex-between" style="padding:6px 10px;border-radius:6px;background:var(--bg);border:1px solid var(--divider)">
                     <div style="min-width:0;flex:1">
                       <div style="font-size:10.5px;color:var(--muted)">${esc(item.label)}</div>
@@ -2216,6 +2459,7 @@
       allowLan: Boolean(webuiCfg.allowLan),
       trustProxy: Boolean(webuiCfg.trustProxy),
       requireAuth: Boolean(webuiCfg.requireAuth),
+      autoCheckUpdates: webuiCfg.autoCheckUpdates !== false,
       clearToken: false,
       tlsCertFile: webuiCfg.tlsCertFile || "",
       tlsKeyFile: webuiCfg.tlsKeyFile || "",
@@ -2361,6 +2605,10 @@
                   <span>${esc(t("settings.webuiClearToken"))}</span>
                   <button type="button" role="switch" id="wClearToken" class="nh-switch" aria-checked="${wDraft.clearToken ? "true" : "false"}" aria-label="${esc(t("settings.webuiClearToken"))}" ${lockedAttr}><span class="nh-switch-thumb"></span></button>
                 </div>
+                <div class="nh-flex-row" style="gap:6px">
+                  <span>${esc(t("settings.webuiAutoCheckUpdates"))}</span>
+                  <button type="button" role="switch" id="wAutoCheckUpdates" class="nh-switch" aria-checked="${wDraft.autoCheckUpdates !== false ? "true" : "false"}" aria-label="${esc(t("settings.webuiAutoCheckUpdates"))}"><span class="nh-switch-thumb"></span></button>
+                </div>
               </div>
 
               <div class="nh-flex-between" style="padding-top:10px;border-top:1px solid var(--divider)">
@@ -2434,6 +2682,18 @@
             <div class="nh-setting-row">
               <span class="nh-setting-title">${esc(t("settings.licenseLabel"))}</span>
               <span style="color:var(--text-secondary)">MITNC-1.0</span>
+            </div>
+            <div class="nh-setting-row">
+              <div class="nh-setting-info">
+                <div class="nh-setting-title">${esc(t("settings.backupTitle"))}</div>
+                <div class="nh-setting-desc">${esc(t("settings.backupDesc"))}</div>
+              </div>
+              <div class="nh-setting-ctrl">
+                <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnExportFullBackup">
+                  ${icon("download", "", 13)}
+                  <span>${esc(t("settings.backupExportBtn"))}</span>
+                </button>
+              </div>
             </div>
             ${aboutPathsHtml}
           </div>
@@ -2548,7 +2808,18 @@
           if (W.renderView) W.renderView();
         };
       }
-      const pathVals = [snap.hosts?.path, snap.ca?.certPath, snap.logging?.filePath].filter(Boolean);
+      const rpCopy = snap.info?.paths || {};
+      const pathVals = [
+        rpCopy.dataDir,
+        rpCopy.configFile,
+        rpCopy.rulesFile,
+        rpCopy.stateFile,
+        rpCopy.caDir,
+        rpCopy.hostsFile || snap.hosts?.path,
+        rpCopy.ipcAddress,
+        snap.ca?.certPath,
+        snap.logging?.filePath,
+      ].filter(Boolean);
       root.querySelectorAll("[data-copy-path]").forEach((btn) => {
         btn.onclick = () => {
           const val = pathVals[Number(btn.dataset.copyPath)];
@@ -2586,6 +2857,7 @@
         allowLan: readSwitchChecked("wAllowLan"),
         trustProxy: readSwitchChecked("wTrustProxy"),
         requireAuth: readSwitchChecked("wRequireAuth"),
+        autoCheckUpdates: readSwitchChecked("wAutoCheckUpdates"),
         clearToken: readSwitchChecked("wClearToken"),
       };
       state.webuiFormDirty = true;
@@ -2626,10 +2898,18 @@
         syncWebuiDraft();
       };
     }
+    if ($("wAutoCheckUpdates")) {
+      $("wAutoCheckUpdates").onclick = () => {
+        writeSwitchChecked("wAutoCheckUpdates", !readSwitchChecked("wAutoCheckUpdates"));
+        syncWebuiDraft();
+      };
+    }
     if ($("btnSaveWebUI")) {
       $("btnSaveWebUI").onclick = async () => {
         try {
-          const payload = {};
+          const payload = {
+            autoCheckUpdates: readSwitchChecked("wAutoCheckUpdates"),
+          };
           if (!(unauthLocked && webuiCfg.allowLan)) {
             payload.listen = ($("wListen")?.value || "").trim();
           }
@@ -2684,6 +2964,33 @@
     if ($("btnSettingsDownloadUpdate")) {
       $("btnSettingsDownloadUpdate").onclick = () => {
         if (W.openUpdateModal) W.openUpdateModal(state.updateInfo, "");
+      };
+    }
+    if ($("btnExportFullBackup")) {
+      $("btnExportFullBackup").onclick = () => {
+        const cfgSnap = state.snapshot?.config || {};
+        const backupPayload = {
+          schemaVersion: 1,
+          exportedAt: new Date().toISOString(),
+          nhctlVersion: state.webuiCfg?.version || "",
+          coreVersion: state.snapshot?.info?.version || "",
+          config: redactSecretsDeep(cfgSnap),
+          rules: asArray(state.snapshot?.rules),
+          subscriptions: redactSecretsDeep(asArray(state.snapshot?.subscriptions)),
+          webuiConfig: redactSecretsDeep({
+            listen: state.webuiCfg?.listen || "",
+            allowLan: Boolean(state.webuiCfg?.allowLan),
+            trustProxy: Boolean(state.webuiCfg?.trustProxy),
+            requireAuth: Boolean(state.webuiCfg?.requireAuth),
+            tokenConfigured: Boolean(state.webuiCfg?.tokenConfigured),
+            tlsCertFile: state.webuiCfg?.tlsCertFile || "",
+            tlsKeyFile: state.webuiCfg?.tlsKeyFile || "",
+            persistCore: Boolean(state.webuiCfg?.persistCore),
+            autoCheckUpdates: state.webuiCfg?.autoCheckUpdates !== false,
+          }),
+        };
+        downloadFile("networkhelper-backup.json", JSON.stringify(backupPayload, null, 2) + "\n", "application/json;charset=utf-8");
+        toast(t("toast.backupExported"));
       };
     }
   }

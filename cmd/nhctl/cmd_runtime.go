@@ -20,7 +20,7 @@ import (
 
 func isValidProxySNIMode(mode string) bool {
 	switch mode {
-	case "auto", "real", "random", "empty", "fragment":
+	case "auto", "real", "random", "empty", "fragment", "passthrough":
 		return true
 	default:
 		return false
@@ -97,6 +97,7 @@ func initCoreSession(
 func runWebUICommand(
 	ctx context.Context,
 	prov *client.Provider,
+	g globalOpts,
 	persistedCfg, effectiveCfg webui.Config,
 	webCfgPath string,
 	onPersistChange func(context.Context, bool) error,
@@ -116,6 +117,10 @@ func runWebUICommand(
 		TLSCertFile:         effectiveCfg.TLSCertFile,
 		TLSKeyFile:          effectiveCfg.TLSKeyFile,
 		PersistCore:         persistedCfg.PersistCore,
+		AutoCheckUpdates:    persistedCfg.AutoCheckUpdates,
+		CoreBinary:          g.coreBin,
+		DataDir:             g.dataDir,
+		CoreIPC:             g.coreIPC,
 		ConfigPath:          webCfgPath,
 		PersistedConfig:     &persistedCfg,
 		ClientProvider:      prov.Current,
@@ -242,12 +247,12 @@ func runProxyCommand(ctx context.Context, cli *client.Client, args []string, asJ
 
 	case "sni-mode", "sni":
 		if len(rest) != 1 {
-			fmt.Fprintln(os.Stderr, "usage: nhctl proxy sni-mode <auto|real|random|empty|fragment>")
+			fmt.Fprintln(os.Stderr, "usage: nhctl proxy sni-mode <auto|real|random|empty|fragment|passthrough>")
 			return 2
 		}
 		mode := strings.ToLower(strings.TrimSpace(rest[0]))
 		if !isValidProxySNIMode(mode) {
-			fmt.Fprintf(os.Stderr, "invalid proxy SNI mode %q (use auto|real|random|empty|fragment)\n", rest[0])
+			fmt.Fprintf(os.Stderr, "invalid proxy SNI mode %q (use auto|real|random|empty|fragment|passthrough)\n", rest[0])
 			return 2
 		}
 		snap, err := cli.Snapshot(ctx)

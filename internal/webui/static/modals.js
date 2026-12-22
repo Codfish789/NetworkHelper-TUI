@@ -11,6 +11,10 @@
     fmtBytes,
     formatShortTime,
     parseStrictInt,
+    extractHostname,
+    isValidExactDomain,
+    isValidRuleDomain,
+    isPassthroughMode,
     downloadFile,
     copyText,
     toast,
@@ -271,7 +275,9 @@
       await loadWebUIConfig();
       if (W.renderView) W.renderView();
       await connectSSE();
-      if (W.checkForUpdates) W.checkForUpdates({ silent: true });
+      if (state.webuiCfg.autoCheckUpdates !== false && W.checkForUpdates) {
+        W.checkForUpdates({ silent: true });
+      }
     };
     $("btnAuthSubmit").onclick = submit;
     $("authTokenInput").onkeydown = (e) => { if (e.key === "Enter") submit(); };
@@ -300,6 +306,19 @@
     return String(raw || "").split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
   }
 
+  function normalizeDomainTokenList(raw) {
+    const out = [];
+    const seen = new Set();
+    for (const tok of parseTokenList(raw)) {
+      const host = extractHostname(tok);
+      if (host && !seen.has(host)) {
+        seen.add(host);
+        out.push(host);
+      }
+    }
+    return out;
+  }
+
   function openRuleEditorModal(initialRule = null) {
     const isEdit = Boolean(initialRule);
     const existingIds = asArray(state.snapshot?.rules).map((r) => String(r.id || "").trim().toLowerCase());
@@ -309,10 +328,20 @@
         initialRule.probeUrl ||
         asArray(initialRule.resolveDomains).length > 0 ||
         initialRule.note ||
-        initialRule.forceCloudflare
+        initialRule.forceCloudflare ||
+        initialRule.mode ||
+        initialRule.sniMode ||
+        initialRule.cdnProvider ||
+        initialRule.preferFamily ||
+        initialRule.customSni ||
+        asArray(initialRule.excludeDomains).length > 0
       )
     );
     let forceCF = Boolean(initialRule?.forceCloudflare);
+    const initMode = String(initialRule?.mode || "").trim();
+    const initSniMode = String(initialRule?.sniMode || "").trim();
+    const initCdnProvider = String(initialRule?.cdnProvider || "").trim();
+    const initPreferFamily = String(initialRule?.preferFamily || "").trim();
 
     setModalHeader(isEdit ? t("rules.editorTitleEdit") : t("rules.editorTitleNew"));
     $("modalBody").innerHTML = `
@@ -334,7 +363,8 @@
         </label>
         <label class="nh-field">
           <span class="nh-field-label">${esc(t("rules.fieldDomains"))}</span>
-          <textarea id="rmDomains" class="nh-textarea mono" rows="3" placeholder="example.com&#10;api.example.com">${esc(asArray(initialRule?.domains).join("\n"))}</textarea>
+          <textarea id="rmDomains" class="nh-textarea mono" rows="3" placeholder="example.com&#10;*.example.com">${esc(asArray(initialRule?.domains).join("\n"))}</textarea>
+          <span style="font-size:11px;color:var(--muted)">${esc(t("rules.fieldDomainsHint"))}</span>
         </label>
         <label class="nh-field">
           <span class="nh-field-label">${esc(t("rules.fieldStaticIps"))}</span>
@@ -348,17 +378,73 @@
           <div id="rmAdvPanel" class="nh-stack-sm ${showAdv ? "" : "hidden"}" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--divider)">
             <div class="nh-grid-2" style="gap:10px">
               <label class="nh-field">
+                <span class="nh-field-label">${esc(t("rules.fieldMode"))}</span>
+                <select id="rmMode" class="nh-select">
+                  <option value="" ${initMode === "" ? "selected" : ""}>${esc(t("rules.optionInherit"))}</option>
+                  <option value="hosts_optimize" ${initMode === "hosts_optimize" ? "selected" : ""}>${esc(t("home.modeHosts"))}</option>
+                  <option value="sni_guard" ${initMode === "sni_guard" ? "selected" : ""}>${esc(t("home.modeSni"))}</option>
+                  <option value="combined" ${initMode === "combined" ? "selected" : ""}>${esc(t("home.modeBoth"))}</option>
+                </select>
+              </label>
+              <label class="nh-field">
+                <span class="nh-field-label">${esc(t("rules.fieldSniMode"))}</span>
+                <select id="rmSniMode" class="nh-select">
+                  <option value="" ${initSniMode === "" ? "selected" : ""}>${esc(t("rules.optionInherit"))}</option>
+                  <option value="auto" ${initSniMode === "auto" ? "selected" : ""}>${esc(t("proxy.strategyAuto"))}</option>
+                  <option value="real" ${initSniMode === "real" ? "selected" : ""}>${esc(t("proxy.strategyReal"))}</option>
+                  <option value="random" ${initSniMode === "random" ? "selected" : ""}>${esc(t("proxy.strategyRandom"))}</option>
+                  <option value="empty" ${initSniMode === "empty" ? "selected" : ""}>${esc(t("proxy.strategyEmpty"))}</option>
+                  <option value="fragment" ${initSniMode === "fragment" ? "selected" : ""}>${esc(t("proxy.strategyFragment"))}</option>
+                  <option value="passthrough" ${initSniMode === "passthrough" ? "selected" : ""}>${esc(t("proxy.strategyPassthrough"))}</option>
+                </select>
+              </label>
+            </div>
+            <div class="nh-grid-2" style="gap:10px">
+              <label class="nh-field">
+                <span class="nh-field-label">${esc(t("rules.fieldCdnProvider"))}</span>
+                <select id="rmCdnProvider" class="nh-select">
+                  <option value="" ${initCdnProvider === "" ? "selected" : ""}>${esc(t("rules.optionAuto"))}</option>
+                  <option value="cloudflare" ${initCdnProvider === "cloudflare" ? "selected" : ""}>Cloudflare</option>
+                  <option value="fastly" ${initCdnProvider === "fastly" ? "selected" : ""}>Fastly</option>
+                  <option value="cloudfront" ${initCdnProvider === "cloudfront" ? "selected" : ""}>AWS CloudFront</option>
+                  <option value="akamai" ${initCdnProvider === "akamai" ? "selected" : ""}>Akamai</option>
+                  <option value="gcore" ${initCdnProvider === "gcore" ? "selected" : ""}>Gcore</option>
+                  <option value="bunny" ${initCdnProvider === "bunny" ? "selected" : ""}>Bunny CDN</option>
+                </select>
+              </label>
+              <label class="nh-field">
+                <span class="nh-field-label">${esc(t("rules.fieldPreferFamily"))}</span>
+                <select id="rmPreferFamily" class="nh-select">
+                  <option value="" ${initPreferFamily === "" ? "selected" : ""}>${esc(t("rules.optionInherit"))}</option>
+                  <option value="dual" ${initPreferFamily === "dual" ? "selected" : ""}>${esc(t("settings.familyDual"))}</option>
+                  <option value="ipv4" ${initPreferFamily === "ipv4" ? "selected" : ""}>${esc(t("settings.familyIpv4"))}</option>
+                  <option value="ipv6" ${initPreferFamily === "ipv6" ? "selected" : ""}>${esc(t("settings.familyIpv6"))}</option>
+                  <option value="ipv4_only" ${initPreferFamily === "ipv4_only" ? "selected" : ""}>${esc(t("settings.familyIpv4Only"))}</option>
+                  <option value="ipv6_only" ${initPreferFamily === "ipv6_only" ? "selected" : ""}>${esc(t("settings.familyIpv6Only"))}</option>
+                </select>
+              </label>
+            </div>
+            <div class="nh-grid-2" style="gap:10px">
+              <label class="nh-field">
                 <span class="nh-field-label">${esc(t("rules.fieldPort"))}</span>
                 <input id="rmPort" class="nh-input tabular-nums" inputmode="numeric" value="${esc(initialRule?.port ? String(initialRule.port) : "")}" placeholder="443" />
               </label>
               <label class="nh-field">
-                <span class="nh-field-label">${esc(t("rules.fieldProbeUrl"))}</span>
-                <input id="rmProbeUrl" class="nh-input" value="${esc(initialRule?.probeUrl || "")}" placeholder="https://example.com/" />
+                <span class="nh-field-label">${esc(t("rules.fieldCustomSni"))}</span>
+                <input id="rmCustomSni" class="nh-input mono" value="${esc(initialRule?.customSni || "")}" placeholder="cdn.example.com" />
               </label>
             </div>
             <label class="nh-field">
+              <span class="nh-field-label">${esc(t("rules.fieldProbeUrl"))}</span>
+              <input id="rmProbeUrl" class="nh-input" value="${esc(initialRule?.probeUrl || "")}" placeholder="https://example.com/" />
+            </label>
+            <label class="nh-field">
               <span class="nh-field-label">${esc(t("rules.fieldResolveDomains"))}</span>
               <input id="rmResolveDomains" class="nh-input mono" value="${esc(asArray(initialRule?.resolveDomains).join(", "))}" placeholder="edge.example.com" />
+            </label>
+            <label class="nh-field">
+              <span class="nh-field-label">${esc(t("rules.fieldExcludeDomains"))}</span>
+              <textarea id="rmExcludeDomains" class="nh-textarea mono" rows="2" placeholder="status.example.com">${esc(asArray(initialRule?.excludeDomains).join("\n"))}</textarea>
             </label>
             <label class="nh-field">
               <span class="nh-field-label">${esc(t("rules.fieldNote"))}</span>
@@ -379,6 +465,31 @@
       <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="btnRuleModalSave">${esc(t("common.save"))}</button>
     `;
     showMainModal({ size: "md" });
+
+    if ($("rmDomains")) {
+      $("rmDomains").onblur = () => {
+        const cleaned = normalizeDomainTokenList($("rmDomains").value || "");
+        if (cleaned.length > 0 && /https?:\/\//i.test($("rmDomains").value || "")) {
+          $("rmDomains").value = cleaned.join("\n");
+        }
+      };
+    }
+    if ($("rmExcludeDomains")) {
+      $("rmExcludeDomains").onblur = () => {
+        const cleaned = normalizeDomainTokenList($("rmExcludeDomains").value || "");
+        if (cleaned.length > 0 && /https?:\/\//i.test($("rmExcludeDomains").value || "")) {
+          $("rmExcludeDomains").value = cleaned.join("\n");
+        }
+      };
+    }
+    if ($("rmCustomSni")) {
+      $("rmCustomSni").onblur = () => {
+        const raw = $("rmCustomSni").value || "";
+        if (/https?:\/\//i.test(raw)) {
+          $("rmCustomSni").value = extractHostname(raw);
+        }
+      };
+    }
 
     $("rmAdvToggle").onclick = () => {
       showAdv = !showAdv;
@@ -403,13 +514,32 @@
       const cleanId = ($("rmId")?.value || "").trim();
       const cleanName = ($("rmName")?.value || "").trim();
       const cleanGroup = ($("rmGroup")?.value || "").trim() || "Custom";
-      const cleanDomains = parseTokenList($("rmDomains")?.value || "");
+      const cleanDomains = normalizeDomainTokenList($("rmDomains")?.value || "");
       if (!cleanId || !cleanName || cleanDomains.length === 0) {
         showErr(t("rules.invalidRequired"));
         return;
       }
       if (!isEdit && existingIds.includes(cleanId.toLowerCase())) {
         showErr(t("rules.duplicateId"));
+        return;
+      }
+      for (const dom of cleanDomains) {
+        if (!isValidRuleDomain(dom)) {
+          showErr(t("rules.invalidDomain", { domain: dom }));
+          return;
+        }
+      }
+      const cleanExcludeDomains = normalizeDomainTokenList($("rmExcludeDomains")?.value || "");
+      for (const dom of cleanExcludeDomains) {
+        if (!isValidRuleDomain(dom)) {
+          showErr(t("rules.invalidDomain", { domain: dom }));
+          return;
+        }
+      }
+      const rawCustomSni = ($("rmCustomSni")?.value || "").trim();
+      const cleanCustomSni = rawCustomSni ? extractHostname(rawCustomSni) : "";
+      if (cleanCustomSni && !isValidExactDomain(cleanCustomSni)) {
+        showErr(t("rules.invalidCustomSni", { domain: cleanCustomSni }));
         return;
       }
       const rawPort = ($("rmPort")?.value || "").trim();
@@ -427,10 +557,16 @@
         group: cleanGroup,
         domains: cleanDomains,
         staticIPs: parseTokenList($("rmStaticIps")?.value || ""),
-        resolveDomains: parseTokenList($("rmResolveDomains")?.value || ""),
+        resolveDomains: normalizeDomainTokenList($("rmResolveDomains")?.value || ""),
         probeUrl: ($("rmProbeUrl")?.value || "").trim(),
         port: parsedPort,
         forceCloudflare: forceCF,
+        mode: ($("rmMode")?.value || "").trim(),
+        sniMode: ($("rmSniMode")?.value || "").trim(),
+        cdnProvider: ($("rmCdnProvider")?.value || "").trim(),
+        preferFamily: ($("rmPreferFamily")?.value || "").trim(),
+        customSni: cleanCustomSni,
+        excludeDomains: cleanExcludeDomains,
         note: ($("rmNote")?.value || "").trim(),
       };
       const saveBtn = $("btnRuleModalSave");
@@ -813,7 +949,7 @@
           toast(t("toast.actionFailed", { error: e.message }), true);
         }
       };
-      if (state.snapshot?.modes?.sniGuard && !state.snapshot?.ca?.systemTrusted) {
+      if (state.snapshot?.modes?.sniGuard && !state.snapshot?.ca?.systemTrusted && !isPassthroughMode(state.snapshot)) {
         await ensureCaTrustedThen(runSyncApply);
       } else {
         await runSyncApply();
@@ -873,7 +1009,8 @@
     $("btnMetricsClose").onclick = () => closeModal();
   }
 
-  function openUpdateModal(info, errMsg = "") {
+  function openUpdateModal(info, errMsg = "", applyFeedback = null) {
+    const canApplyInWebUI = Boolean(state.webuiCfg?.authActive);
     const curVer = info?.currentVersion || state.webuiCfg?.version || "";
     const curVerText = curVer ? (curVer.startsWith("v") ? curVer : `v${curVer}`) : "—";
     const latestText = info?.latestVersion ? (String(info.latestVersion).startsWith("v") ? info.latestVersion : `v${info.latestVersion}`) : "—";
@@ -936,12 +1073,35 @@
           ${coreErr ? `<div class="nh-alert nh-alert-danger" style="margin-top:8px" role="alert">${icon("alert", "", 14)}<span>${esc(coreErr)}</span></div>` : ""}
           ${coreInfo?.updateAvailable ? `
             <div style="margin-top:10px" class="nh-stack-sm">
-              <div style="font-size:12px;color:var(--text-secondary)">${esc(t("update.cliHintCore"))}</div>
-              <div class="nh-flex-row">
-                <code class="nh-code-cmd">nhctl core update apply</code>
-                ${safeCoreUrl ? `<a class="nh-btn nh-btn-secondary nh-btn-xs" href="${esc(safeCoreUrl)}" target="_blank" rel="noopener noreferrer">${icon("arrowUpRight", "", 12)}${esc(t("update.openRelease"))}</a>` : ""}
-              </div>
+              ${canApplyInWebUI ? `
+                <div class="nh-flex-row" style="gap:8px">
+                  <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="btnApplyCoreUpdate">${icon("download", "", 13)}<span>${esc(t("update.updateNow"))}</span></button>
+                  ${safeCoreUrl ? `<a class="nh-btn nh-btn-secondary nh-btn-xs" href="${esc(safeCoreUrl)}" target="_blank" rel="noopener noreferrer">${icon("arrowUpRight", "", 12)}${esc(t("update.openRelease"))}</a>` : ""}
+                </div>
+              ` : `
+                <div style="font-size:12px;color:var(--text-secondary)">${esc(t("update.authRequiredHint"))}</div>
+                <div style="font-size:12px;color:var(--text-secondary)">${esc(t("update.cliHintCore"))}</div>
+                <div class="nh-flex-row">
+                  <code class="nh-code-cmd">nhctl core update apply</code>
+                  <button type="button" class="nh-btn nh-btn-ghost nh-btn-xs" id="btnCopyCoreUpdateCmd">${icon("copy", "", 12)}<span>${esc(t("common.copy"))}</span></button>
+                  ${safeCoreUrl ? `<a class="nh-btn nh-btn-secondary nh-btn-xs" href="${esc(safeCoreUrl)}" target="_blank" rel="noopener noreferrer">${icon("arrowUpRight", "", 12)}${esc(t("update.openRelease"))}</a>` : ""}
+                </div>
+              `}
             </div>` : ""}
+        </div>
+      `;
+    }
+
+    let feedbackHtml = "";
+    if (applyFeedback && applyFeedback.message) {
+      const tone = applyFeedback.isError ? "danger" : "success";
+      feedbackHtml = `
+        <div id="updateApplyBanner" class="nh-alert nh-alert-${tone}" role="${applyFeedback.isError ? "alert" : "status"}">
+          ${icon(applyFeedback.isError ? "alert" : "checkCircle", "", 15)}
+          <div>
+            <div>${esc(applyFeedback.message)}</div>
+            ${applyFeedback.restartRequired ? `<div style="margin-top:4px;font-weight:500">${esc(t("update.restartHint"))}</div>` : ""}
+          </div>
         </div>
       `;
     }
@@ -949,6 +1109,7 @@
     setModalHeader(t("update.title"));
     $("modalBody").innerHTML = `
       <div class="nh-stack select-text">
+        ${feedbackHtml}
         <div class="nh-card-subtle nh-divider-box" style="padding:14px">
           <div class="nh-flex-between" style="margin-bottom:8px">
             <span style="font-size:12.5px;font-weight:600">${esc(t("update.tuiHeading"))}</span>
@@ -961,8 +1122,18 @@
           ${metaChips.length > 0 ? `<div class="nh-flex-row" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--divider);font-size:11.5px;color:var(--text-secondary)">${metaChips.join("")}</div>` : ""}
           ${info?.updateAvailable ? `
             <div style="margin-top:10px" class="nh-stack-sm">
-              <div style="font-size:12px;color:var(--text-secondary)">${esc(t("update.cliHintTui"))}</div>
-              <div><code class="nh-code-cmd">nhctl update apply</code></div>
+              ${canApplyInWebUI ? `
+                <div class="nh-flex-row" style="gap:8px">
+                  <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="btnApplyTuiUpdate">${icon("download", "", 13)}<span>${esc(t("update.updateNow"))}</span></button>
+                </div>
+              ` : `
+                <div style="font-size:12px;color:var(--text-secondary)">${esc(t("update.authRequiredHint"))}</div>
+                <div style="font-size:12px;color:var(--text-secondary)">${esc(t("update.cliHintTui"))}</div>
+                <div class="nh-flex-row">
+                  <code class="nh-code-cmd">nhctl update apply</code>
+                  <button type="button" class="nh-btn nh-btn-ghost nh-btn-xs" id="btnCopyTuiUpdateCmd">${icon("copy", "", 12)}<span>${esc(t("common.copy"))}</span></button>
+                </div>
+              `}
             </div>` : ""}
         </div>
 
@@ -983,6 +1154,64 @@
       <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="btnUpdateRecheck">${icon("refresh", "", 13)}${esc(t("update.checkForUpdates"))}</button>
     `;
     showMainModal({ size: "md", initialFocus: "container" });
+
+    const runApplyTarget = async (target, btnEl) => {
+      const recheckBtn = $("btnUpdateRecheck");
+      const otherBtn = target === "tui" ? $("btnApplyCoreUpdate") : $("btnApplyTuiUpdate");
+      modalState.mainDisableClose = true;
+      if (btnEl) {
+        btnEl.disabled = true;
+        btnEl.innerHTML = `${icon("loader", "nh-spin", 13)}<span>${esc(t("update.applying"))}</span>`;
+      }
+      if (otherBtn) otherBtn.disabled = true;
+      if (recheckBtn) recheckBtn.disabled = true;
+      try {
+        const res = await api("POST", "/webui/update/apply", { target });
+        modalState.mainDisableClose = false;
+        const nextInfo = info ? { ...info, core: info.core ? { ...info.core } : undefined } : info;
+        if (res?.updated && nextInfo) {
+          if (target === "tui") {
+            nextInfo.updateAvailable = false;
+            if (res.newVersion) nextInfo.currentVersion = res.newVersion;
+          } else if (target === "core" && nextInfo.core) {
+            nextInfo.core.updateAvailable = false;
+            if (res.newVersion) nextInfo.core.currentVersion = res.newVersion;
+          }
+          state.updateInfo = nextInfo;
+          if (W.updateVersionBadge) W.updateVersionBadge();
+        }
+        if (target === "core") {
+          await loadSnapshot(true).catch(() => {});
+        }
+        toast(t("toast.updateApplied"));
+        openUpdateModal(nextInfo, "", {
+          isError: false,
+          message: res?.message || t("update.appliedSuccess"),
+          restartRequired: Boolean(res?.restartRequired),
+        });
+      } catch (e) {
+        modalState.mainDisableClose = false;
+        toast(t("toast.actionFailed", { error: e.message }), true);
+        openUpdateModal(info, "", {
+          isError: true,
+          message: e.message,
+          restartRequired: false,
+        });
+      }
+    };
+
+    if ($("btnApplyTuiUpdate")) {
+      $("btnApplyTuiUpdate").onclick = () => runApplyTarget("tui", $("btnApplyTuiUpdate"));
+    }
+    if ($("btnApplyCoreUpdate")) {
+      $("btnApplyCoreUpdate").onclick = () => runApplyTarget("core", $("btnApplyCoreUpdate"));
+    }
+    if ($("btnCopyTuiUpdateCmd")) {
+      $("btnCopyTuiUpdateCmd").onclick = () => copyText("nhctl update apply", t("common.copied"));
+    }
+    if ($("btnCopyCoreUpdateCmd")) {
+      $("btnCopyCoreUpdateCmd").onclick = () => copyText("nhctl core update apply", t("common.copied"));
+    }
 
     $("btnCloseUpdate").onclick = () => closeModal();
     $("btnUpdateRecheck").onclick = async () => {

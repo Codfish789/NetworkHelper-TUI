@@ -24,6 +24,7 @@
     tlsKeyFile: "",
     tlsEnabled: false,
     persistCore: false,
+    autoCheckUpdates: true,
     corePersistence: null,
     persistable: false,
     restartRequired: false,
@@ -84,6 +85,11 @@
     diagDnsDomain: "",
     diagResolveDomain: "",
     diagResolveFresh: true,
+    diagTestDomain: "",
+    diagTestFresh: true,
+    diagTestLoading: false,
+    diagTestResult: null,
+    diagTestError: "",
 
     settingsAdvancedOpen: false,
     settingsAboutPathsOpen: false,
@@ -409,6 +415,99 @@
     if (h.length === 0 || h.length > 255) return false;
     if (h === "." || h.includes("..")) return false;
     return /^[A-Za-z0-9._-]+$/.test(h);
+  }
+
+  function extractHostname(raw) {
+    let s = String(raw ?? "").trim();
+    if (!s) return "";
+    const schemeMatch = s.match(/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\/(.*)$/);
+    if (schemeMatch) {
+      let rest = schemeMatch[1];
+      const slashIdx = rest.search(/[/?#]/);
+      if (slashIdx >= 0) rest = rest.slice(0, slashIdx);
+      const atIdx = rest.lastIndexOf("@");
+      if (atIdx >= 0) rest = rest.slice(atIdx + 1);
+      if (rest.startsWith("[")) {
+        const closeIdx = rest.indexOf("]");
+        if (closeIdx > 1) rest = rest.slice(1, closeIdx);
+      } else {
+        const colonIdx = rest.lastIndexOf(":");
+        if (colonIdx > 0 && rest.indexOf(":") === colonIdx) {
+          rest = rest.slice(0, colonIdx);
+        }
+      }
+      s = rest;
+    } else {
+      const slashIdx = s.search(/[/?#]/);
+      if (slashIdx >= 0) s = s.slice(0, slashIdx);
+      const atIdx = s.lastIndexOf("@");
+      if (atIdx >= 0) s = s.slice(atIdx + 1);
+      if (!s.startsWith("*.") && !s.startsWith("[")) {
+        const colonIdx = s.lastIndexOf(":");
+        if (colonIdx > 0 && s.indexOf(":") === colonIdx) {
+          s = s.slice(0, colonIdx);
+        }
+      }
+    }
+    return s.trim().toLowerCase().replace(/\.+$/, "");
+  }
+
+  function isValidExactDomain(raw) {
+    const h = String(raw ?? "").trim().toLowerCase().replace(/\.+$/, "");
+    if (!h || h.length > 253 || h.includes("*") || /\s/.test(h)) return false;
+    if (parseStrictIPv4(h) !== null || h.includes(":")) return false;
+    const labels = h.split(".");
+    if (labels.length < 2) return false;
+    const last = labels[labels.length - 1];
+    if (last === "localhost" || last === "local" || last === "internal") return false;
+    for (const label of labels) {
+      if (!label || label.length > 63) return false;
+      if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) return false;
+    }
+    return true;
+  }
+
+  function isValidRuleDomain(raw) {
+    const h = String(raw ?? "").trim().toLowerCase().replace(/\.+$/, "");
+    if (!h) return false;
+    if (h.startsWith("*.")) {
+      const base = h.slice(2);
+      if (!base || base.includes("*")) return false;
+      return isValidExactDomain(base);
+    }
+    if (h.includes("*")) return false;
+    return isValidExactDomain(h);
+  }
+
+  function isPassthroughMode(snap) {
+    const cfgMode = typeof snap?.config?.proxy?.sniMode === "string" ? snap.config.proxy.sniMode.trim().toLowerCase() : "";
+    const runMode = typeof snap?.proxy?.sniMode === "string" ? snap.proxy.sniMode.trim().toLowerCase() : "";
+    return (cfgMode || runMode) === "passthrough";
+  }
+
+  function redactSecretsDeep(val) {
+    const scrubString = (s) => {
+      if (typeof s !== "string") return s;
+      return s.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s@]+)@/g, "$1***@");
+    };
+    if (typeof val === "string") return scrubString(val);
+    if (Array.isArray(val)) return val.map((v) => redactSecretsDeep(v));
+    if (val && typeof val === "object") {
+      const out = {};
+      for (const [k, v] of Object.entries(val)) {
+        if (/secret|token|password|passwd|private.?key|api.?key|authorization|cookie|credential/i.test(k)) {
+          if (typeof v === "boolean" || typeof v === "number") {
+            out[k] = v;
+          } else {
+            out[k] = v ? "[REDACTED]" : "";
+          }
+        } else {
+          out[k] = redactSecretsDeep(v);
+        }
+      }
+      return out;
+    }
+    return val;
   }
 
   function isValidLoopbackListen(raw) {
@@ -783,6 +882,11 @@
     state.jobsList = [];
     state.metricsText = null;
     state.dnsResolveResult = null;
+    state.diagTestDomain = "";
+    state.diagTestFresh = true;
+    state.diagTestLoading = false;
+    state.diagTestResult = null;
+    state.diagTestError = "";
     state.proxyUpstreams = null;
     state.proxySniCache = null;
     state.logsList = [];
@@ -1120,7 +1224,7 @@
   }
 
   async function ensureCaTrustedThen(actionFn) {
-    if (state.snapshot?.ca?.systemTrusted) {
+    if (state.snapshot?.ca?.systemTrusted || isPassthroughMode(state.snapshot)) {
       await actionFn();
       return true;
     }
@@ -1268,6 +1372,7 @@
       domains: asArray(r.domains),
       resolveDomains: asArray(r.resolveDomains),
       staticIPs: asArray(r.staticIPs),
+      excludeDomains: asArray(r.excludeDomains),
     }));
     next.groups = asArray(next.groups);
     next.subscriptions = asArray(next.subscriptions);
@@ -1657,6 +1762,11 @@
     isRoutablePublicIP: isValidPublicIP,
     isValidHostsIP,
     isValidHostsDomain,
+    extractHostname,
+    isValidExactDomain,
+    isValidRuleDomain,
+    isPassthroughMode,
+    redactSecretsDeep,
     isValidLoopbackListen,
     extractLogFieldEntries,
     formatLogFields,

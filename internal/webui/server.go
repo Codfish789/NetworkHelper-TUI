@@ -19,7 +19,9 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"os/exec"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +29,7 @@ import (
 
 	"github.com/Codfish789/NetworkHelper-TUI/internal/buildinfo"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/client"
+	"github.com/Codfish789/NetworkHelper-TUI/internal/coremgr"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/safefs"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/updater"
 )
@@ -69,6 +72,21 @@ type updateCheckFlight struct {
 	err  error
 }
 
+type updateApplyRequest struct {
+	Target string `json:"target"`
+}
+
+type updateApplyResponse struct {
+	Target            string `json:"target"`
+	PreviousVersion   string `json:"previousVersion"`
+	NewVersion        string `json:"newVersion,omitempty"`
+	Updated           bool   `json:"updated"`
+	RestartRequired   bool   `json:"restartRequired"`
+	SHA256            string `json:"sha256,omitempty"`
+	SignatureVerified bool   `json:"signatureVerified,omitempty"`
+	Message           string `json:"message"`
+}
+
 // CorePersistStatus reports live NetworkHelper-Core background persistence status to the WebUI.
 type CorePersistStatus struct {
 	Enabled          bool   `json:"enabled"`
@@ -90,6 +108,10 @@ type Options struct {
 	TLSCertFile         string
 	TLSKeyFile          string
 	PersistCore         bool
+	AutoCheckUpdates    *bool
+	CoreBinary          string
+	DataDir             string
+	CoreIPC             string
 	ConfigPath          string
 	PersistedConfig     *Config // Optional base persisted config when CLI overrides are active for this run only.
 	Client              *client.Client
@@ -101,32 +123,34 @@ type Options struct {
 
 // PublicConfig is the non-secret view of WebUI configuration returned over HTTP.
 type PublicConfig struct {
-	Version         string             `json:"version,omitempty"`
-	Listen          string             `json:"listen,omitempty"`
-	AllowLAN        bool               `json:"allowLan"`
-	TrustProxy      bool               `json:"trustProxy"`
-	RequireAuth     bool               `json:"requireAuth"`
-	AuthActive      bool               `json:"authActive"`
-	TokenConfigured bool               `json:"tokenConfigured"`
-	TLSCertFile     string             `json:"tlsCertFile,omitempty"`
-	TLSKeyFile      string             `json:"tlsKeyFile,omitempty"`
-	TLSEnabled      bool               `json:"tlsEnabled"`
-	PersistCore     bool               `json:"persistCore"`
-	CorePersistence *CorePersistStatus `json:"corePersistence,omitempty"`
-	Persistable     bool               `json:"persistable"`
-	RestartRequired bool               `json:"restartRequired"`
+	Version          string             `json:"version,omitempty"`
+	Listen           string             `json:"listen,omitempty"`
+	AllowLAN         bool               `json:"allowLan"`
+	TrustProxy       bool               `json:"trustProxy"`
+	RequireAuth      bool               `json:"requireAuth"`
+	AuthActive       bool               `json:"authActive"`
+	TokenConfigured  bool               `json:"tokenConfigured"`
+	TLSCertFile      string             `json:"tlsCertFile,omitempty"`
+	TLSKeyFile       string             `json:"tlsKeyFile,omitempty"`
+	TLSEnabled       bool               `json:"tlsEnabled"`
+	PersistCore      bool               `json:"persistCore"`
+	AutoCheckUpdates bool               `json:"autoCheckUpdates"`
+	CorePersistence  *CorePersistStatus `json:"corePersistence,omitempty"`
+	Persistable      bool               `json:"persistable"`
+	RestartRequired  bool               `json:"restartRequired"`
 }
 
 type configPatchRequest struct {
-	Listen      *string `json:"listen,omitempty"`
-	AllowLAN    *bool   `json:"allowLan,omitempty"`
-	TrustProxy  *bool   `json:"trustProxy,omitempty"`
-	RequireAuth *bool   `json:"requireAuth,omitempty"`
-	Token       *string `json:"token,omitempty"`
-	ClearToken  bool    `json:"clearToken,omitempty"`
-	TLSCertFile *string `json:"tlsCertFile,omitempty"`
-	TLSKeyFile  *string `json:"tlsKeyFile,omitempty"`
-	PersistCore *bool   `json:"persistCore,omitempty"`
+	Listen           *string `json:"listen,omitempty"`
+	AllowLAN         *bool   `json:"allowLan,omitempty"`
+	TrustProxy       *bool   `json:"trustProxy,omitempty"`
+	RequireAuth      *bool   `json:"requireAuth,omitempty"`
+	Token            *string `json:"token,omitempty"`
+	ClearToken       bool    `json:"clearToken,omitempty"`
+	TLSCertFile      *string `json:"tlsCertFile,omitempty"`
+	TLSKeyFile       *string `json:"tlsKeyFile,omitempty"`
+	PersistCore      *bool   `json:"persistCore,omitempty"`
+	AutoCheckUpdates *bool   `json:"autoCheckUpdates,omitempty"`
 }
 
 // Server serves the embedded WebUI SPA and proxies /api/v1/* calls to NetworkHelper-Core.
@@ -145,8 +169,20 @@ type Server struct {
 	onCoreUnauth         func()
 	onPersistCoreChange  func(ctx context.Context, enabled bool) error
 	corePersistStatusFn  func(ctx context.Context) *CorePersistStatus
+	coreBin              string
+	dataDir              string
+	coreIPC              string
 	updateCheckFn        func(context.Context) (updater.CheckResult, error)
+	updateApplyFn        func(context.Context, updater.CheckResult, updater.ApplyOptions) (updater.ApplyResult, error)
 	coreUpdateCheckFn    func(context.Context, string) (updater.CheckResult, error)
+	coreUpdateApplyFn    func(context.Context, updater.CheckResult, updater.ApplyOptions) (updater.ApplyResult, error)
+	coreStatusServiceFn  func(context.Context) coremgr.ServiceStatus
+	coreStopServiceFn    func(context.Context) error
+	coreStartServiceFn   func(context.Context) error
+	coreStartDetachedFn  func(coremgr.LaunchOptions) (int, error)
+	coreFindBinaryFn     func(string) (string, error)
+	coreFindSvcBinaryFn  func(string) (string, error)
+	coreVersionCmdFn     func(context.Context, string) ([]byte, error)
 	proxyBodyReadTimeout time.Duration
 	proxyMaxBodyBytes    int64
 	sseWriteTimeout      time.Duration
@@ -176,19 +212,21 @@ type Server struct {
 	updateCacheTTL        time.Duration
 	updateRefreshCooldown time.Duration
 	updateInflight        *updateCheckFlight
+	updateApplyMu         sync.Mutex
 }
 
 // NewServer creates a stopped built-in WebUI server.
 func NewServer(opts Options) *Server {
 	effectiveCfg := NormalizeConfig(Config{
-		Listen:      opts.Listen,
-		AllowLAN:    opts.AllowLAN,
-		TrustProxy:  opts.TrustProxy,
-		RequireAuth: opts.RequireAuth,
-		Token:       opts.Token,
-		TLSCertFile: opts.TLSCertFile,
-		TLSKeyFile:  opts.TLSKeyFile,
-		PersistCore: opts.PersistCore,
+		Listen:           opts.Listen,
+		AllowLAN:         opts.AllowLAN,
+		TrustProxy:       opts.TrustProxy,
+		RequireAuth:      opts.RequireAuth,
+		Token:            opts.Token,
+		TLSCertFile:      opts.TLSCertFile,
+		TLSKeyFile:       opts.TLSKeyFile,
+		PersistCore:      opts.PersistCore,
+		AutoCheckUpdates: opts.AutoCheckUpdates,
 	})
 	savedCfg := effectiveCfg
 	var overrideCfg *Config
@@ -208,6 +246,9 @@ func NewServer(opts Options) *Server {
 		onCoreUnauth:          opts.OnCoreUnauthorized,
 		onPersistCoreChange:   opts.OnPersistCoreChange,
 		corePersistStatusFn:   opts.CorePersistStatusFn,
+		coreBin:               strings.TrimSpace(opts.CoreBinary),
+		dataDir:               strings.TrimSpace(opts.DataDir),
+		coreIPC:               strings.TrimSpace(opts.CoreIPC),
 		proxyBodyReadTimeout:  defaultBodyDeadline,
 		proxyMaxBodyBytes:     maxProxyBodyBytes,
 		sseWriteTimeout:       sseWriteDeadline,
@@ -580,19 +621,20 @@ func (s *Server) publicConfigLocked() PublicConfig {
 	cfg := s.savedCfg
 	restartRequired := s.running && !serverConfigEqual(cfg, s.activeCfg)
 	return PublicConfig{
-		Version:         buildinfo.Version,
-		Listen:          cfg.Listen,
-		AllowLAN:        cfg.AllowLAN,
-		TrustProxy:      cfg.TrustProxy,
-		RequireAuth:     cfg.RequireAuth,
-		AuthActive:      s.running && s.activeCfg.RequireAuth,
-		TokenConfigured: cfg.Token != "",
-		TLSCertFile:     cfg.TLSCertFile,
-		TLSKeyFile:      cfg.TLSKeyFile,
-		TLSEnabled:      cfg.TLSCertFile != "" && cfg.TLSKeyFile != "",
-		PersistCore:     cfg.PersistCore,
-		Persistable:     s.configPath != "",
-		RestartRequired: restartRequired,
+		Version:          buildinfo.Version,
+		Listen:           cfg.Listen,
+		AllowLAN:         cfg.AllowLAN,
+		TrustProxy:       cfg.TrustProxy,
+		RequireAuth:      cfg.RequireAuth,
+		AuthActive:       s.running && s.activeCfg.RequireAuth,
+		TokenConfigured:  cfg.Token != "",
+		TLSCertFile:      cfg.TLSCertFile,
+		TLSKeyFile:       cfg.TLSKeyFile,
+		TLSEnabled:       cfg.TLSCertFile != "" && cfg.TLSKeyFile != "",
+		PersistCore:      cfg.PersistCore,
+		AutoCheckUpdates: cfg.AutoCheckUpdatesEnabled(),
+		Persistable:      s.configPath != "",
+		RestartRequired:  restartRequired,
 	}
 }
 
@@ -928,6 +970,9 @@ func (s *Server) buildHandler(activeCfg Config, sessionToken string) (http.Handl
 			case "/webui/update/check":
 				s.handleWebUIUpdateCheck(boundedWriter, r, activeCfg.RequireAuth, activeCfg.TrustProxy, sessionToken)
 				return
+			case "/webui/update/apply":
+				s.handleWebUIUpdateApply(boundedWriter, r, activeCfg.RequireAuth, activeCfg.TrustProxy, sessionToken)
+				return
 			default:
 				writeJSONError(boundedWriter, http.StatusNotFound, "NOT_FOUND", "unknown WebUI endpoint")
 				return
@@ -1128,6 +1173,10 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 			persistChanged = *patch.PersistCore != next.PersistCore
 			next.PersistCore = *patch.PersistCore
 		}
+		if patch.AutoCheckUpdates != nil {
+			v := *patch.AutoCheckUpdates
+			next.AutoCheckUpdates = &v
+		}
 
 		next = NormalizeConfig(next)
 		if err := ValidateConfig(next); err != nil {
@@ -1144,6 +1193,12 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 		s.mu.Lock()
 		s.savedCfg = next
 		s.activeCfg.PersistCore = next.PersistCore
+		if next.AutoCheckUpdates != nil {
+			v := *next.AutoCheckUpdates
+			s.activeCfg.AutoCheckUpdates = &v
+		} else {
+			s.activeCfg.AutoCheckUpdates = nil
+		}
 		if patch.Listen != nil || patch.AllowLAN != nil || patch.TrustProxy != nil || patch.RequireAuth != nil || patch.Token != nil || patch.ClearToken || patch.TLSCertFile != nil || patch.TLSKeyFile != nil {
 			s.overrideCfg = nil
 		}
@@ -1353,6 +1408,411 @@ func (s *Server) handleWebUIUpdateCheck(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	writeJSON(w, http.StatusOK, flight.res)
+}
+
+func (s *Server) detectCoreVersionForUpdate(ctx context.Context) (version string, running bool, err error) {
+	if cli := s.currentClient(); cli != nil {
+		snapCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		snap, serr := cli.Snapshot(snapCtx)
+		cancel()
+		if serr == nil && strings.TrimSpace(snap.Info.Version) != "" {
+			return strings.TrimSpace(snap.Info.Version), true, nil
+		}
+	}
+	findBin := s.coreFindBinaryFn
+	if findBin == nil {
+		findBin = coremgr.FindCoreBinary
+	}
+	bin, ferr := findBin(s.coreBin)
+	if ferr != nil {
+		return "", false, fmt.Errorf("cannot determine current Core version (Core unreachable and %w)", ferr)
+	}
+	vctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	runVer := s.coreVersionCmdFn
+	if runVer == nil {
+		runVer = func(c context.Context, path string) ([]byte, error) {
+			return exec.CommandContext(c, path, "version").CombinedOutput()
+		}
+	}
+	out, oerr := runVer(vctx, bin)
+	if oerr != nil {
+		return "", false, fmt.Errorf("cannot determine current Core version from %s: %w", bin, oerr)
+	}
+	for _, tok := range strings.Fields(string(out)) {
+		clean := strings.Trim(tok, ",;()[]{}")
+		if sv, perr := updater.ParseSemVer(clean); perr == nil {
+			return sv.String(), false, nil
+		}
+	}
+	return "", false, fmt.Errorf("could not parse SemVer from %s version output", bin)
+}
+
+func backupBinaryForUpdate(src string) (string, error) {
+	info, err := os.Stat(src)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+	tmp, err := os.CreateTemp(filepath.Dir(src), ".networkhelper-core-backup-*.tmp")
+	if err != nil {
+		return "", err
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if _, err := io.Copy(tmp, in); err != nil {
+		cleanup()
+		return "", err
+	}
+	_ = tmp.Chmod(info.Mode().Perm())
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return "", err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", err
+	}
+	return tmpPath, nil
+}
+
+func restoreBinaryFromUpdateBackup(backupPath, targetPath string) error {
+	if strings.TrimSpace(backupPath) == "" {
+		return nil
+	}
+	if err := os.Rename(backupPath, targetPath); err == nil {
+		return nil
+	}
+	_ = os.Remove(targetPath)
+	if err := os.Rename(backupPath, targetPath); err == nil {
+		return nil
+	}
+	raw, err := os.ReadFile(backupPath)
+	if err != nil {
+		return err
+	}
+	if err := os.WriteFile(targetPath, raw, 0o755); err != nil {
+		return err
+	}
+	_ = os.Remove(backupPath)
+	return nil
+}
+
+func (s *Server) handleWebUIUpdateApply(w http.ResponseWriter, r *http.Request, requireAuth, trustProxy bool, sessionToken string) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "use POST")
+		return
+	}
+	if !requireAuth {
+		writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "in-WebUI binary upgrades require WebUI token authentication to be enabled")
+		return
+	}
+	if !s.authorizeProtectedRequest(w, r, sessionToken, trustProxy, false) {
+		return
+	}
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(patchDeadline))
+	r.Body = http.MaxBytesReader(w, r.Body, maxConfigBytes)
+
+	var req updateApplyRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "update apply request exceeds maximum size")
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		writeJSONError(w, http.StatusBadRequest, "INVALID_JSON", "unexpected trailing data in JSON payload")
+		return
+	}
+	_ = rc.SetReadDeadline(time.Time{})
+
+	target := strings.ToLower(strings.TrimSpace(req.Target))
+	if target != "tui" && target != "core" {
+		writeJSONError(w, http.StatusBadRequest, "INVALID_TARGET", "target must be \"tui\" or \"core\"")
+		return
+	}
+
+	s.updateApplyMu.Lock()
+	defer s.updateApplyMu.Unlock()
+	if err := r.Context().Err(); err != nil {
+		writeJSONError(w, http.StatusRequestTimeout, "REQUEST_CANCELED", "update request canceled")
+		return
+	}
+
+	applyCtx, cancel := context.WithTimeout(r.Context(), 5*time.Minute)
+	defer cancel()
+
+	if target == "tui" {
+		checkFn := s.updateCheckFn
+		if checkFn == nil {
+			checkFn = func(c context.Context) (updater.CheckResult, error) {
+				return updater.CheckLatest(c, buildinfo.Version)
+			}
+		}
+		check, err := checkFn(applyCtx)
+		if err != nil {
+			writeJSONError(w, http.StatusBadGateway, "UPDATE_APPLY_FAILED", err.Error())
+			return
+		}
+		if check.NoReleaseYet {
+			writeJSON(w, http.StatusOK, updateApplyResponse{
+				Target:          "tui",
+				PreviousVersion: check.CurrentVersion,
+				Updated:         false,
+				RestartRequired: false,
+				Message:         "no stable release published yet",
+			})
+			return
+		}
+		if !check.UpdateAvailable {
+			writeJSON(w, http.StatusOK, updateApplyResponse{
+				Target:          "tui",
+				PreviousVersion: check.CurrentVersion,
+				NewVersion:      check.LatestVersion,
+				Updated:         false,
+				RestartRequired: false,
+				Message:         "already up to date",
+			})
+			return
+		}
+		applyFn := s.updateApplyFn
+		if applyFn == nil {
+			applyFn = updater.ApplyChecked
+		}
+		res, err := applyFn(applyCtx, check, updater.ApplyOptions{
+			CurrentVersion: buildinfo.Version,
+		})
+		if err != nil {
+			writeJSONError(w, http.StatusBadGateway, "UPDATE_APPLY_FAILED", err.Error())
+			return
+		}
+		s.clearUpdateCache()
+		msg := strings.TrimSpace(res.Message)
+		if msg == "" {
+			if res.Updated {
+				msg = fmt.Sprintf("updated nhctl v%s -> v%s (restart nhctl/WebUI to activate)", res.PreviousVersion, res.UpdatedVersion)
+			} else {
+				msg = "already up to date"
+			}
+		}
+		writeJSON(w, http.StatusOK, updateApplyResponse{
+			Target:            "tui",
+			PreviousVersion:   res.PreviousVersion,
+			NewVersion:        res.UpdatedVersion,
+			Updated:           res.Updated,
+			RestartRequired:   res.Updated,
+			SHA256:            res.SHA256,
+			SignatureVerified: res.SignatureVerified,
+			Message:           msg,
+		})
+		return
+	}
+
+	// target == "core"
+	curVer, wasRunning, err := s.detectCoreVersionForUpdate(applyCtx)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "UPDATE_APPLY_FAILED", err.Error())
+		return
+	}
+	statusSvcFn := s.coreStatusServiceFn
+	if statusSvcFn == nil {
+		statusSvcFn = coremgr.StatusService
+	}
+	svcStatus := statusSvcFn(applyCtx)
+	wasSvc := svcStatus.Installed && svcStatus.Running
+	var targetBin string
+	if wasSvc {
+		findSvc := s.coreFindSvcBinaryFn
+		if findSvc == nil {
+			findSvc = coremgr.FindCoreBinaryForService
+		}
+		targetBin, err = findSvc(s.coreBin)
+	} else {
+		findBin := s.coreFindBinaryFn
+		if findBin == nil {
+			findBin = coremgr.FindCoreBinary
+		}
+		targetBin, err = findBin(s.coreBin)
+	}
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "UPDATE_APPLY_FAILED", err.Error())
+		return
+	}
+
+	coreCheckFn := s.coreUpdateCheckFn
+	if coreCheckFn == nil {
+		coreCheckFn = updater.CheckLatestCore
+	}
+	check, err := coreCheckFn(applyCtx, curVer)
+	if err != nil {
+		writeJSONError(w, http.StatusBadGateway, "UPDATE_APPLY_FAILED", err.Error())
+		return
+	}
+	if check.NoReleaseYet {
+		writeJSON(w, http.StatusOK, updateApplyResponse{
+			Target:          "core",
+			PreviousVersion: check.CurrentVersion,
+			Updated:         false,
+			RestartRequired: false,
+			Message:         "no stable release published yet",
+		})
+		return
+	}
+	if !check.UpdateAvailable {
+		writeJSON(w, http.StatusOK, updateApplyResponse{
+			Target:          "core",
+			PreviousVersion: check.CurrentVersion,
+			NewVersion:      check.LatestVersion,
+			Updated:         false,
+			RestartRequired: false,
+			Message:         "already up to date",
+		})
+		return
+	}
+
+	var backupPath string
+	coreStopped := false
+	defer func() {
+		if backupPath != "" {
+			_ = os.Remove(backupPath)
+		}
+	}()
+
+	stopSvcFn := s.coreStopServiceFn
+	if stopSvcFn == nil {
+		stopSvcFn = coremgr.StopService
+	}
+	startSvcFn := s.coreStartServiceFn
+	if startSvcFn == nil {
+		startSvcFn = coremgr.StartService
+	}
+	startDetachedFn := s.coreStartDetachedFn
+	if startDetachedFn == nil {
+		startDetachedFn = coremgr.StartDetached
+	}
+
+	restartCore := func() error {
+		if wasSvc {
+			return startSvcFn(applyCtx)
+		}
+		if wasRunning {
+			_, rerr := startDetachedFn(coremgr.LaunchOptions{
+				CoreBinary: targetBin,
+				DataDir:    s.dataDir,
+				ControlIPC: s.coreIPC,
+			})
+			return rerr
+		}
+		return nil
+	}
+
+	beforeReplace := func(stopCtx context.Context) error {
+		bp, berr := backupBinaryForUpdate(targetBin)
+		if berr != nil {
+			return fmt.Errorf("backup %s: %w", targetBin, berr)
+		}
+		backupPath = bp
+		if wasSvc {
+			if serr := stopSvcFn(stopCtx); serr != nil {
+				return fmt.Errorf("stop service: %w", serr)
+			}
+			coreStopped = true
+			return nil
+		}
+		if wasRunning {
+			if cli := s.currentClient(); cli != nil {
+				_ = cli.ShutdownCore(stopCtx)
+			}
+			coreStopped = true
+			t := time.NewTimer(500 * time.Millisecond)
+			select {
+			case <-stopCtx.Done():
+				t.Stop()
+				return stopCtx.Err()
+			case <-t.C:
+			}
+		}
+		return nil
+	}
+
+	coreApplyFn := s.coreUpdateApplyFn
+	if coreApplyFn == nil {
+		coreApplyFn = updater.ApplyCoreChecked
+	}
+	res, err := coreApplyFn(applyCtx, check, updater.ApplyOptions{
+		CurrentVersion:   curVer,
+		TargetExecutable: targetBin,
+		BeforeReplace:    beforeReplace,
+	})
+	if err != nil {
+		if coreStopped {
+			if restoreBinaryFromUpdateBackup(backupPath, targetBin) == nil {
+				backupPath = ""
+			}
+			_ = restartCore()
+		}
+		writeJSONError(w, http.StatusBadGateway, "UPDATE_APPLY_FAILED", err.Error())
+		return
+	}
+
+	if res.Updated && coreStopped {
+		if rerr := restartCore(); rerr != nil {
+			if restoreBinaryFromUpdateBackup(backupPath, targetBin) == nil {
+				backupPath = ""
+				_ = restartCore()
+			}
+			writeJSONError(w, http.StatusBadGateway, "UPDATE_APPLY_FAILED", fmt.Sprintf("Core restart failed (rolled back): %v", rerr))
+			return
+		}
+		if s.onCoreUnauth != nil {
+			s.onCoreUnauth()
+		}
+	}
+
+	s.clearUpdateCache()
+	msg := strings.TrimSpace(res.Message)
+	if msg == "" {
+		if res.Updated {
+			msg = fmt.Sprintf("updated networkhelper-core v%s -> v%s", res.PreviousVersion, res.UpdatedVersion)
+		} else {
+			msg = "already up to date"
+		}
+	}
+	if res.Updated && coreStopped {
+		if wasSvc {
+			msg += " (service restarted)"
+		} else {
+			msg += " (Core restarted)"
+		}
+	}
+	writeJSON(w, http.StatusOK, updateApplyResponse{
+		Target:            "core",
+		PreviousVersion:   res.PreviousVersion,
+		NewVersion:        res.UpdatedVersion,
+		Updated:           res.Updated,
+		RestartRequired:   false,
+		SHA256:            res.SHA256,
+		SignatureVerified: res.SignatureVerified,
+		Message:           msg,
+	})
 }
 
 func (s *Server) authorizeProtectedRequest(w http.ResponseWriter, r *http.Request, expected string, trustProxy, allowSSETicket bool) bool {

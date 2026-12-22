@@ -1360,3 +1360,188 @@ test("Activity Audit & Jobs tabs, Logs resync_required replacement, and Settings
   assert.ok(webuiPatch, "expected PATCH /webui/config");
   assert.equal(webuiPatch.body.trustProxy, true);
 });
+
+// ---------------------------------------------------------------------------
+// 11. Phase-2 Parity: Zero-MITM passthrough, per-rule overrides/wildcards, Test a Domain, Doctor quick-fix, About paths, Export Backup & In-WebUI Update Apply
+// ---------------------------------------------------------------------------
+test("Phase-2 Parity: passthrough strategy, disabled rule probe, RuleEditor overrides, Test a Domain, Doctor fixes, About paths, Export Backup, and in-WebUI update apply", async () => {
+  const calls = [];
+  let exportedBlob = null;
+  const { window, elements, appendedLog, removedLog } = createMockEnv({
+    fetchImpl: async (url, init = {}) => {
+      calls.push({ method: init.method || "GET", url, body: init.body ? JSON.parse(init.body) : undefined });
+      if (url === "/api/v1/diagnostics/domain" && init.method === "POST") {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            domain: "github.com",
+            matchedRuleId: "r1",
+            matchedRuleName: "GitHub",
+            effectiveMode: "combined",
+            effectiveSniMode: "auto",
+            hostsMappedIp: "127.0.0.1",
+            resolvedIps: ["140.82.121.4"],
+            selectedIp: "140.82.121.4",
+            tcpLatencyMs: 28.4,
+            httpStatus: 200,
+            verdict: "sni_blocked",
+            recommendedAction: "use_passthrough",
+            summary: "Real SNI reset; passthrough succeeded.",
+            durationMs: 120,
+            strategies: [
+              { strategy: "real", ok: false, errorKind: "reset" },
+              { strategy: "passthrough", ok: true, latencyMs: 39.2 },
+            ],
+          }),
+        };
+      }
+      if (url === "/webui/update/apply" && init.method === "POST") {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            target: "tui",
+            previousVersion: "1.6.1",
+            newVersion: "1.6.2",
+            updated: true,
+            restartRequired: true,
+            message: "updated nhctl v1.6.1 -> v1.6.2",
+          }),
+        };
+      }
+      if (url === "/api/v1/snapshot") {
+        return { ok: true, status: 200, text: async () => JSON.stringify(window.NH_WEBUI.state.snapshot) };
+      }
+      return { ok: true, status: 200, text: async () => "{}" };
+    },
+  });
+  const W = window.NH_WEBUI;
+  const origCreateObjectURL = window.URL.createObjectURL;
+  window.URL.createObjectURL = (blob) => {
+    exportedBlob = blob;
+    return origCreateObjectURL(blob);
+  };
+  const root = elements.get("viewContainer");
+
+  const snap = makeBaseSnapshot({
+    rules: [
+      { id: "r1", name: "GitHub", group: "Development", enabled: true, domains: ["github.com"], builtin: true },
+      { id: "r-off", name: "Disabled Site", group: "Development", enabled: false, domains: ["off.example.com"], builtin: false },
+    ],
+  });
+  snap.info.paths = {
+    dataDir: "/var/lib/networkhelper-core",
+    configFile: "/var/lib/networkhelper-core/config.yaml",
+    rulesFile: "/var/lib/networkhelper-core/rules.yaml",
+    stateFile: "/var/lib/networkhelper-core/state.json",
+    caDir: "/var/lib/networkhelper-core/ca",
+    hostsFile: "/etc/hosts",
+    ipcAddress: "/run/networkhelper-core/core.sock",
+  };
+  snap.hosts.entryCount = 0;
+  snap.hosts.entries = [];
+  snap.ca.systemTrusted = false;
+  snap.proxy.sniMode = "passthrough";
+  snap.config.proxy.sniMode = "passthrough";
+  W.state.snapshot = snap;
+  W.state.webuiCfg = { ...W.DEFAULT_WEBUI_CFG, authActive: true, requireAuth: true, autoCheckUpdates: true };
+
+  // 1. Proxy view renders passthrough strategy button, and Home Start skips CA-install modal in passthrough mode
+  W.renderProxyView(root);
+  assert.ok(root.querySelectorAll('[data-sni-strategy="passthrough"]').length === 1, "expected passthrough button in Proxy view");
+  let confirmOpened = false;
+  W.openConfirmDialog = () => { confirmOpened = true; };
+  W.renderHomeView(root);
+  await elements.get("btnHomeStart").onclick();
+  assert.equal(confirmOpened, false, "passthrough mode must NOT block Start with CA trust confirmation");
+  assert.ok(calls.some((c) => c.method === "POST" && c.url === "/api/v1/hosts/apply"));
+
+  // 2. Rules tab enables Probe on disabled rules & RuleEditor submits Phase-2 overrides + *.example.com wildcard
+  W.state.rulesTab = "rules";
+  W.renderRulesPageView(root);
+  const probeOffBtn = root.querySelectorAll("[data-probe-rule]").find((b) => b.dataset.probeRule === "r-off");
+  assert.ok(probeOffBtn && !probeOffBtn.disabled, "disabled rule Probe button must be enabled");
+
+  calls.length = 0;
+  W.openRuleEditorModal(null);
+  elements.get("rmId").value = "wild-1";
+  elements.get("rmName").value = "Wildcard Rule";
+  elements.get("rmDomains").value = "https://Sub.Example.com/path\n*.example.org";
+  elements.get("rmMode").value = "combined";
+  elements.get("rmSniMode").value = "passthrough";
+  elements.get("rmCdnProvider").value = "fastly";
+  elements.get("rmPreferFamily").value = "ipv4";
+  elements.get("rmCustomSni").value = "cdn.example.org";
+  elements.get("rmExcludeDomains").value = "auth.example.org";
+  await elements.get("btnRuleModalSave").onclick();
+  const upsertRuleCall = calls.find((c) => c.method === "POST" && c.url === "/api/v1/rules");
+  assert.ok(upsertRuleCall, "expected POST /api/v1/rules");
+  assert.deepEqual(upsertRuleCall.body.domains, ["sub.example.com", "*.example.org"]);
+  assert.equal(upsertRuleCall.body.sniMode, "passthrough");
+  assert.equal(upsertRuleCall.body.mode, "combined");
+  assert.equal(upsertRuleCall.body.cdnProvider, "fastly");
+  assert.equal(upsertRuleCall.body.customSni, "cdn.example.org");
+  assert.deepEqual(upsertRuleCall.body.excludeDomains, ["auth.example.org"]);
+
+  // 3. Activity -> Diagnostics: Test a Domain extracts hostname from URL, shows strategies, and applies recommended fix
+  W.state.activeView = "activity";
+  W.state.activityTab = "diagnostics";
+  W.state.doctorReport = {
+    checkedAt: "2026-12-22T09:00:00Z",
+    problems: 1,
+    warnings: 1,
+    items: [
+      { id: "ca-trust", name: "OS CA Trust", status: "warn", detail: "Not trusted" },
+      { id: "proxy-state", name: "Proxy", status: "fail", detail: "Stopped" },
+    ],
+  };
+  W.state.snapshot.proxy.running = false;
+  W.renderView = () => W.renderActivityPageView(root);
+  W.renderActivityPageView(root);
+  assert.ok(root.querySelectorAll('[data-doctor-fix="ca-install"]').length === 1);
+  assert.ok(root.querySelectorAll('[data-doctor-fix="proxy-start"]').length === 1);
+
+  calls.length = 0;
+  elements.get("diagDomainInput").value = "https://GitHub.com/org/repo";
+  elements.get("diagDomainInput").dispatchEvent("input");
+  await elements.get("btnDiagDomainRun").onclick();
+  const diagCall = calls.find((c) => c.method === "POST" && c.url === "/api/v1/diagnostics/domain");
+  assert.ok(diagCall && diagCall.body.domain === "github.com");
+  assert.ok(root.innerHTML.includes("Real SNI reset; passthrough succeeded."));
+  assert.ok(elements.get("btnDiagRecommendedAction"), "expected recommended action button");
+
+  // 4. Settings: full snap.info.paths in About, autoCheckUpdates toggle, and redacted Export Full Config Backup
+  W.state.activeView = "settings";
+  W.state.settingsAboutPathsOpen = true;
+  W.state.snapshot.config.control = { token: "super-secret-token" };
+  W.renderView = () => W.renderSettingsView(root);
+  W.renderSettingsView(root);
+  assert.ok(root.innerHTML.includes("/var/lib/networkhelper-core/config.yaml"), "About paths must include configFile");
+  assert.ok(root.innerHTML.includes("/run/networkhelper-core/core.sock"), "About paths must include ipcAddress");
+  assert.ok(elements.get("wAutoCheckUpdates"), "expected wAutoCheckUpdates switch");
+  assert.ok(elements.get("btnExportFullBackup"), "expected Export Full Config Backup button");
+  elements.get("btnExportFullBackup").onclick();
+  assert.equal(appendedLog.length, 1);
+  assert.equal(appendedLog[0].download, "networkhelper-backup.json");
+  assert.equal(appendedLog[0].clicked, true);
+  assert.equal(removedLog.length, 1);
+  assert.ok(exportedBlob, "expected Blob passed to URL.createObjectURL");
+  const backupText = await exportedBlob.text();
+  const backupObj = JSON.parse(backupText);
+  assert.equal(backupObj.schemaVersion, 1);
+  assert.ok(!backupText.includes("super-secret-token"), "exported backup must redact secrets");
+
+  // 5. UpdateModal: authenticated Update Now triggers POST /webui/update/apply
+  calls.length = 0;
+  W.openUpdateModal({
+    currentVersion: "1.6.1",
+    latestVersion: "1.6.2",
+    updateAvailable: true,
+    releaseUrl: "https://github.com/Codfish789/NetworkHelper-TUI/releases/tag/v1.6.2",
+  });
+  assert.ok(elements.get("btnApplyTuiUpdate"), "expected authenticated Update Now button");
+  await elements.get("btnApplyTuiUpdate").onclick();
+  const applyCall = calls.find((c) => c.method === "POST" && c.url === "/webui/update/apply");
+  assert.ok(applyCall && applyCall.body.target === "tui");
+});
