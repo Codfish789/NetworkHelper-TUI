@@ -107,6 +107,9 @@ func loadWebUIConfigs(g globalOpts, seen map[string]bool) (persisted webui.Confi
 	if seen["allow-lan"] {
 		effective.AllowLAN = g.allowLAN
 	}
+	if seen["webui-trust-proxy"] {
+		effective.TrustProxy = g.webuiTrustProxy
+	}
 	if seen["webui-auth"] {
 		effective.RequireAuth = g.webuiAuth
 	}
@@ -282,8 +285,14 @@ func run(args []string) int {
 	case "test", "probe":
 		return runProbeOrApplyCommand(ctx, cli, false, subArgs, g.asJSON)
 
+	case "preview":
+		return runPreviewCommand(ctx, cli, subArgs, g.asJSON)
+
 	case "apply":
 		return runProbeOrApplyCommand(ctx, cli, true, subArgs, g.asJSON)
+
+	case "config":
+		return runConfigCommand(ctx, cli, subArgs, g.asJSON)
 
 	case "restore":
 		return runRestoreCommand(ctx, cli, subArgs)

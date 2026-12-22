@@ -9,7 +9,7 @@
 ```text
 cmd/nhctl                     CLI & interactive TUI entrypoint (pre/post-subcommand global flags, --json automation)
    ├─ internal/tui            Interactive menu controller (interruptible line reader, live job progress)
-   ├─ internal/webui          Embedded SPA WebUI server + Control API v1 reverse proxy (loopback no-auth default, customizable auth/LAN/TLS)
+   ├─ internal/webui          Embedded SPA WebUI server + Control API v1 reverse proxy (loopback with RequireAuth: true default, customizable auth/LAN/TLS/reverse-proxy)
    ├─ internal/coremgr        Core process launcher & cross-platform OS service manager (systemd / launchd / Windows Task Scheduler XML)
    ├─ internal/client         Standalone Control API v1 wire client & re-discovering provider (Unix socket / Named Pipe / HTTP+SSE)
    ├─ internal/updater        Fail-closed GitHub Releases checker & SHA-256 verified atomic binary self-updater

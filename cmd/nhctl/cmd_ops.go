@@ -10,10 +10,13 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/Codfish789/NetworkHelper-TUI/internal/client"
+	"github.com/Codfish789/NetworkHelper-TUI/internal/coremgr"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/safefs"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/termutil"
 )
@@ -446,8 +449,76 @@ func runLogsCommandInternal(ctx context.Context, cli *client.Client, prov *clien
 			}
 			return 0
 
+		case "download":
+			dfs := flag.NewFlagSet("logs download", flag.ContinueOnError)
+			fileName := dfs.String("file", "", "Optional rotated log file name to download (default: active log file)")
+			var outPath string
+			dfs.StringVar(&outPath, "o", "", "Optional destination file path (writes to stdout if omitted)")
+			dfs.StringVar(&outPath, "out", "", "Alias for -o")
+			if err := dfs.Parse(rest); err != nil {
+				return 2
+			}
+			if dfs.NArg() > 0 {
+				fmt.Fprintf(os.Stderr, "unexpected logs download arguments: %v\n", dfs.Args())
+				return 2
+			}
+			name := strings.TrimSpace(*fileName)
+			raw, err := cli.DownloadLogFile(ctx, name)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "logs download error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
+			}
+			dest := strings.TrimSpace(outPath)
+			if dest == "" {
+				writeRawOrSanitizedStdout(raw)
+				return 0
+			}
+			if info, lerr := os.Lstat(dest); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+				fmt.Fprintf(os.Stderr, "logs download error: refusing to overwrite symlink %s\n", termutil.Sanitize(dest))
+				return 1
+			}
+			absDest, aerr := filepath.Abs(dest)
+			if aerr != nil {
+				fmt.Fprintf(os.Stderr, "logs download error: %s\n", termutil.Sanitize(aerr.Error()))
+				return 1
+			}
+			tmp, terr := os.CreateTemp(filepath.Dir(absDest), ".nh-log-*.tmp")
+			if terr != nil {
+				fmt.Fprintf(os.Stderr, "logs download error: %s\n", termutil.Sanitize(terr.Error()))
+				return 1
+			}
+			tmpPath := tmp.Name()
+			if _, werr := tmp.Write(raw); werr != nil {
+				_ = tmp.Close()
+				_ = os.Remove(tmpPath)
+				fmt.Fprintf(os.Stderr, "logs download error: %s\n", termutil.Sanitize(werr.Error()))
+				return 1
+			}
+			_ = tmp.Chmod(0o600)
+			if cerr := tmp.Close(); cerr != nil {
+				_ = os.Remove(tmpPath)
+				fmt.Fprintf(os.Stderr, "logs download error: %s\n", termutil.Sanitize(cerr.Error()))
+				return 1
+			}
+			if rerr := os.Rename(tmpPath, absDest); rerr != nil {
+				_ = os.Remove(tmpPath)
+				fmt.Fprintf(os.Stderr, "logs download error: %s\n", termutil.Sanitize(rerr.Error()))
+				return 1
+			}
+			if asJSON {
+				printJSON(map[string]any{
+					"downloaded": true,
+					"file":       name,
+					"path":       absDest,
+					"bytes":      len(raw),
+				})
+			} else {
+				fmt.Printf("Downloaded Core log to %s (%d B).\n", termutil.Sanitize(absDest), len(raw))
+			}
+			return 0
+
 		default:
-			fmt.Fprintf(os.Stderr, "unknown logs action: %s (use status|level|file|clear or --level/--min-level/--component/--search/--limit/--fields/--follow)\n", termutil.Sanitize(action))
+			fmt.Fprintf(os.Stderr, "unknown logs action: %s (use status|level|file|clear|download or --level/--min-level/--component/--search/--limit/--fields/--follow)\n", termutil.Sanitize(action))
 			return 2
 		}
 	}
@@ -758,6 +829,322 @@ func runProbeOrApplyCommand(ctx context.Context, cli *client.Client, isApply boo
 		return 1
 	}
 	return 0
+}
+
+func runPreviewCommand(ctx context.Context, cli *client.Client, subArgs []string, asJSON bool) int {
+	pfs := flag.NewFlagSet("preview", flag.ContinueOnError)
+	fresh := pfs.Bool("fresh", false, "Bypass reuse window and run fresh probe measurements")
+	withSpeed := pfs.Bool("speed", false, "Include HTTP download speed measurement")
+	commit := pfs.Bool("commit", false, "Immediately commit the previewed hosts plan")
+	reordered := reorderBoolFlagsFirst(subArgs, map[string]bool{
+		"fresh":  true,
+		"speed":  true,
+		"commit": true,
+	})
+	if err := pfs.Parse(reordered); err != nil {
+		return 2
+	}
+	ruleIDs, rerr := parsePositionalRuleIDs("preview", pfs.Args())
+	if rerr != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", rerr)
+		return 2
+	}
+
+	job, err := cli.StartPreview(ctx, ruleIDs, *fresh, *withSpeed)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "preview error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	final, err := cli.WaitJob(ctx, job.JobID, func(s client.JobSnapshot) {
+		if !asJSON {
+			fmt.Fprintf(os.Stderr, "[%s] %d/%d %s\n", termutil.Sanitize(s.Phase), s.Done, s.Total, termutil.Sanitize(s.Message))
+		}
+	})
+	if err != nil || final.Status != "completed" {
+		fmt.Fprintf(os.Stderr, "preview failed: %s\n", formatJobFailure(final, err))
+		return 1
+	}
+
+	var plan client.ApplyPlan
+	if raw, merr := json.Marshal(final.Report); merr == nil {
+		_ = json.Unmarshal(raw, &plan)
+	}
+
+	if !*commit {
+		if asJSON {
+			if final.Report != nil {
+				printJSON(final.Report)
+			} else {
+				printJSON(plan)
+			}
+			return 0
+		}
+		fmt.Printf("Preview Plan : %s (mode=%s, entries=%d)\n",
+			termutil.Sanitize(plan.PlanID), termutil.Sanitize(plan.Mode), len(plan.Entries))
+		fmt.Printf("Summary      : +%d added, ~%d replaced, -%d removed, =%d unchanged\n",
+			plan.Summary.Added, plan.Summary.Replaced, plan.Summary.Removed, plan.Summary.Unchanged)
+		for _, w := range plan.Warnings {
+			if sw := termutil.Sanitize(w); sw != "" {
+				fmt.Printf("Warning      : %s\n", sw)
+			}
+		}
+		for _, ch := range plan.Changes {
+			switch strings.ToLower(strings.TrimSpace(ch.Action)) {
+			case "add":
+				fmt.Printf("  + %-36s %s\n", termutil.Sanitize(ch.Domain), termutil.Sanitize(ch.NewIP))
+			case "replace", "update":
+				fmt.Printf("  ~ %-36s %s -> %s\n", termutil.Sanitize(ch.Domain), termutil.Sanitize(ch.OldIP), termutil.Sanitize(ch.NewIP))
+			case "remove", "delete":
+				fmt.Printf("  - %-36s %s\n", termutil.Sanitize(ch.Domain), termutil.Sanitize(ch.OldIP))
+			default:
+				fmt.Printf("  = %-36s %s\n", termutil.Sanitize(ch.Domain), termutil.Sanitize(ch.NewIP))
+			}
+		}
+		return 0
+	}
+
+	if strings.TrimSpace(plan.PlanID) == "" {
+		fmt.Fprintln(os.Stderr, "preview commit failed: preview report missing planId")
+		return 1
+	}
+	out, err := cli.CommitPreview(ctx, plan.PlanID)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "preview commit error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	if asJSON {
+		printJSON(out)
+	} else {
+		fmt.Printf("Committed preview plan %s (entries=%d, DNS flush=%s)\n",
+			termutil.Sanitize(plan.PlanID), out.EntryCount, termutil.Sanitize(out.Flush.Status))
+	}
+	return reportApplyOutcomeExitCode("preview commit", out)
+}
+
+var supportedConfigSetKeys = []string{
+	"proxyListen",
+	"proxyHttpListen",
+	"loopbackIP",
+	"preferFamily",
+	"refreshOnStartup",
+	"logMaxFileMB",
+	"logMaxBackups",
+	"proxyResponseHeaderTimeoutSec",
+	"dnsServerEnabled",
+	"dnsServerListen",
+}
+
+func extractSafeCoreConfigValues(snap client.Snapshot) map[string]any {
+	nestedString := func(section, key, fallback string) string {
+		if sec, ok := snap.Config[section].(map[string]any); ok {
+			if v, ok := sec[key].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+		return strings.TrimSpace(fallback)
+	}
+	nestedBool := func(section, key string, fallback bool) bool {
+		if sec, ok := snap.Config[section].(map[string]any); ok {
+			if v, ok := sec[key].(bool); ok {
+				return v
+			}
+		}
+		return fallback
+	}
+	nestedInt := func(section, key string, fallback int) int {
+		if sec, ok := snap.Config[section].(map[string]any); ok {
+			switch v := sec[key].(type) {
+			case float64:
+				return int(v)
+			case int:
+				return v
+			case int64:
+				return int(v)
+			}
+		}
+		return fallback
+	}
+
+	return map[string]any{
+		"proxyListen":                   nestedString("proxy", "listen", snap.Proxy.Listen),
+		"proxyHttpListen":               nestedString("proxy", "httpListen", snap.Proxy.HTTPListen),
+		"loopbackIP":                    nestedString("hosts", "loopbackIP", snap.Hosts.LoopbackIP),
+		"preferFamily":                  nestedString("probe", "preferFamily", "dual"),
+		"refreshOnStartup":              nestedBool("scheduler", "refreshOnStartup", snap.Scheduler.RefreshOnStartup),
+		"logMaxFileMB":                  nestedInt("logging", "maxFileMB", snap.Logging.MaxFileMB),
+		"logMaxBackups":                 nestedInt("logging", "maxBackups", snap.Logging.MaxBackups),
+		"proxyResponseHeaderTimeoutSec": nestedInt("proxy", "responseHeaderTimeoutSec", 0),
+		"dnsServerEnabled":              nestedBool("dnsServer", "enabled", snap.DNSServer.Enabled),
+		"dnsServerListen":               nestedString("dnsServer", "listen", snap.DNSServer.Listen),
+	}
+}
+
+func buildConfigSetPatch(rawKey, rawVal string) (canonicalKey string, parsedVal any, patchFields map[string]any, err error) {
+	keyLow := strings.ToLower(strings.TrimSpace(rawKey))
+	val := strings.TrimSpace(rawVal)
+	switch keyLow {
+	case "proxylisten":
+		if verr := coremgr.ValidateLoopbackListen(val); verr != nil {
+			return "", nil, nil, fmt.Errorf("invalid proxyListen %q: must be a valid loopback host:port (127.0.0.1, ::1, or localhost)", rawVal)
+		}
+		return "proxyListen", val, map[string]any{"proxyListen": val}, nil
+
+	case "proxyhttplisten":
+		switch strings.ToLower(val) {
+		case "off", "none", "no", "disable", "disabled", "-":
+			return "proxyHttpListen", "off", map[string]any{"proxyHttpListen": "off"}, nil
+		}
+		if verr := coremgr.ValidateLoopbackListen(val); verr != nil {
+			return "", nil, nil, fmt.Errorf("invalid proxyHttpListen %q: use off or a valid loopback host:port (127.0.0.1, ::1, or localhost)", rawVal)
+		}
+		return "proxyHttpListen", val, map[string]any{"proxyHttpListen": val}, nil
+
+	case "loopbackip":
+		addr, perr := netip.ParseAddr(val)
+		if perr != nil || !addr.IsLoopback() {
+			return "", nil, nil, fmt.Errorf("invalid loopbackIP %q: must be a loopback IP (e.g. 127.0.0.1 or ::1)", rawVal)
+		}
+		norm := addr.String()
+		return "loopbackIP", norm, map[string]any{"loopbackIP": norm}, nil
+
+	case "preferfamily":
+		fam := strings.ToLower(val)
+		switch fam {
+		case "dual", "ipv4", "ipv6", "ipv4_only", "ipv6_only":
+		default:
+			return "", nil, nil, fmt.Errorf("invalid preferFamily %q (use dual|ipv4|ipv6|ipv4_only|ipv6_only)", rawVal)
+		}
+		return "preferFamily", fam, map[string]any{"preferFamily": fam}, nil
+
+	case "refreshonstartup":
+		b, berr := parseBoolStrict("refreshOnStartup", val)
+		if berr != nil {
+			return "", nil, nil, berr
+		}
+		return "refreshOnStartup", b, map[string]any{"refreshOnStartup": b}, nil
+
+	case "logmaxfilemb":
+		n, perr := strconv.Atoi(val)
+		if perr != nil || n < 0 || n > 100 {
+			return "", nil, nil, fmt.Errorf("invalid logMaxFileMB %q (use 0 for default or 1-100)", rawVal)
+		}
+		return "logMaxFileMB", n, map[string]any{"logMaxFileMB": n}, nil
+
+	case "logmaxbackups":
+		n, perr := strconv.Atoi(val)
+		if perr != nil || n < 0 || n > 20 {
+			return "", nil, nil, fmt.Errorf("invalid logMaxBackups %q (use 0 for default or 1-20)", rawVal)
+		}
+		return "logMaxBackups", n, map[string]any{"logMaxBackups": n}, nil
+
+	case "proxyresponseheadertimeoutsec":
+		n, perr := strconv.Atoi(val)
+		if perr != nil || n < 0 || n > 3600 {
+			return "", nil, nil, fmt.Errorf("invalid proxyResponseHeaderTimeoutSec %q (use 0-3600)", rawVal)
+		}
+		return "proxyResponseHeaderTimeoutSec", n, map[string]any{"proxyResponseHeaderTimeoutSec": n}, nil
+
+	case "dnsserverenabled":
+		b, berr := parseBoolStrict("dnsServerEnabled", val)
+		if berr != nil {
+			return "", nil, nil, berr
+		}
+		return "dnsServerEnabled", b, map[string]any{"dnsServer": map[string]any{"enabled": b}}, nil
+
+	case "dnsserverlisten":
+		if verr := coremgr.ValidateLoopbackListen(val); verr != nil {
+			return "", nil, nil, fmt.Errorf("invalid dnsServerListen %q: must be a valid loopback host:port (127.0.0.1, ::1, or localhost)", rawVal)
+		}
+		return "dnsServerListen", val, map[string]any{"dnsServer": map[string]any{"listen": val}}, nil
+
+	default:
+		return "", nil, nil, fmt.Errorf("unsupported config key %q (supported: %s)", rawKey, strings.Join(supportedConfigSetKeys, ", "))
+	}
+}
+
+func runConfigCommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
+	action := "show"
+	var rest []string
+	if len(args) > 0 {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+		rest = args[1:]
+	}
+	switch action {
+	case "show", "get":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected config show arguments: %v\n", rest)
+			return 2
+		}
+		snap, err := cli.Snapshot(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "config show error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		vals := extractSafeCoreConfigValues(snap)
+		if asJSON {
+			out := map[string]any{
+				"configVersion": snap.ConfigVersion,
+				"config":        snap.Config,
+			}
+			for _, k := range supportedConfigSetKeys {
+				out[k] = vals[k]
+			}
+			printJSON(out)
+			return 0
+		}
+		fmt.Printf("Config Version : %d\n", snap.ConfigVersion)
+		for _, k := range supportedConfigSetKeys {
+			fmt.Printf("  %-30s = %v\n", k, termutil.Sanitize(fmt.Sprintf("%v", vals[k])))
+		}
+		return 0
+
+	case "set":
+		if len(rest) != 2 {
+			fmt.Fprintf(os.Stderr, "usage: nhctl config set <key> <value>\n  keys: %s\n", strings.Join(supportedConfigSetKeys, ", "))
+			return 2
+		}
+		canonKey, parsedVal, fields, berr := buildConfigSetPatch(rest[0], rest[1])
+		if berr != nil {
+			fmt.Fprintf(os.Stderr, "config set error: %s\n", termutil.Sanitize(berr.Error()))
+			return 2
+		}
+		snap, err := cli.Snapshot(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "config set error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		patch := map[string]any{"expectedVersion": snap.ConfigVersion}
+		for k, v := range fields {
+			patch[k] = v
+		}
+		if _, err := cli.PatchConfig(ctx, patch); err != nil {
+			fmt.Fprintf(os.Stderr, "config set save error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		updated, uerr := cli.Snapshot(ctx)
+		if asJSON {
+			out := map[string]any{
+				"key":   canonKey,
+				"value": parsedVal,
+			}
+			if uerr == nil {
+				out["configVersion"] = updated.ConfigVersion
+				out["value"] = extractSafeCoreConfigValues(updated)[canonKey]
+			}
+			printJSON(out)
+			return 0
+		}
+		displayVal := parsedVal
+		if uerr == nil {
+			displayVal = extractSafeCoreConfigValues(updated)[canonKey]
+		}
+		fmt.Printf("Updated config %s = %v\n", canonKey, termutil.Sanitize(fmt.Sprintf("%v", displayVal)))
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown config action: %s (use show|set)\n", termutil.Sanitize(action))
+		return 2
+	}
 }
 
 func runRestoreCommand(ctx context.Context, cli *client.Client, subArgs []string) int {

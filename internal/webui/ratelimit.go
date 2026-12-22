@@ -54,6 +54,34 @@ func newAuthRateLimiter() *authRateLimiter {
 	}
 }
 
+func isLoopbackRemoteAddr(remoteAddr string) bool {
+	host := strings.TrimSpace(remoteAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if zone := strings.IndexByte(host, '%'); zone >= 0 {
+		host = host[:zone]
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+func parseForwardedIP(raw string) net.IP {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		s = h
+	}
+	s = strings.Trim(s, "[]")
+	if zone := strings.IndexByte(s, '%'); zone >= 0 {
+		s = s[:zone]
+	}
+	return net.ParseIP(s)
+}
+
 func authRateLimitKey(remoteAddr string) (key string, isLoopbackIP bool) {
 	host := strings.TrimSpace(remoteAddr)
 	if h, _, err := net.SplitHostPort(host); err == nil {
@@ -79,6 +107,30 @@ func authRateLimitKey(remoteAddr string) (key string, isLoopbackIP bool) {
 	// Normalize external IPv6 clients to their /64 prefix to resist interface-ID rotation bypasses.
 	prefix := ip.Mask(net.CIDRMask(64, 128))
 	return prefix.String() + "/64", false
+}
+
+// clientKey resolves the rate-limit bucket key for r.
+// X-Forwarded-For is honored ONLY when trustProxy is true AND the immediate TCP peer r.RemoteAddr
+// is loopback (e.g. a local Nginx/Caddy/Synology/Tailscale reverse proxy). In that case the
+// rightmost non-loopback IP in X-Forwarded-For is used so remote clients do not collapse into
+// a single "loopback" bucket while resisting client-spoofed leading XFF entries.
+func (l *authRateLimiter) clientKey(r *http.Request, trustProxy bool) (key string, isLoopbackIP bool) {
+	if r == nil {
+		return "unknown", false
+	}
+	if !trustProxy || !isLoopbackRemoteAddr(r.RemoteAddr) {
+		return authRateLimitKey(r.RemoteAddr)
+	}
+	vals := r.Header.Values("X-Forwarded-For")
+	for i := len(vals) - 1; i >= 0; i-- {
+		parts := strings.Split(vals[i], ",")
+		for j := len(parts) - 1; j >= 0; j-- {
+			if ip := parseForwardedIP(parts[j]); ip != nil && !ip.IsLoopback() {
+				return authRateLimitKey(ip.String())
+			}
+		}
+	}
+	return authRateLimitKey(r.RemoteAddr)
 }
 
 func (l *authRateLimiter) isBlocked(key string, isLoopbackIP bool, now time.Time) (time.Duration, bool) {

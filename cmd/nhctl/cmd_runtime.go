@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -109,6 +110,7 @@ func runWebUICommand(
 	srv := webui.NewServer(webui.Options{
 		Listen:              effectiveCfg.Listen,
 		AllowLAN:            effectiveCfg.AllowLAN,
+		TrustProxy:          effectiveCfg.TrustProxy,
 		RequireAuth:         effectiveCfg.RequireAuth,
 		Token:               effectiveCfg.Token,
 		TLSCertFile:         effectiveCfg.TLSCertFile,
@@ -142,6 +144,9 @@ func runWebUICommand(
 	fmt.Printf("  Launch URL : %s\n", termutil.Sanitize(launchURL))
 	fmt.Printf("  Bind Policy: %s\n", bindDesc)
 	fmt.Printf("  Auth Mode  : %s\n", authDesc)
+	if effectiveCfg.TrustProxy {
+		fmt.Printf("  Proxy Trust: enabled (loopback peer only)\n")
+	}
 	if webCfgPath != "" {
 		fmt.Printf("  Config File: %s\n", termutil.Sanitize(webCfgPath))
 	}
@@ -1436,6 +1441,80 @@ func runServiceCommand(ctx context.Context, g globalOpts, seen map[string]bool, 
 	return 0
 }
 
+func prepareWebUIServiceInstallOptions(g globalOpts, seen map[string]bool, rest []string) (coremgr.WebUIServiceOptions, int, error) {
+	fs := flag.NewFlagSet("webui service install", flag.ContinueOnError)
+	listenFlag := fs.String("listen", "", "Optional explicit listen address override for WebUI service (omit to use webui.json)")
+	if err := fs.Parse(rest); err != nil {
+		return coremgr.WebUIServiceOptions{}, 2, err
+	}
+	if fs.NArg() > 0 {
+		return coremgr.WebUIServiceOptions{}, 2, fmt.Errorf("unexpected webui service install arguments: %v", fs.Args())
+	}
+	if seen["webui-auth"] && !g.webuiAuth {
+		return coremgr.WebUIServiceOptions{}, 2, errors.New("--webui-auth=false is not allowed for webui service install; keep token authentication enabled")
+	}
+
+	listen := strings.TrimSpace(*listenFlag)
+	if listen == "" && seen["webui-listen"] {
+		listen = strings.TrimSpace(g.webuiListen)
+	}
+	allowLAN := seen["allow-lan"] && g.allowLAN
+	trustProxy := seen["webui-trust-proxy"] && g.webuiTrustProxy
+	tokenFile := ""
+	if seen["webui-token-file"] {
+		tokenFile = strings.TrimSpace(g.webuiTokenFile)
+	}
+
+	if listen != "" {
+		if err := coremgr.ValidateWebUIServiceListen(listen, allowLAN); err != nil {
+			return coremgr.WebUIServiceOptions{}, 2, err
+		}
+	}
+
+	svcDataDir := ""
+	targetDataDir := coremgr.DefaultSystemDataDir()
+	if seen["data-dir"] {
+		svcDataDir = strings.TrimSpace(g.dataDir)
+		if svcDataDir != "" {
+			targetDataDir = svcDataDir
+		}
+	}
+	cfg, err := webui.LoadConfig(filepath.Join(targetDataDir, "webui.json"))
+	if err != nil {
+		return coremgr.WebUIServiceOptions{}, 2, fmt.Errorf("webui service config check failed: %w", err)
+	}
+	if listen != "" {
+		cfg.Listen = listen
+	}
+	if allowLAN {
+		cfg.AllowLAN = true
+	}
+	if trustProxy {
+		cfg.TrustProxy = true
+	}
+	if tokenFile != "" {
+		if !cfg.RequireAuth {
+			return coremgr.WebUIServiceOptions{}, 2, errors.New("--webui-token-file requires requireAuth=true in webui.json")
+		}
+		tok, terr := readSecretFromFileOrEnv(tokenFile, "")
+		if terr != nil {
+			return coremgr.WebUIServiceOptions{}, 2, terr
+		}
+		cfg.Token = tok
+	}
+	if err := webui.ValidateConfig(cfg); err != nil {
+		return coremgr.WebUIServiceOptions{}, 2, fmt.Errorf("webui service config check failed: %w", err)
+	}
+
+	return coremgr.WebUIServiceOptions{
+		Listen:     listen,
+		DataDir:    svcDataDir,
+		AllowLAN:   allowLAN,
+		TrustProxy: trustProxy,
+		TokenFile:  tokenFile,
+	}, 0, nil
+}
+
 func runWebUIServiceCommand(ctx context.Context, g globalOpts, seen map[string]bool, subArgs []string) int {
 	action := "status"
 	var rest []string
@@ -1454,30 +1533,12 @@ func runWebUIServiceCommand(ctx context.Context, g globalOpts, seen map[string]b
 		printJSON(coremgr.StatusWebUIService(ctx))
 		return 0
 	case "install":
-		fs := flag.NewFlagSet("webui service install", flag.ContinueOnError)
-		listenFlag := fs.String("listen", "", "Loopback listen address for WebUI service (default 127.0.0.1:35567)")
-		if err := fs.Parse(rest); err != nil {
-			return 2
+		opts, code, err := prepareWebUIServiceInstallOptions(g, seen, rest)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "webui service install error: %s\n", termutil.Sanitize(err.Error()))
+			return code
 		}
-		if fs.NArg() > 0 {
-			fmt.Fprintf(os.Stderr, "unexpected webui service install arguments: %v\n", fs.Args())
-			return 2
-		}
-		listen := strings.TrimSpace(*listenFlag)
-		if listen == "" && seen["webui-listen"] {
-			listen = strings.TrimSpace(g.webuiListen)
-		}
-		if listen == "" {
-			listen = webui.DefaultListen
-		}
-		svcDataDir := ""
-		if seen["data-dir"] {
-			svcDataDir = g.dataDir
-		}
-		st, err := coremgr.InstallWebUIService(ctx, coremgr.WebUIServiceOptions{
-			Listen:  listen,
-			DataDir: svcDataDir,
-		})
+		st, err := coremgr.InstallWebUIService(ctx, opts)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "webui service install error: %s\n", termutil.Sanitize(err.Error()))
 			return 1

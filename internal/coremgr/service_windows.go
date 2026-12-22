@@ -264,18 +264,21 @@ func queryWindowsTaskState(ctx context.Context) (string, bool) {
 }
 
 // BuildWebUIWindowsTaskXML generates a hardened Windows Task Scheduler 1.2 XML definition for `nhctl webui`.
+// When opts.Listen is empty, `--webui-listen` is omitted so webui.json governs listen/allowLan settings.
 func BuildWebUIWindowsTaskXML(opts WebUIServiceOptions) (string, error) {
 	listen := strings.TrimSpace(opts.Listen)
-	if listen == "" {
-		listen = DefaultWebUIListen
-	}
-	if err := ValidateLoopbackListen(listen); err != nil {
-		return "", err
+	dataDir := strings.TrimSpace(opts.DataDir)
+	tokenFile := strings.TrimSpace(opts.TokenFile)
+	if listen != "" {
+		if err := ValidateWebUIServiceListen(listen, opts.AllowLAN); err != nil {
+			return "", err
+		}
 	}
 	for _, pair := range [][2]string{
 		{"nhctlBinary", opts.NhctlBinary},
 		{"listen", listen},
-		{"dataDir", opts.DataDir},
+		{"dataDir", dataDir},
+		{"tokenFile", tokenFile},
 	} {
 		if pair[1] == "" {
 			continue
@@ -284,11 +287,24 @@ func BuildWebUIWindowsTaskXML(opts WebUIServiceOptions) (string, error) {
 			return "", err
 		}
 	}
-	args := fmt.Sprintf(`--webui-listen "%s"`, listen)
-	if strings.TrimSpace(opts.DataDir) != "" {
-		args += fmt.Sprintf(` --data-dir "%s"`, opts.DataDir)
+	var argParts []string
+	if listen != "" {
+		argParts = append(argParts, fmt.Sprintf(`--webui-listen "%s"`, listen))
 	}
-	args += " webui"
+	if opts.AllowLAN {
+		argParts = append(argParts, "--allow-lan")
+	}
+	if opts.TrustProxy {
+		argParts = append(argParts, "--webui-trust-proxy")
+	}
+	if tokenFile != "" {
+		argParts = append(argParts, fmt.Sprintf(`--webui-token-file "%s"`, tokenFile))
+	}
+	if dataDir != "" {
+		argParts = append(argParts, fmt.Sprintf(`--data-dir "%s"`, dataDir))
+	}
+	argParts = append(argParts, "webui")
+	args := strings.Join(argParts, " ")
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>

@@ -146,11 +146,15 @@ type ProxyConfig struct {
 	Listen                   string   `yaml:"listen" json:"listen"`
 	HTTPListen               string   `yaml:"httpListen" json:"httpListen"`
 	SNIMode                  string   `yaml:"sniMode" json:"sniMode"` // auto | real | random | empty | fragment
+	CADir                    string   `yaml:"caDir,omitempty" json:"caDir,omitempty"`
+	NSSUser                  string   `yaml:"nssUser,omitempty" json:"nssUser,omitempty"`
+	NSSDataHome              string   `yaml:"nssDataHome,omitempty" json:"nssDataHome,omitempty"`
 	AllowedDomains           []string `yaml:"allowedDomains,omitempty" json:"allowedDomains,omitempty"`
 	AllowAll                 bool     `yaml:"allowAll" json:"allowAll"`
 	IdleTimeoutSec           int      `yaml:"idleTimeoutSec" json:"idleTimeoutSec"`
 	MaxConnections           int      `yaml:"maxConnections" json:"maxConnections"`
 	ResponseHeaderTimeoutSec int      `yaml:"responseHeaderTimeoutSec" json:"responseHeaderTimeoutSec"`
+	InsecureUpstream         bool     `yaml:"insecureUpstream" json:"insecureUpstream"`
 }
 
 type ProbeConfig struct {
@@ -564,6 +568,7 @@ func (o ApplyOutcome) OutcomeDetails() []string {
 }
 
 type HealthCheckItem struct {
+	RuleID       string  `json:"ruleId,omitempty"`
 	Domain       string  `json:"domain"`
 	IP           string  `json:"ip"`
 	Port         int     `json:"port"`

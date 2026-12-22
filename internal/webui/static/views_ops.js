@@ -2214,6 +2214,7 @@
     const wDraft = state.webuiFormDraft || {
       listen: webuiCfg.listen || "127.0.0.1:35567",
       allowLan: Boolean(webuiCfg.allowLan),
+      trustProxy: Boolean(webuiCfg.trustProxy),
       requireAuth: Boolean(webuiCfg.requireAuth),
       clearToken: false,
       tlsCertFile: webuiCfg.tlsCertFile || "",
@@ -2343,10 +2344,14 @@
                 </label>
               </div>
 
-              <div class="nh-flex-row" style="gap:18px;font-size:12px;color:var(--text-secondary);padding-top:4px">
+              <div class="nh-flex-row" style="gap:18px;font-size:12px;color:var(--text-secondary);padding-top:4px;flex-wrap:wrap">
                 <div class="nh-flex-row" style="gap:6px">
                   <span>${esc(t("settings.webuiAllowLan"))}</span>
                   <button type="button" role="switch" id="wAllowLan" class="nh-switch" aria-checked="${wDraft.allowLan ? "true" : "false"}" aria-label="${esc(t("settings.webuiAllowLan"))}" ${lockedAttr}><span class="nh-switch-thumb"></span></button>
+                </div>
+                <div class="nh-flex-row" style="gap:6px">
+                  <span>${esc(t("settings.webuiTrustProxy"))}</span>
+                  <button type="button" role="switch" id="wTrustProxy" class="nh-switch" aria-checked="${wDraft.trustProxy ? "true" : "false"}" aria-label="${esc(t("settings.webuiTrustProxy"))}" ${lockedAttr}><span class="nh-switch-thumb"></span></button>
                 </div>
                 <div class="nh-flex-row" style="gap:6px">
                   <span>${esc(t("settings.webuiRequireAuth"))}</span>
@@ -2579,6 +2584,7 @@
         tlsCertFile: $("wTlsCert")?.value ?? "",
         tlsKeyFile: $("wTlsKey")?.value ?? "",
         allowLan: readSwitchChecked("wAllowLan"),
+        trustProxy: readSwitchChecked("wTrustProxy"),
         requireAuth: readSwitchChecked("wRequireAuth"),
         clearToken: readSwitchChecked("wClearToken"),
       };
@@ -2596,6 +2602,13 @@
         const next = !readSwitchChecked("wAllowLan");
         writeSwitchChecked("wAllowLan", next);
         if (next) writeSwitchChecked("wRequireAuth", true);
+        syncWebuiDraft();
+      };
+    }
+    if ($("wTrustProxy")) {
+      $("wTrustProxy").onclick = () => {
+        if ($("wTrustProxy").disabled) return;
+        writeSwitchChecked("wTrustProxy", !readSwitchChecked("wTrustProxy"));
         syncWebuiDraft();
       };
     }
@@ -2625,6 +2638,7 @@
           }
           if (!unauthLocked) {
             payload.allowLan = readSwitchChecked("wAllowLan");
+            payload.trustProxy = readSwitchChecked("wTrustProxy");
             payload.clearToken = readSwitchChecked("wClearToken");
             payload.tlsCertFile = ($("wTlsCert")?.value || "").trim();
             payload.tlsKeyFile = ($("wTlsKey")?.value || "").trim();

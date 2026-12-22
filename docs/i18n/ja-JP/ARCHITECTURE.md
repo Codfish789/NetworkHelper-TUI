@@ -9,7 +9,7 @@
 ```text
 cmd/nhctl                     CLI および対話型 TUI エントリポイント（サブコマンド前後グローバルフラグ、--json 自動化）
    ├─ internal/tui            対話型メニューコントローラー（中断可能な行リーダー、リアルタイムジョブ進捗）
-   ├─ internal/webui          埋め込み SPA WebUI サーバー＋Control API v1 リバースプロキシ（既定ループバック無認証、認証/LAN/TLS カスタマイズ対応）
+   ├─ internal/webui          埋め込み SPA WebUI サーバー＋Control API v1 リバースプロキシ（既定ループバック・RequireAuth: true トークン認証、認証/LAN/TLS/リバースプロキシ対応）
    ├─ internal/coremgr        Core プロセスランチャーおよびクロスプラットフォーム OS サービスマネージャー（systemd / launchd / Windows タスクスケジューラ XML）
    ├─ internal/client         独立型 Control API v1 ワイヤクライアントおよび再検出プロバイダー（Unix ソケット / 名前付きパイプ / HTTP+SSE）
    ├─ internal/updater        フェイルクローズ方式の GitHub Releases チェッカーおよび SHA-256 検証付きアトミックバイナリセルフアップデーター

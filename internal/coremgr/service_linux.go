@@ -173,7 +173,7 @@ func platformInstallWebUIService(ctx context.Context, opts WebUIServiceOptions) 
 	if err := verifyAndHardenServiceDataDir(opts.DataDir); err != nil {
 		return err
 	}
-	unit, err := BuildWebUISystemdUnit(opts.NhctlBinary, opts.Listen, opts.DataDir)
+	unit, err := BuildWebUISystemdUnitWithOptions(opts)
 	if err != nil {
 		return err
 	}

@@ -25,6 +25,7 @@ type globalOpts struct {
 	asJSON               bool
 	webuiListen          string
 	allowLAN             bool
+	webuiTrustProxy      bool
 	webuiAuth            bool
 	webuiTokenFile       string
 	webuiTLSCert         string
@@ -34,6 +35,7 @@ type globalOpts struct {
 var globalBoolFlags = map[string]bool{
 	"json":                    true,
 	"allow-lan":               true,
+	"webui-trust-proxy":       true,
 	"webui-auth":              true,
 	"allow-insecure-core-url": true,
 }
@@ -116,6 +118,11 @@ var subcommandValueFlagsByScope = map[[2]string]map[string]bool{
 		"component": true,
 		"search":    true,
 		"limit":     true,
+	},
+	{"logs", "download"}: {
+		"file": true,
+		"o":    true,
+		"out":  true,
 	},
 	{"resolvers", ""}: {
 		"domain": true,
@@ -379,6 +386,7 @@ func parseCLIArgs(args []string) (parsedCLI, error) {
 	fs.BoolVar(&out.g.asJSON, "json", false, "Emit machine-readable JSON output")
 	fs.StringVar(&out.g.webuiListen, "webui-listen", webui.DefaultListen, "Built-in WebUI listen address")
 	fs.BoolVar(&out.g.allowLAN, "allow-lan", false, "Allow binding WebUI to non-loopback addresses (default false; requires --webui-auth)")
+	fs.BoolVar(&out.g.webuiTrustProxy, "webui-trust-proxy", false, "Trust X-Forwarded-Proto and X-Forwarded-For strictly from loopback reverse proxies (default false)")
 	fs.BoolVar(&out.g.webuiAuth, "webui-auth", true, "Require Bearer token authentication for WebUI (default true)")
 	fs.StringVar(&out.g.webuiTokenFile, "webui-token-file", "", "Read custom static WebUI token from file (or set NETWORKHELPER_WEBUI_TOKEN)")
 	fs.StringVar(&out.g.webuiTLSCert, "webui-tls-cert", "", "Optional TLS certificate PEM file for WebUI HTTPS")

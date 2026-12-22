@@ -422,6 +422,55 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 		}
 		return 0
 
+	case "toggle":
+		if len(rest) < 1 || len(rest) > 2 {
+			fmt.Fprintln(os.Stderr, "usage: nhctl sub toggle <id> [on|off]")
+			return 2
+		}
+		id := strings.TrimSpace(rest[0])
+		if id == "" {
+			fmt.Fprintln(os.Stderr, "usage: nhctl sub toggle <id> [on|off]")
+			return 2
+		}
+		var desired bool
+		if len(rest) == 2 {
+			v, perr := parseBoolStrict("sub toggle", rest[1])
+			if perr != nil {
+				fmt.Fprintf(os.Stderr, "%v (use on|off)\n", perr)
+				return 2
+			}
+			desired = v
+		} else {
+			cur, lerr := cli.ListSubscriptions(ctx)
+			if lerr != nil {
+				fmt.Fprintf(os.Stderr, "sub toggle error: %s\n", termutil.Sanitize(lerr.Error()))
+				return 1
+			}
+			found := false
+			for _, s := range cur.Subscriptions {
+				if s.ID == id {
+					desired = !s.Enabled
+					found = true
+					break
+				}
+			}
+			if !found {
+				fmt.Fprintf(os.Stderr, "sub toggle error: subscription %q not found\n", termutil.Sanitize(id))
+				return 1
+			}
+		}
+		res, err := cli.PatchSubscription(ctx, id, client.SubscriptionPatch{Enabled: &desired})
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sub toggle error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(res)
+		} else {
+			fmt.Printf("Subscription %s -> enabled=%v\n", termutil.Sanitize(id), desired)
+		}
+		return 0
+
 	case "sync":
 		fs := flag.NewFlagSet("sub sync", flag.ContinueOnError)
 		force := fs.Bool("force", false, "Force re-pull ignoring ETag/hash")
@@ -479,7 +528,7 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 		return 0
 
 	default:
-		fmt.Fprintf(os.Stderr, "unknown sub action: %s (use list|add|preview|rm|sync|sync-all)\n", termutil.Sanitize(action))
+		fmt.Fprintf(os.Stderr, "unknown sub action: %s (use list|add|toggle|preview|rm|sync|sync-all)\n", termutil.Sanitize(action))
 		return 2
 	}
 }

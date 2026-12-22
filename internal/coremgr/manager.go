@@ -34,10 +34,15 @@ type ServiceStatus struct {
 const DefaultWebUIListen = "127.0.0.1:35567"
 
 // WebUIServiceOptions specifies how to register `nhctl webui` as an OS background service.
+// When Listen is empty, the generated service descriptor omits `--webui-listen` so
+// webui.json controls listen address, allowLan, trustProxy, TLS, and auth cleanly.
 type WebUIServiceOptions struct {
 	NhctlBinary string
 	Listen      string
 	DataDir     string
+	AllowLAN    bool
+	TrustProxy  bool
+	TokenFile   string
 }
 
 // LaunchOptions specifies how to launch or register NetworkHelper-Core.
@@ -448,17 +453,53 @@ func ValidateLoopbackListen(addr string) error {
 	return fmt.Errorf("webui service listen address %q must bind to loopback (127.0.0.1, ::1, or localhost)", addr)
 }
 
+// ValidateWebUIServiceListen verifies that addr is a valid host:port for the embedded WebUI service.
+// Ports 80 and 443 are refused (reserved for NetworkHelper-Core local proxy).
+// Non-loopback hosts are rejected unless allowLAN is true.
+func ValidateWebUIServiceListen(addr string, allowLAN bool) error {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return fmt.Errorf("invalid listen address %q: %w", addr, err)
+	}
+	if portStr == "" {
+		return fmt.Errorf("invalid listen address %q: missing port", addr)
+	}
+	var port int
+	if _, err := fmt.Sscanf(portStr, "%d", &port); err != nil || port < 1 || port > 65535 || fmt.Sprintf("%d", port) != portStr {
+		return fmt.Errorf("invalid listen port %q in %q", portStr, addr)
+	}
+	if port == 80 || port == 443 {
+		return fmt.Errorf("webui service refuses port %d (reserved for NetworkHelper-Core local proxy)", port)
+	}
+	h := strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.EqualFold(h, "localhost") {
+		return nil
+	}
+	if ip := net.ParseIP(h); ip != nil && ip.IsLoopback() {
+		return nil
+	}
+	if !allowLAN {
+		return fmt.Errorf("webui service listen address %q must bind to loopback (127.0.0.1, ::1, or localhost) unless --allow-lan is enabled", addr)
+	}
+	if h == "" || net.ParseIP(h) != nil {
+		return nil
+	}
+	return fmt.Errorf("invalid webui service listen host %q in %q (use an IP literal, wildcard, or localhost)", host, addr)
+}
+
 // StatusWebUIService queries the OS service manager state for the embedded WebUI service.
 func StatusWebUIService(ctx context.Context) ServiceStatus {
 	return platformWebUIServiceStatus(ctx)
 }
 
-// InstallWebUIService registers and starts `nhctl webui` as an OS background service bound to loopback.
+// InstallWebUIService registers and starts `nhctl webui` as an OS background service.
+// When opts.Listen is empty, `--webui-listen` is omitted so webui.json governs bind settings.
 func InstallWebUIService(ctx context.Context, opts WebUIServiceOptions) (ServiceStatus, error) {
 	if runtime.GOOS == "windows" {
 		for _, pair := range [][2]string{
 			{"nhctlBinary", opts.NhctlBinary},
 			{"dataDir", opts.DataDir},
+			{"tokenFile", opts.TokenFile},
 		} {
 			trimmed := strings.TrimSpace(pair[1])
 			if strings.HasPrefix(trimmed, `\\`) || strings.HasPrefix(trimmed, "//") {
@@ -484,13 +525,22 @@ func InstallWebUIService(ctx context.Context, opts WebUIServiceOptions) (Service
 	opts.NhctlBinary = bin
 
 	listen := strings.TrimSpace(opts.Listen)
-	if listen == "" {
-		listen = DefaultWebUIListen
-	}
-	if err := ValidateLoopbackListen(listen); err != nil {
-		return StatusWebUIService(ctx), err
+	if listen != "" {
+		if err := ValidateWebUIServiceListen(listen, opts.AllowLAN); err != nil {
+			return StatusWebUIService(ctx), err
+		}
 	}
 	opts.Listen = listen
+
+	tokenFile := strings.TrimSpace(opts.TokenFile)
+	if tokenFile != "" {
+		resolvedToken, err := resolveRegularNonSymlink(tokenFile)
+		if err != nil {
+			return StatusWebUIService(ctx), fmt.Errorf("webui token file invalid: %w", err)
+		}
+		tokenFile = resolvedToken
+	}
+	opts.TokenFile = tokenFile
 
 	dataDir := strings.TrimSpace(opts.DataDir)
 	if dataDir == "" {
@@ -506,6 +556,7 @@ func InstallWebUIService(ctx context.Context, opts WebUIServiceOptions) (Service
 		{"nhctlBinary", opts.NhctlBinary},
 		{"listen", opts.Listen},
 		{"dataDir", opts.DataDir},
+		{"tokenFile", opts.TokenFile},
 	} {
 		if err := ValidateServiceArg(pair[0], pair[1]); err != nil {
 			return StatusWebUIService(ctx), err
@@ -628,21 +679,45 @@ func BuildLaunchdPlist(coreBin, dataDir, listen, ipc string) (string, error) {
 
 // BuildWebUISystemdUnit renders a hardened systemd unit file for `nhctl webui`.
 func BuildWebUISystemdUnit(nhctlBin, listen, dataDir string) (string, error) {
+	return BuildWebUISystemdUnitWithOptions(WebUIServiceOptions{
+		NhctlBinary: nhctlBin,
+		Listen:      listen,
+		DataDir:     dataDir,
+	})
+}
+
+// BuildWebUISystemdUnitWithOptions renders a hardened systemd unit file for `nhctl webui`.
+// When opts.Listen is empty, `--webui-listen` is omitted so webui.json governs listen/allowLan settings.
+func BuildWebUISystemdUnitWithOptions(opts WebUIServiceOptions) (string, error) {
+	listen := strings.TrimSpace(opts.Listen)
+	dataDir := strings.TrimSpace(opts.DataDir)
+	tokenFile := strings.TrimSpace(opts.TokenFile)
 	for _, pair := range [][2]string{
-		{"nhctlBin", nhctlBin}, {"listen", listen}, {"dataDir", dataDir},
+		{"nhctlBin", opts.NhctlBinary}, {"listen", listen}, {"dataDir", dataDir}, {"tokenFile", tokenFile},
 	} {
 		if err := ValidateServiceArg(pair[0], pair[1]); err != nil {
 			return "", err
 		}
 	}
-	if strings.TrimSpace(listen) == "" {
-		listen = DefaultWebUIListen
+	if listen != "" {
+		if err := ValidateWebUIServiceListen(listen, opts.AllowLAN); err != nil {
+			return "", err
+		}
 	}
-	if err := ValidateLoopbackListen(listen); err != nil {
-		return "", err
+	args := escapeSystemdArg(opts.NhctlBinary)
+	if listen != "" {
+		args += fmt.Sprintf(" --webui-listen %s", escapeSystemdArg(listen))
 	}
-	args := fmt.Sprintf("%s --webui-listen %s", escapeSystemdArg(nhctlBin), escapeSystemdArg(listen))
-	if strings.TrimSpace(dataDir) != "" {
+	if opts.AllowLAN {
+		args += " --allow-lan"
+	}
+	if opts.TrustProxy {
+		args += " --webui-trust-proxy"
+	}
+	if tokenFile != "" {
+		args += fmt.Sprintf(" --webui-token-file %s", escapeSystemdArg(tokenFile))
+	}
+	if dataDir != "" {
 		args += fmt.Sprintf(" --data-dir %s", escapeSystemdArg(dataDir))
 	}
 	args += " webui"
@@ -667,25 +742,49 @@ WantedBy=multi-user.target
 
 // BuildWebUILaunchdPlist renders an XML-escaped macOS launchd LaunchDaemon plist for `nhctl webui`.
 func BuildWebUILaunchdPlist(nhctlBin, listen, dataDir string) (string, error) {
+	return BuildWebUILaunchdPlistWithOptions(WebUIServiceOptions{
+		NhctlBinary: nhctlBin,
+		Listen:      listen,
+		DataDir:     dataDir,
+	})
+}
+
+// BuildWebUILaunchdPlistWithOptions renders an XML-escaped macOS launchd LaunchDaemon plist for `nhctl webui`.
+// When opts.Listen is empty, `--webui-listen` is omitted so webui.json governs listen/allowLan settings.
+func BuildWebUILaunchdPlistWithOptions(opts WebUIServiceOptions) (string, error) {
+	listen := strings.TrimSpace(opts.Listen)
+	dataDir := strings.TrimSpace(opts.DataDir)
+	tokenFile := strings.TrimSpace(opts.TokenFile)
 	for _, pair := range [][2]string{
-		{"nhctlBin", nhctlBin}, {"listen", listen}, {"dataDir", dataDir},
+		{"nhctlBin", opts.NhctlBinary}, {"listen", listen}, {"dataDir", dataDir}, {"tokenFile", tokenFile},
 	} {
 		if err := ValidateServiceArg(pair[0], pair[1]); err != nil {
 			return "", err
 		}
 	}
-	if strings.TrimSpace(listen) == "" {
-		listen = DefaultWebUIListen
-	}
-	if err := ValidateLoopbackListen(listen); err != nil {
-		return "", err
+	if listen != "" {
+		if err := ValidateWebUIServiceListen(listen, opts.AllowLAN); err != nil {
+			return "", err
+		}
 	}
 	var extra strings.Builder
-	if strings.TrimSpace(dataDir) != "" {
+	if listen != "" {
+		extra.WriteString(fmt.Sprintf("    <string>--webui-listen</string>\n    <string>%s</string>\n", escapeXML(listen)))
+	}
+	if opts.AllowLAN {
+		extra.WriteString("    <string>--allow-lan</string>\n")
+	}
+	if opts.TrustProxy {
+		extra.WriteString("    <string>--webui-trust-proxy</string>\n")
+	}
+	if tokenFile != "" {
+		extra.WriteString(fmt.Sprintf("    <string>--webui-token-file</string>\n    <string>%s</string>\n", escapeXML(tokenFile)))
+	}
+	if dataDir != "" {
 		extra.WriteString(fmt.Sprintf("    <string>--data-dir</string>\n    <string>%s</string>\n", escapeXML(dataDir)))
 	}
 	logDir := dataDir
-	if strings.TrimSpace(logDir) == "" {
+	if logDir == "" {
 		logDir = "/var/log"
 	}
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
@@ -696,8 +795,6 @@ func BuildWebUILaunchdPlist(nhctlBin, listen, dataDir string) (string, error) {
   <string>org.networkhelper.webui</string>
   <key>ProgramArguments</key>
   <array>
-    <string>%s</string>
-    <string>--webui-listen</string>
     <string>%s</string>
 %s    <string>webui</string>
   </array>
@@ -715,5 +812,5 @@ func BuildWebUILaunchdPlist(nhctlBin, listen, dataDir string) (string, error) {
   <string>%s/webui-service.log</string>
 </dict>
 </plist>
-`, escapeXML(nhctlBin), escapeXML(listen), extra.String(), escapeXML(logDir), escapeXML(logDir)), nil
+`, escapeXML(opts.NhctlBinary), extra.String(), escapeXML(logDir), escapeXML(logDir)), nil
 }

@@ -129,6 +129,7 @@ func New(opts Options) *App {
 	app.web = webui.NewServer(webui.Options{
 		Listen:             webCfg.Listen,
 		AllowLAN:           webCfg.AllowLAN,
+		TrustProxy:         webCfg.TrustProxy,
 		RequireAuth:        webCfg.RequireAuth,
 		Token:              webCfg.Token,
 		TLSCertFile:        webCfg.TLSCertFile,

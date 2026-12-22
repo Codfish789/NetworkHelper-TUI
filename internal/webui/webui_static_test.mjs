@@ -639,9 +639,9 @@ test("app.js: theme cycles light->dark->auto->light, auto follows matchMedia liv
 });
 
 // ---------------------------------------------------------------------------
-// 4. Home View: Start/Update/Stop, NO Preview Button, CA Trust Prompt, Backups & Editor
+// 4. Home View: Start/Update/Stop without Preview Changes, CA Trust Prompt, Backups & Editor
 // ---------------------------------------------------------------------------
-test("Home view: Start/Update/Stop flow without Preview Changes button, SNI Guard CA trust prompt, Backups Preview, and Manual Hosts Editor", async () => {
+test("Home view: Start/Update/Stop flow without Preview Changes button, DEFAULT_WEBUI_CFG defaults, SNI Guard CA trust prompt, Backups Preview, and Manual Hosts Editor", async () => {
   const calls = [];
   let rawContent = "127.0.0.1 localhost\n";
   let rawDigest = "sha256-raw-1";
@@ -688,11 +688,18 @@ test("Home view: Start/Update/Stop flow without Preview Changes button, SNI Guar
   });
   W.state.backupsList = [{ id: "bk-1", sizeBytes: 42, createdAt: "2026-12-05T10:00:00Z" }];
 
+  // Default WebUI config fails closed: requireAuth=true, trustProxy=false, allowLan=false
+  assert.equal(W.DEFAULT_WEBUI_CFG.requireAuth, true, "DEFAULT_WEBUI_CFG.requireAuth must default to true");
+  assert.equal(W.DEFAULT_WEBUI_CFG.trustProxy, false, "DEFAULT_WEBUI_CFG.trustProxy must default to false");
+  assert.equal(W.DEFAULT_WEBUI_CFG.allowLan, false, "DEFAULT_WEBUI_CFG.allowLan must default to false");
+
   // Inactive state: shows Start button, NO Preview Changes button!
   W.renderHomeView(root);
   assert.ok(elements.get("btnHomeStart"), "expected Start button when inactive");
-  assert.ok(!elements.get("btnPreview"), "Home must NOT have Preview Changes button");
+  assert.ok(!elements.get("btnHomePreview") && !elements.get("btnPreview"), "Home must NOT have Preview Changes button");
   assert.ok(!root.innerHTML.includes("Preview Changes"), "Home must NOT render Preview Changes copy");
+  assert.equal(W.startPreviewJob, undefined, "dead startPreviewJob helper must be removed");
+  assert.equal(W.openPreviewModal, undefined, "dead openPreviewModal helper must be removed");
 
   await elements.get("btnHomeStart").onclick();
   assert.ok(calls.some((c) => c.method === "POST" && c.url === "/api/v1/hosts/apply"));
@@ -707,10 +714,10 @@ test("Home view: Start/Update/Stop flow without Preview Changes button, SNI Guar
   assert.ok(calls.some((c) => c.method === "POST" && c.url === "/api/v1/ca/install"));
   assert.ok(calls.some((c) => c.method === "PATCH" && c.url === "/api/v1/config" && c.body.sniGuard === true && c.body.hostsOptimize === true));
 
-  // Active state: shows Update + Stop buttons
+  // Active state: shows Update + Stop buttons (no Preview Changes)
   W.state.snapshot.hosts.entryCount = 2;
   W.renderHomeView(root);
-  assert.ok(elements.get("btnHomeUpdate") && elements.get("btnHomeStop"));
+  assert.ok(!elements.get("btnHomePreview") && elements.get("btnHomeUpdate") && elements.get("btnHomeStop"));
   calls.length = 0;
   await elements.get("btnHomeStop").onclick();
   assert.ok(calls.some((c) => c.method === "POST" && c.url === "/api/v1/hosts/restore" && c.body.fromBackup === false));
@@ -1068,8 +1075,9 @@ test("Settings page: 3-way conflict rebasing, Speed Test max 86400, IP Auto-Upda
 
   W.renderSettingsView(root);
 
-  // Unauth WebUI locks allowLan / token / tlsCert / tlsKey
+  // Unauth WebUI locks allowLan / trustProxy / token / tlsCert / tlsKey
   assert.equal(elements.get("wAllowLan").disabled, true);
+  assert.equal(elements.get("wTrustProxy").disabled, true);
   assert.equal(elements.get("wToken").disabled, true);
 
   // Scheduler 3-way disjoint conflict rebase: user edits refreshIntervalSec, remote edited healthCheckSec -> auto-rebases & retries!
@@ -1139,15 +1147,17 @@ test("Hosts ApplyOutcome distinguishes write failure, partial success, full succ
   assert.ok(elements.get("toastStack").children.length >= 3);
 });
 
-test("Snapshot monotonic sequencing, Preview ownership isolation, and dedicated hostsRawDirty flag", async () => {
+test("Snapshot monotonic sequencing, drop-protection Force Apply prompt, and dedicated hostsRawDirty flag", async () => {
   const resolvers = [];
+  const calls = [];
   const { window, elements, sseListeners } = createMockEnv({
     fetchImpl: async (url, init = {}) => {
+      calls.push({ method: init.method || "GET", url, body: init.body ? JSON.parse(init.body) : undefined });
       if (url === "/api/v1/snapshot") {
         return new Promise((resolve) => resolvers.push(resolve));
       }
-      if (url === "/api/v1/apply/previews" && init.method === "POST") {
-        return { ok: true, status: 200, text: async () => JSON.stringify({ jobId: "job-own-1", kind: "preview" }) };
+      if (url === "/api/v1/hosts/apply" && init.method === "POST") {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ jobId: "job-force-1", kind: "apply", status: "running" }) };
       }
       if (url === "/webui/sse-ticket") return { ok: true, status: 200, text: async () => JSON.stringify({ ticket: "tk-2" }) };
       return { ok: true, status: 200, text: async () => "[]" };
@@ -1166,19 +1176,35 @@ test("Snapshot monotonic sequencing, Preview ownership isolation, and dedicated 
   await p1;
   assert.equal(W.state.snapshot.configVersion, 20, "out-of-order older snapshot must be discarded");
 
-  // Preview ownership: foreign preview completion must NOT open modal, own preview opens exactly once
+  // Drop-protection warning on interactive apply opens Force Apply confirmation and dispatches force: true
   await W.connectSSE();
   const handleCompleted = sseListeners.get("job.completed");
-  let openedPlans = [];
-  W.openPreviewModal = (plan) => openedPlans.push(plan.planId);
+  let confirmOpts = null;
+  W.openConfirmDialog = (opts) => { confirmOpts = opts; };
 
-  handleCompleted({ data: JSON.stringify({ type: "job.completed", payload: { kind: "preview", jobId: "job-foreign", report: { planId: "plan-foreign" } } }) });
-  assert.deepEqual(openedPlans, []);
-
-  await W.startPreviewJob({});
-  handleCompleted({ data: JSON.stringify({ type: "job.completed", payload: { kind: "preview", jobId: "job-own-1", report: { planId: "plan-own-1" } } }) });
-  handleCompleted({ data: JSON.stringify({ type: "job.completed", payload: { kind: "preview", jobId: "job-own-1", report: { planId: "plan-own-1" } } }) });
-  assert.deepEqual(openedPlans, ["plan-own-1"]);
+  await handleCompleted({
+    data: JSON.stringify({
+      type: "job.completed",
+      payload: {
+        kind: "apply",
+        source: "webui",
+        jobId: "job-drop-1",
+        report: {
+          action: "apply",
+          success: true,
+          hostsCommitted: true,
+          partialSuccess: true,
+          entryCount: 4,
+          warnings: ["full apply yielded 4/12 entries (>50% drop); pass force=true to shrink"],
+        },
+      },
+    }),
+  });
+  assert.ok(confirmOpts, "expected Force Apply confirmation dialog on >50% drop warning");
+  assert.equal(confirmOpts.confirmLabel, "Force Apply");
+  await confirmOpts.onConfirm();
+  const forceCall = calls.find((c) => c.method === "POST" && c.url === "/api/v1/hosts/apply");
+  assert.ok(forceCall && forceCall.body.force === true && forceCall.body.fresh === true);
 
   // Dedicated hostsRawDirty isolation: dirty settings form must NOT mark hostsRaw stale on apply
   W.state.hostsRaw = { digest: "sha256-a", content: "orig\n" };
@@ -1322,4 +1348,15 @@ test("Activity Audit & Jobs tabs, Logs resync_required replacement, and Settings
   assert.equal(advPatch.body.logMaxFileMB, 25);
   assert.equal(advPatch.body.logMaxBackups, 8);
   assert.equal(advPatch.body.proxyResponseHeaderTimeoutSec, 45);
+
+  // Authenticated Settings: toggling Trust Reverse Proxy submits trustProxy: true to PATCH /webui/config
+  calls.length = 0;
+  assert.equal(elements.get("wTrustProxy").disabled, false);
+  assert.equal(elements.get("wTrustProxy").getAttribute("aria-checked"), "false");
+  elements.get("wTrustProxy").onclick();
+  assert.equal(elements.get("wTrustProxy").getAttribute("aria-checked"), "true");
+  await elements.get("btnSaveWebUI").onclick();
+  const webuiPatch = calls.find((c) => c.method === "PATCH" && c.url === "/webui/config");
+  assert.ok(webuiPatch, "expected PATCH /webui/config");
+  assert.equal(webuiPatch.body.trustProxy, true);
 });

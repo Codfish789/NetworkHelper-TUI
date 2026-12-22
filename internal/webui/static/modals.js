@@ -277,117 +277,6 @@
     $("authTokenInput").onkeydown = (e) => { if (e.key === "Enter") submit(); };
   }
 
-  function openPreviewModal(plan) {
-    const sum = plan.summary || { added: 0, replaced: 0, removed: 0, unchanged: 0 };
-    const changes = asArray(plan.changes);
-    const visibleChanges = changes.filter((c) => c.action !== "unchanged");
-    const hasEntries = asArray(plan.entries).length > 0;
-    const hasLoopbackRefresh = Boolean(plan.mode === "loopback" && hasEntries && asArray(plan.results).length > 0);
-    const canCommit = visibleChanges.length > 0 || hasLoopbackRefresh;
-    const skippedRules = asArray(plan.skippedRules).map((r) => String(r || "").trim()).filter(Boolean);
-    const skippedCount = Number(plan.skippedNoCandidate || 0) || skippedRules.length;
-    const planWarnings = asArray(plan.warnings).map((w) => String(w || "").trim()).filter(Boolean);
-    const hasDropWarning = planWarnings.some((w) => /force=true|>50%|drop/i.test(w));
-    const expiresStr = formatShortTime(plan.expiresAt);
-
-    const actionMeta = (act) => {
-      if (act === "add") return { tone: "success", label: t("preview.summaryAdded") };
-      if (act === "replace") return { tone: "primary", label: t("preview.summaryReplaced") };
-      if (act === "remove") return { tone: "danger", label: t("preview.summaryRemoved") };
-      return { tone: "neutral", label: t("preview.summaryUnchanged") };
-    };
-
-    const warningsHtml = planWarnings.length > 0
-      ? `<div class="nh-alert nh-alert-warn" id="previewWarningsBanner" role="alert">
-          ${icon("alert", "", 15)}
-          <div class="nh-stack-sm" style="gap:4px">${planWarnings.map((w) => `<div>${esc(w)}</div>`).join("")}</div>
-        </div>`
-      : "";
-
-    const skippedHtml = skippedCount > 0
-      ? `<div class="nh-card-subtle nh-divider-box" id="previewSkippedBanner" style="padding:10px 14px">
-          <div style="font-size:12px;font-weight:500;margin-bottom:${skippedRules.length ? "6px" : "0"}">${esc(t("preview.skippedRulesTitle", { count: skippedCount }))}</div>
-          ${skippedRules.length ? `<div class="nh-flex-row">${skippedRules.map((id) => `<span class="nh-chip mono" style="font-size:11px;padding:2px 6px">${esc(id)}</span>`).join("")}</div>` : ""}
-        </div>`
-      : "";
-
-    const diffListHtml = visibleChanges.length === 0
-      ? `<p style="padding:20px 0;text-align:center;color:var(--text-secondary)">${esc(!hasEntries ? t("preview.noCandidates") : (hasLoopbackRefresh ? t("preview.loopbackUpstreamRefresh") : t("preview.noChanges")))}</p>`
-      : `<div class="nh-divider-box select-text" style="max-height:280px;overflow-y:auto">
-          ${visibleChanges.map((c) => {
-            const am = actionMeta(c.action);
-            return `<div class="nh-list-row" style="padding:8px 14px">
-              <div class="nh-flex-row" style="min-width:0">
-                <span class="nh-badge nh-badge-${am.tone}">${esc(am.label)}</span>
-                <span class="mono truncate" style="font-size:12px">${esc(c.domain)}</span>
-              </div>
-              <div class="nh-flex-row mono" style="font-size:11.5px;color:var(--text-secondary);gap:6px">
-                ${c.oldIp ? `<span style="text-decoration:line-through;opacity:0.7">${esc(c.oldIp)}</span>` : ""}
-                ${c.oldIp && c.newIp ? icon("arrowRight", "", 12) : ""}
-                ${c.newIp ? `<span style="color:var(--text)">${esc(c.newIp)}</span>` : ""}
-              </div>
-            </div>`;
-          }).join("")}
-        </div>`;
-
-    setModalHeader(t("preview.title"));
-    $("modalBody").innerHTML = `
-      <div class="nh-stack">
-        <div class="nh-flex-between">
-          <div class="nh-flex-row">
-            <span class="nh-badge nh-badge-success">${esc(t("preview.summaryAdded"))}: ${esc(sum.added)}</span>
-            <span class="nh-badge nh-badge-primary">${esc(t("preview.summaryReplaced"))}: ${esc(sum.replaced)}</span>
-            <span class="nh-badge nh-badge-danger">${esc(t("preview.summaryRemoved"))}: ${esc(sum.removed)}</span>
-            <span class="nh-badge nh-badge-neutral">${esc(t("preview.summaryUnchanged"))}: ${esc(sum.unchanged)}</span>
-            ${skippedCount > 0 ? `<span class="nh-badge nh-badge-warn">${esc(t("preview.summarySkipped"))}: ${esc(skippedCount)}</span>` : ""}
-          </div>
-          ${expiresStr !== "—" ? `<span class="nh-flex-row tabular-nums" style="font-size:11.5px;color:var(--muted);gap:4px">${icon("clock", "", 12)}${esc(t("preview.expiresAt", { time: expiresStr }))}</span>` : ""}
-        </div>
-        ${warningsHtml}
-        ${skippedHtml}
-        ${diffListHtml}
-      </div>
-    `;
-    $("modalFoot").innerHTML = `
-      <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnCancelModal">${esc(t("common.cancel"))}</button>
-      ${hasDropWarning ? `<button type="button" class="nh-btn nh-btn-danger-solid nh-btn-sm" id="btnForceApply">${esc(t("preview.forceApply"))}</button>` : ""}
-      <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="btnConfirmCommit" ${canCommit ? "" : "disabled"}>${esc(t("preview.applyChanges"))}</button>
-    `;
-    showMainModal({ size: "lg", initialFocus: "container" });
-
-    $("btnCancelModal").onclick = () => closeModal();
-    if ($("btnForceApply")) {
-      $("btnForceApply").onclick = async () => {
-        try {
-          await startDirectApply({ force: true });
-          closeModal(true);
-        } catch (e) {
-          toast(t("toast.actionFailed", { error: e.message }), true);
-        }
-      };
-    }
-    $("btnConfirmCommit").onclick = async () => {
-      const btn = $("btnConfirmCommit");
-      if (btn) btn.disabled = true;
-      modalState.mainDisableClose = true;
-      try {
-        const out = await api("POST", `/api/v1/apply/previews/${encodeURIComponent(plan.planId)}/commit`, {});
-        const handled = await handleHostsApplyOutcome(out, { action: "commit" });
-        modalState.mainDisableClose = false;
-        if (handled.outcome.committed) {
-          closeModal(true);
-          await loadSnapshot(Boolean(handled.reloadError));
-        } else if (btn) {
-          btn.disabled = false;
-        }
-      } catch (e) {
-        modalState.mainDisableClose = false;
-        if (btn) btn.disabled = false;
-        toast(t("toast.actionFailed", { error: e.message }), true);
-      }
-    };
-  }
-
   function openBackupPreviewModal(doc) {
     if (!doc) return;
     const desc = `${doc.id || ""} · ${formatShortTime(doc.createdAt)} · ${fmtBytes(doc.sizeBytes || 0)}`;
@@ -1117,7 +1006,6 @@
     closeConfirmDialog,
     openConfirmDialog,
     openAuthModal,
-    openPreviewModal,
     openBackupPreviewModal,
     openRuleEditorModal,
     openImportRulesModal,

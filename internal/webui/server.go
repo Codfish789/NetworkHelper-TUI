@@ -80,10 +80,11 @@ type CorePersistStatus struct {
 }
 
 // Options configures the built-in WebUI server.
-// DefaultConfig() uses Listen 127.0.0.1:35567, AllowLAN false, and RequireAuth true.
+// DefaultConfig() uses Listen 127.0.0.1:35567, AllowLAN false, TrustProxy false, and RequireAuth true.
 type Options struct {
 	Listen              string
 	AllowLAN            bool
+	TrustProxy          bool
 	RequireAuth         bool
 	Token               string
 	TLSCertFile         string
@@ -103,6 +104,7 @@ type PublicConfig struct {
 	Version         string             `json:"version,omitempty"`
 	Listen          string             `json:"listen,omitempty"`
 	AllowLAN        bool               `json:"allowLan"`
+	TrustProxy      bool               `json:"trustProxy"`
 	RequireAuth     bool               `json:"requireAuth"`
 	AuthActive      bool               `json:"authActive"`
 	TokenConfigured bool               `json:"tokenConfigured"`
@@ -118,6 +120,7 @@ type PublicConfig struct {
 type configPatchRequest struct {
 	Listen      *string `json:"listen,omitempty"`
 	AllowLAN    *bool   `json:"allowLan,omitempty"`
+	TrustProxy  *bool   `json:"trustProxy,omitempty"`
 	RequireAuth *bool   `json:"requireAuth,omitempty"`
 	Token       *string `json:"token,omitempty"`
 	ClearToken  bool    `json:"clearToken,omitempty"`
@@ -180,6 +183,7 @@ func NewServer(opts Options) *Server {
 	effectiveCfg := NormalizeConfig(Config{
 		Listen:      opts.Listen,
 		AllowLAN:    opts.AllowLAN,
+		TrustProxy:  opts.TrustProxy,
 		RequireAuth: opts.RequireAuth,
 		Token:       opts.Token,
 		TLSCertFile: opts.TLSCertFile,
@@ -324,6 +328,10 @@ func (s *Server) responseWriteDeadlineDuration() time.Duration {
 
 func (s *Server) acquireSSESlot(remoteAddr string) (func(), bool) {
 	key, _ := authRateLimitKey(remoteAddr)
+	return s.acquireSSESlotForKey(key)
+}
+
+func (s *Server) acquireSSESlotForKey(key string) (func(), bool) {
 	s.sseMu.Lock()
 	defer s.sseMu.Unlock()
 	if s.ssePerIP == nil {
@@ -575,6 +583,7 @@ func (s *Server) publicConfigLocked() PublicConfig {
 		Version:         buildinfo.Version,
 		Listen:          cfg.Listen,
 		AllowLAN:        cfg.AllowLAN,
+		TrustProxy:      cfg.TrustProxy,
 		RequireAuth:     cfg.RequireAuth,
 		AuthActive:      s.running && s.activeCfg.RequireAuth,
 		TokenConfigured: cfg.Token != "",
@@ -871,8 +880,11 @@ func (s *Server) buildHandler(activeCfg Config, sessionToken string) (http.Handl
 
 		setSecurityHeaders(boundedWriter)
 
-		// DNS rebinding guard: when LAN binding is disabled (default), reject empty or non-loopback Host headers.
-		if !activeCfg.AllowLAN {
+		// DNS rebinding guard: when LAN binding is disabled (default), reject empty or non-loopback Host headers,
+		// unless TrustProxy is explicitly enabled AND the immediate TCP peer is loopback (local reverse proxy
+		// forwarding an external Host header to loopback).
+		trustedLocalProxy := activeCfg.TrustProxy && isLoopbackRemoteAddr(r.RemoteAddr)
+		if !activeCfg.AllowLAN && !trustedLocalProxy {
 			host := strings.TrimSpace(r.Host)
 			if h, _, herr := net.SplitHostPort(host); herr == nil {
 				host = h
@@ -881,12 +893,18 @@ func (s *Server) buildHandler(activeCfg Config, sessionToken string) (http.Handl
 				http.Error(boundedWriter, "forbidden host", http.StatusForbidden)
 				return
 			}
+		} else if trustedLocalProxy {
+			host := strings.TrimSpace(r.Host)
+			if host == "" || strings.ContainsAny(host, " \t\r\n\x00/@") {
+				http.Error(boundedWriter, "forbidden host", http.StatusForbidden)
+				return
+			}
 		}
 
 		// Built-in WebUI control endpoints (/webui/config, /webui/sse-ticket, /webui/update/check)
 		if strings.HasPrefix(r.URL.Path, "/webui/") {
 			setNoStoreHeaders(boundedWriter)
-			if !sameHostOrigin(r) {
+			if !sameHostOrigin(r, activeCfg.TrustProxy) {
 				writeJSONError(boundedWriter, http.StatusForbidden, "FORBIDDEN_ORIGIN", "cross-origin request rejected")
 				return
 			}
@@ -902,13 +920,13 @@ func (s *Server) buildHandler(activeCfg Config, sessionToken string) (http.Handl
 			}
 			switch r.URL.Path {
 			case "/webui/config":
-				s.handleWebUIConfig(boundedWriter, r, activeCfg.RequireAuth, sessionToken)
+				s.handleWebUIConfig(boundedWriter, r, activeCfg.RequireAuth, activeCfg.TrustProxy, sessionToken)
 				return
 			case "/webui/sse-ticket":
-				s.handleSSETicket(boundedWriter, r, activeCfg.RequireAuth, sessionToken)
+				s.handleSSETicket(boundedWriter, r, activeCfg.RequireAuth, activeCfg.TrustProxy, sessionToken)
 				return
 			case "/webui/update/check":
-				s.handleWebUIUpdateCheck(boundedWriter, r, activeCfg.RequireAuth, sessionToken)
+				s.handleWebUIUpdateCheck(boundedWriter, r, activeCfg.RequireAuth, activeCfg.TrustProxy, sessionToken)
 				return
 			default:
 				writeJSONError(boundedWriter, http.StatusNotFound, "NOT_FOUND", "unknown WebUI endpoint")
@@ -923,7 +941,7 @@ func (s *Server) buildHandler(activeCfg Config, sessionToken string) (http.Handl
 				writeJSONError(boundedWriter, http.StatusBadRequest, "INVALID_PATH", "non-canonical or traversal API path rejected")
 				return
 			}
-			if !sameHostOrigin(r) {
+			if !sameHostOrigin(r, activeCfg.TrustProxy) {
 				writeJSONError(boundedWriter, http.StatusForbidden, "FORBIDDEN_ORIGIN", "cross-origin request rejected")
 				return
 			}
@@ -937,10 +955,10 @@ func (s *Server) buildHandler(activeCfg Config, sessionToken string) (http.Handl
 					return
 				}
 			}
-			if activeCfg.RequireAuth && !s.authorizeProtectedRequest(boundedWriter, r, sessionToken, true) {
+			if activeCfg.RequireAuth && !s.authorizeProtectedRequest(boundedWriter, r, sessionToken, activeCfg.TrustProxy, true) {
 				return
 			}
-			s.proxyToCore(coreProxy, baseWriter, boundedWriter, r)
+			s.proxyToCore(coreProxy, baseWriter, boundedWriter, r, activeCfg.TrustProxy)
 			return
 		}
 
@@ -958,7 +976,7 @@ func (s *Server) buildHandler(activeCfg Config, sessionToken string) (http.Handl
 	})), nil
 }
 
-func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requireAuth bool, sessionToken string) {
+func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requireAuth, trustProxy bool, sessionToken string) {
 	switch r.Method {
 	case http.MethodGet:
 		if r.ContentLength != 0 {
@@ -974,7 +992,7 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 				})
 				return
 			}
-			key, isLoopbackIP := authRateLimitKey(r.RemoteAddr)
+			key, isLoopbackIP := s.authLimiter.clientKey(r, trustProxy)
 			if !isLoopbackIP {
 				if retryAfter, blocked := s.authLimiter.isBlocked(key, false, time.Now()); blocked {
 					writeRateLimited(w, retryAfter)
@@ -1008,7 +1026,7 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 		writeJSON(w, http.StatusOK, pub)
 
 	case http.MethodPatch:
-		if requireAuth && !s.authorizeProtectedRequest(w, r, sessionToken, false) {
+		if requireAuth && !s.authorizeProtectedRequest(w, r, sessionToken, trustProxy, false) {
 			return
 		}
 		rc := http.NewResponseController(w)
@@ -1052,6 +1070,10 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "enabling LAN binding requires enabling token authentication first or configuring via CLI/TUI/webui.json")
 				return
 			}
+			if patch.TrustProxy != nil && *patch.TrustProxy != next.TrustProxy {
+				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "modifying reverse proxy trust requires token authentication or configuring via CLI/TUI/webui.json")
+				return
+			}
 			if patch.Listen != nil && strings.TrimSpace(*patch.Listen) != next.Listen && next.AllowLAN {
 				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "changing listen address while LAN binding is enabled requires token authentication or configuring via CLI/TUI/webui.json")
 				return
@@ -1083,6 +1105,9 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 		}
 		if patch.AllowLAN != nil {
 			next.AllowLAN = *patch.AllowLAN
+		}
+		if patch.TrustProxy != nil {
+			next.TrustProxy = *patch.TrustProxy
 		}
 		if patch.RequireAuth != nil {
 			next.RequireAuth = *patch.RequireAuth
@@ -1119,7 +1144,7 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 		s.mu.Lock()
 		s.savedCfg = next
 		s.activeCfg.PersistCore = next.PersistCore
-		if patch.Listen != nil || patch.AllowLAN != nil || patch.RequireAuth != nil || patch.Token != nil || patch.ClearToken || patch.TLSCertFile != nil || patch.TLSKeyFile != nil {
+		if patch.Listen != nil || patch.AllowLAN != nil || patch.TrustProxy != nil || patch.RequireAuth != nil || patch.Token != nil || patch.ClearToken || patch.TLSCertFile != nil || patch.TLSKeyFile != nil {
 			s.overrideCfg = nil
 		}
 		onPersistChange := s.onPersistCoreChange
@@ -1146,7 +1171,7 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 	}
 }
 
-func (s *Server) handleSSETicket(w http.ResponseWriter, r *http.Request, requireAuth bool, sessionToken string) {
+func (s *Server) handleSSETicket(w http.ResponseWriter, r *http.Request, requireAuth, trustProxy bool, sessionToken string) {
 	if r.Method != http.MethodPost {
 		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "use POST")
 		return
@@ -1155,7 +1180,7 @@ func (s *Server) handleSSETicket(w http.ResponseWriter, r *http.Request, require
 		writeJSONError(w, http.StatusBadRequest, "AUTH_NOT_ENABLED", "WebUI token authentication is disabled; SSE tickets are not required")
 		return
 	}
-	if !s.authorizeProtectedRequest(w, r, sessionToken, false) {
+	if !s.authorizeProtectedRequest(w, r, sessionToken, trustProxy, false) {
 		return
 	}
 	ticket, err := s.issueSSETicket()
@@ -1174,12 +1199,12 @@ func (s *Server) handleSSETicket(w http.ResponseWriter, r *http.Request, require
 	})
 }
 
-func (s *Server) handleWebUIUpdateCheck(w http.ResponseWriter, r *http.Request, requireAuth bool, sessionToken string) {
+func (s *Server) handleWebUIUpdateCheck(w http.ResponseWriter, r *http.Request, requireAuth, trustProxy bool, sessionToken string) {
 	if r.Method != http.MethodGet {
 		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "use GET")
 		return
 	}
-	if requireAuth && !s.authorizeProtectedRequest(w, r, sessionToken, false) {
+	if requireAuth && !s.authorizeProtectedRequest(w, r, sessionToken, trustProxy, false) {
 		return
 	}
 	if r.ContentLength != 0 {
@@ -1330,8 +1355,8 @@ func (s *Server) handleWebUIUpdateCheck(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, http.StatusOK, flight.res)
 }
 
-func (s *Server) authorizeProtectedRequest(w http.ResponseWriter, r *http.Request, expected string, allowSSETicket bool) bool {
-	key, isLoopbackIP := authRateLimitKey(r.RemoteAddr)
+func (s *Server) authorizeProtectedRequest(w http.ResponseWriter, r *http.Request, expected string, trustProxy, allowSSETicket bool) bool {
+	key, isLoopbackIP := s.authLimiter.clientKey(r, trustProxy)
 	if !isLoopbackIP {
 		if retryAfter, blocked := s.authLimiter.isBlocked(key, false, time.Now()); blocked {
 			writeRateLimited(w, retryAfter)
@@ -1419,7 +1444,7 @@ func (w *writeDeadlineResponseWriter) Flush() {
 	}
 }
 
-func (s *Server) proxyToCore(rp *httputil.ReverseProxy, baseWriter, boundedWriter http.ResponseWriter, r *http.Request) {
+func (s *Server) proxyToCore(rp *httputil.ReverseProxy, baseWriter, boundedWriter http.ResponseWriter, r *http.Request, trustProxy bool) {
 	cli := s.currentClient()
 	if cli == nil {
 		writeJSONError(boundedWriter, http.StatusServiceUnavailable, "CORE_UNAVAILABLE", "NetworkHelper-Core client is not configured")
@@ -1444,7 +1469,8 @@ func (s *Server) proxyToCore(rp *httputil.ReverseProxy, baseWriter, boundedWrite
 	isSSEStream := isSSEStreamPath(r.URL.Path) && r.Method == http.MethodGet
 	outWriter := boundedWriter
 	if isSSEStream {
-		release, ok := s.acquireSSESlot(r.RemoteAddr)
+		key, _ := s.authLimiter.clientKey(r, trustProxy)
+		release, ok := s.acquireSSESlotForKey(key)
 		if !ok {
 			boundedWriter.Header().Set("Retry-After", "5")
 			writeJSONError(boundedWriter, http.StatusTooManyRequests, "RATE_LIMITED", "too many concurrent SSE streams")
@@ -1498,9 +1524,40 @@ func setNoStoreHeaders(w http.ResponseWriter) {
 	h.Set("Pragma", "no-cache")
 }
 
+func forwardedProto(r *http.Request) string {
+	vals := r.Header.Values("X-Forwarded-Proto")
+	for i := len(vals) - 1; i >= 0; i-- {
+		parts := strings.Split(vals[i], ",")
+		for j := len(parts) - 1; j >= 0; j-- {
+			p := strings.ToLower(strings.TrimSpace(parts[j]))
+			if p == "http" || p == "https" {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+func normalizeOriginHost(host, scheme string) string {
+	host = strings.TrimSpace(host)
+	if h, p, err := net.SplitHostPort(host); err == nil {
+		if (strings.EqualFold(scheme, "http") && p == "80") ||
+			(strings.EqualFold(scheme, "https") && p == "443") {
+			if strings.Contains(h, ":") {
+				return "[" + strings.ToLower(h) + "]"
+			}
+			return strings.ToLower(h)
+		}
+		return strings.ToLower(net.JoinHostPort(h, p))
+	}
+	return strings.ToLower(host)
+}
+
 // sameHostOrigin rejects any request carrying an Origin header whose scheme or host:port does not
 // strictly match the active transport scheme and r.Host, or that includes userinfo/path/query/fragment.
-func sameHostOrigin(r *http.Request) bool {
+// When trustProxy is true AND the immediate TCP peer is loopback (and TLS is terminated by the proxy),
+// X-Forwarded-Proto ("http" or "https") is honored so HTTPS reverse proxies pass origin verification.
+func sameHostOrigin(r *http.Request, trustProxy bool) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
 		return true
@@ -1512,6 +1569,10 @@ func sameHostOrigin(r *http.Request) bool {
 	wantScheme := "http"
 	if r.TLS != nil {
 		wantScheme = "https"
+	} else if trustProxy && isLoopbackRemoteAddr(r.RemoteAddr) {
+		if fp := forwardedProto(r); fp != "" {
+			wantScheme = fp
+		}
 	}
 	if !strings.EqualFold(u.Scheme, wantScheme) {
 		return false
@@ -1522,7 +1583,7 @@ func sameHostOrigin(r *http.Request) bool {
 	if u.Host == "" || r.Host == "" {
 		return false
 	}
-	return strings.EqualFold(u.Host, r.Host)
+	return normalizeOriginHost(u.Host, wantScheme) == normalizeOriginHost(r.Host, wantScheme)
 }
 
 // safeFetchSite rejects browser cross-site / same-site requests via Fetch Metadata headers.

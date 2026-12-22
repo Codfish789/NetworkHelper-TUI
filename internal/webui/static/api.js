@@ -16,7 +16,8 @@
     version: "",
     listen: "127.0.0.1:35567",
     allowLan: false,
-    requireAuth: false,
+    trustProxy: false,
+    requireAuth: true,
     authActive: false,
     tokenConfigured: false,
     tlsCertFile: "",
@@ -129,12 +130,6 @@
     snapshotReqSeq: 0,
     snapshotAppliedSeq: 0,
     backupsReqSeq: 0,
-    previewReqSeq: 0,
-    ownedPreviewRequestIds: new Set(),
-    ownedPreviewJobIds: new Set(),
-    openedPreviewJobIds: new Set(),
-    pendingLocalPreviewStarts: 0,
-    earlyCompletedPreviewJobs: new Map(),
     handledApplyJobIds: new Set(),
 
     formDrafts: {},
@@ -644,12 +639,7 @@
     });
   }
 
-  function resetPreviewOwnership() {
-    state.ownedPreviewRequestIds = new Set();
-    state.ownedPreviewJobIds = new Set();
-    state.openedPreviewJobIds = new Set();
-    state.pendingLocalPreviewStarts = 0;
-    state.earlyCompletedPreviewJobs = new Map();
+  function resetApplyTracking() {
     state.handledApplyJobIds = new Set();
   }
 
@@ -665,7 +655,7 @@
     state.logsReplaceReqSeq = 0;
     state.logsList = [];
     state.logsHydrated = false;
-    resetPreviewOwnership();
+    resetApplyTracking();
     state.formDrafts = {};
     state.webuiFormDirty = false;
     updateDirtyIndicators();
@@ -808,7 +798,7 @@
     state.webuiFormDirty = false;
     state.webuiFormDraft = null;
     state.formDrafts = {};
-    resetPreviewOwnership();
+    resetApplyTracking();
     state.updateInfo = null;
     state.updateChecking = false;
     state.webuiCfg = {
@@ -1242,78 +1232,15 @@
     return String(payload?.jobId || env?.jobId || payload?.id || "").trim();
   }
 
-  function generatePreviewRequestId() {
-    state.previewReqSeq = (state.previewReqSeq || 0) + 1;
-    let rand = "";
-    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-      rand = crypto.randomUUID();
-    } else {
-      rand = Math.random().toString(36).slice(2, 10);
-    }
-    return `webui-preview-${Date.now()}-${state.previewReqSeq}-${rand}`;
-  }
-
-  function openOwnedPreviewOnce(jobId, requestId, report) {
-    if (!report || !report.planId) return false;
-    const dedupKey = jobId || requestId || report.planId;
-    if ((jobId && state.openedPreviewJobIds.has(jobId)) ||
-        (requestId && state.openedPreviewJobIds.has(requestId)) ||
-        (dedupKey && state.openedPreviewJobIds.has(dedupKey))) {
-      return false;
-    }
-    if (jobId) {
-      state.ownedPreviewJobIds.delete(jobId);
-      state.openedPreviewJobIds.add(jobId);
-    }
-    if (requestId) {
-      state.ownedPreviewRequestIds.delete(requestId);
-      state.openedPreviewJobIds.add(requestId);
-    }
-    if (dedupKey) {
-      state.openedPreviewJobIds.add(dedupKey);
-    }
-    if (W.openPreviewModal) {
-      W.openPreviewModal(report);
-      return true;
-    }
-    return false;
-  }
-
-  async function startPreviewJob(opts = {}) {
-    const requestId = generatePreviewRequestId();
-    const startEpoch = state.sessionEpoch;
-    const startInstance = state.lastInstanceId;
-    state.ownedPreviewRequestIds.add(requestId);
-    state.pendingLocalPreviewStarts++;
-    try {
-      const job = await api("POST", "/api/v1/apply/previews", {
-        source: "webui",
-        requestId,
-        fresh: Boolean(opts.fresh),
-        withSpeed: Boolean(opts.withSpeed),
-      });
-      if (startEpoch !== state.sessionEpoch || (startInstance && state.lastInstanceId && startInstance !== state.lastInstanceId)) {
-        return job;
-      }
-      const jobId = String(job?.jobId || job?.id || "").trim();
-      if (jobId && !state.openedPreviewJobIds.has(jobId)) {
-        state.ownedPreviewJobIds.add(jobId);
-        const early = state.earlyCompletedPreviewJobs.get(jobId);
-        if (early) {
-          state.earlyCompletedPreviewJobs.delete(jobId);
-          openOwnedPreviewOnce(jobId, early.requestId || requestId, early.report);
-        }
-      }
-      return job;
-    } catch (e) {
-      state.ownedPreviewRequestIds.delete(requestId);
-      throw e;
-    } finally {
-      state.pendingLocalPreviewStarts = Math.max(0, state.pendingLocalPreviewStarts - 1);
-      if (state.pendingLocalPreviewStarts === 0 && state.earlyCompletedPreviewJobs.size > 0) {
-        state.earlyCompletedPreviewJobs.clear();
+  function extractDropProtectionWarning(report) {
+    const warnings = asArray(report?.warnings);
+    for (const raw of warnings) {
+      const text = String(raw || "").trim();
+      if (text && /force=true|>50%|drop/i.test(text)) {
+        return text;
       }
     }
+    return "";
   }
 
   function updateChrome() {
@@ -1628,29 +1555,32 @@
           state.snapshot.lastJob = env.payload;
           updateChrome();
         }
-        if (env.type === "job.completed" && env.payload?.kind === "preview" && env.payload?.report?.planId) {
-          const jobId = extractJobId(env, env.payload);
-          const requestId = String(env.payload?.requestId || "").trim();
-          const alreadyOpened = (jobId && state.openedPreviewJobIds.has(jobId)) || (requestId && state.openedPreviewJobIds.has(requestId));
-          if (!alreadyOpened) {
-            const ownedByJobId = Boolean(jobId && state.ownedPreviewJobIds.has(jobId));
-            const ownedByReqId = Boolean(requestId && state.ownedPreviewRequestIds.has(requestId));
-            if (ownedByJobId || ownedByReqId) {
-              openOwnedPreviewOnce(jobId, requestId, env.payload.report);
-            } else if (state.pendingLocalPreviewStarts > 0 && env.payload?.source === "webui" && jobId) {
-              state.earlyCompletedPreviewJobs.set(jobId, {
-                jobId,
-                requestId,
-                report: env.payload.report,
-              });
-            }
-          }
-        }
         if (env.type === "job.completed" && env.payload?.kind === "apply" && env.payload?.report) {
           const applyJobId = extractJobId(env, env.payload);
           if (!applyJobId || !state.handledApplyJobIds.has(applyJobId)) {
             if (applyJobId) state.handledApplyJobIds.add(applyJobId);
             await handleHostsApplyOutcome(env.payload.report, { action: "apply" });
+            const src = String(env.payload?.source || "").trim();
+            const isInteractive = !src || src === "webui";
+            const dropWarn = isInteractive ? extractDropProtectionWarning(env.payload.report) : "";
+            if (dropWarn && W.openConfirmDialog) {
+              W.openConfirmDialog({
+                title: t("preview.forceApplyTitle"),
+                description: dropWarn,
+                confirmLabel: t("preview.forceApply"),
+                cancelLabel: t("common.cancel"),
+                danger: true,
+                onConfirm: async () => {
+                  try {
+                    await startDirectApply({ fresh: true, force: true });
+                    return true;
+                  } catch (e) {
+                    toast(t("toast.actionFailed", { error: e.message }), true);
+                    return false;
+                  }
+                },
+              });
+            }
           }
         }
         if (env.type === "job.completed" && env.payload?.kind === "health" && env.payload?.report) {
@@ -1763,7 +1693,6 @@
     stopOptimization,
     fetchLogs,
     hydrateLogs,
-    startPreviewJob,
     normalizeSnapshot,
     loadSnapshot,
     updateChrome,

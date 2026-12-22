@@ -29,6 +29,7 @@
     startDirectApply,
     stopOptimization,
     loadSnapshot,
+    updateChrome,
   } = W;
 
   const SCENE_PRESETS = [

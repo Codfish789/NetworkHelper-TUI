@@ -206,7 +206,7 @@ func platformInstallWebUIService(ctx context.Context, opts WebUIServiceOptions) 
 	if err := verifyAndHardenServiceDataDir(opts.DataDir); err != nil {
 		return err
 	}
-	plist, err := BuildWebUILaunchdPlist(opts.NhctlBinary, opts.Listen, opts.DataDir)
+	plist, err := BuildWebUILaunchdPlistWithOptions(opts)
 	if err != nil {
 		return err
 	}

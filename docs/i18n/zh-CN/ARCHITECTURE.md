@@ -9,7 +9,7 @@
 ```text
 cmd/nhctl                     CLI 与交互式 TUI 入口（支持子命令前/后全局选项、--json 自动化输出）
    ├─ internal/tui            交互式菜单控制器（可中断行读取器、实时任务进度展示）
-   ├─ internal/webui          内置 SPA WebUI 服务器 + Control API v1 反向代理（默认本地回环免鉴权，支持自定义鉴权/LAN/TLS）
+   ├─ internal/webui          内置 SPA WebUI 服务器 + Control API v1 反向代理（默认本地回环并启用 RequireAuth: true 令牌鉴权，支持自定义鉴权/LAN/TLS/反向代理）
    ├─ internal/coremgr        Core 进程启动器与跨平台系统服务管理器（systemd / launchd / Windows 任务计划程序 XML）
    ├─ internal/client         独立的 Control API v1 协议客户端与自动重发现提供器（Unix 域套接字 / 命名管道 / HTTP+SSE）
    ├─ internal/updater        故障关闭式 GitHub Releases 检查器与经 SHA-256 校验的原子二进制自更新器

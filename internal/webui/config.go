@@ -27,6 +27,7 @@ const minStaticTokenLen = 16
 type Config struct {
 	Listen      string `json:"listen"`
 	AllowLAN    bool   `json:"allowLan"`
+	TrustProxy  bool   `json:"trustProxy"`
 	RequireAuth bool   `json:"requireAuth"`
 	Token       string `json:"token,omitempty"`
 	TLSCertFile string `json:"tlsCertFile,omitempty"`
@@ -34,11 +35,12 @@ type Config struct {
 	PersistCore bool   `json:"persistCore,omitempty"`
 }
 
-// DefaultConfig returns the default WebUI settings (127.0.0.1 loopback only, token auth enabled).
+// DefaultConfig returns the default WebUI settings (127.0.0.1 loopback only, token auth enabled, trustProxy disabled).
 func DefaultConfig() Config {
 	return Config{
 		Listen:      DefaultListen,
 		AllowLAN:    false,
+		TrustProxy:  false,
 		RequireAuth: true,
 	}
 }
@@ -46,6 +48,7 @@ func DefaultConfig() Config {
 func serverConfigEqual(a, b Config) bool {
 	return a.Listen == b.Listen &&
 		a.AllowLAN == b.AllowLAN &&
+		a.TrustProxy == b.TrustProxy &&
 		a.RequireAuth == b.RequireAuth &&
 		subtle.ConstantTimeCompare([]byte(a.Token), []byte(b.Token)) == 1 &&
 		a.TLSCertFile == b.TLSCertFile &&
