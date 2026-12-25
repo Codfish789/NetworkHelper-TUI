@@ -119,6 +119,7 @@ type Options struct {
 	OnCoreUnauthorized  func()
 	OnPersistCoreChange func(ctx context.Context, enabled bool) error
 	CorePersistStatusFn func(ctx context.Context) *CorePersistStatus
+	OnRestart           func(ctx context.Context) error
 }
 
 // PublicConfig is the non-secret view of WebUI configuration returned over HTTP.
@@ -155,44 +156,48 @@ type configPatchRequest struct {
 
 // Server serves the embedded WebUI SPA and proxies /api/v1/* calls to NetworkHelper-Core.
 type Server struct {
-	mu                   sync.Mutex
-	cfgMu                sync.Mutex
-	running              bool
-	savedCfg             Config
-	overrideCfg          *Config
-	activeCfg            Config
-	configPath           string
-	url                  string
-	sessionToken         string
-	cli                  *client.Client
-	cliProvider          func() *client.Client
-	onCoreUnauth         func()
-	onPersistCoreChange  func(ctx context.Context, enabled bool) error
-	corePersistStatusFn  func(ctx context.Context) *CorePersistStatus
-	coreBin              string
-	dataDir              string
-	coreIPC              string
-	updateCheckFn        func(context.Context) (updater.CheckResult, error)
-	updateApplyFn        func(context.Context, updater.CheckResult, updater.ApplyOptions) (updater.ApplyResult, error)
-	coreUpdateCheckFn    func(context.Context, string) (updater.CheckResult, error)
-	coreUpdateApplyFn    func(context.Context, updater.CheckResult, updater.ApplyOptions) (updater.ApplyResult, error)
-	coreStatusServiceFn  func(context.Context) coremgr.ServiceStatus
-	coreStopServiceFn    func(context.Context) error
-	coreStartServiceFn   func(context.Context) error
-	coreStartDetachedFn  func(coremgr.LaunchOptions) (int, error)
-	coreFindBinaryFn     func(string) (string, error)
-	coreFindSvcBinaryFn  func(string) (string, error)
-	coreVersionCmdFn     func(context.Context, string) ([]byte, error)
-	proxyBodyReadTimeout time.Duration
-	proxyMaxBodyBytes    int64
-	sseWriteTimeout      time.Duration
-	responseWriteTimeout time.Duration
-	httpSrv              *http.Server
-	ln                   net.Listener
-	baseCtx              context.Context
-	baseCancel           context.CancelFunc
-	doneCh               chan struct{}
-	serveErr             error
+	mu                    sync.Mutex
+	cfgMu                 sync.Mutex
+	running               bool
+	savedCfg              Config
+	overrideCfg           *Config
+	activeCfg             Config
+	configPath            string
+	url                   string
+	sessionToken          string
+	cli                   *client.Client
+	cliProvider           func() *client.Client
+	onCoreUnauth          func()
+	onPersistCoreChange   func(ctx context.Context, enabled bool) error
+	corePersistStatusFn   func(ctx context.Context) *CorePersistStatus
+	coreBin               string
+	dataDir               string
+	coreIPC               string
+	updateCheckFn         func(context.Context) (updater.CheckResult, error)
+	updateApplyFn         func(context.Context, updater.CheckResult, updater.ApplyOptions) (updater.ApplyResult, error)
+	coreUpdateCheckFn     func(context.Context, string) (updater.CheckResult, error)
+	coreUpdateApplyFn     func(context.Context, updater.CheckResult, updater.ApplyOptions) (updater.ApplyResult, error)
+	coreStatusServiceFn   func(context.Context) coremgr.ServiceStatus
+	coreStopServiceFn     func(context.Context) error
+	coreStartServiceFn    func(context.Context) error
+	coreStartDetachedFn   func(coremgr.LaunchOptions) (int, error)
+	coreFindBinaryFn      func(string) (string, error)
+	coreFindSvcBinaryFn   func(string) (string, error)
+	coreVersionCmdFn      func(context.Context, string) ([]byte, error)
+	restartFn             func(context.Context) error
+	webuiStatusServiceFn  func(context.Context) coremgr.ServiceStatus
+	webuiRestartServiceFn func(context.Context) (coremgr.ServiceStatus, error)
+	restartDelay          time.Duration
+	proxyBodyReadTimeout  time.Duration
+	proxyMaxBodyBytes     int64
+	sseWriteTimeout       time.Duration
+	responseWriteTimeout  time.Duration
+	httpSrv               *http.Server
+	ln                    net.Listener
+	baseCtx               context.Context
+	baseCancel            context.CancelFunc
+	doneCh                chan struct{}
+	serveErr              error
 
 	connMu   sync.Mutex
 	newConns map[net.Conn]struct{}
@@ -246,6 +251,8 @@ func NewServer(opts Options) *Server {
 		onCoreUnauth:          opts.OnCoreUnauthorized,
 		onPersistCoreChange:   opts.OnPersistCoreChange,
 		corePersistStatusFn:   opts.CorePersistStatusFn,
+		restartFn:             opts.OnRestart,
+		restartDelay:          150 * time.Millisecond,
 		coreBin:               strings.TrimSpace(opts.CoreBinary),
 		dataDir:               strings.TrimSpace(opts.DataDir),
 		coreIPC:               strings.TrimSpace(opts.CoreIPC),
@@ -604,6 +611,40 @@ func (s *Server) Running() (bool, string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.running, s.url
+}
+
+// Restart stops the active WebUI listener and starts a fresh listener using the latest saved config.
+// When RequireAuth remains enabled with an ephemeral session token (no static Token configured),
+// the previous session token is preserved so existing authenticated browser tabs do not lose access.
+func (s *Server) Restart() (string, error) {
+	s.mu.Lock()
+	prevToken := s.sessionToken
+	preserveEphemeral := s.running && s.activeCfg.RequireAuth && s.activeCfg.Token == "" &&
+		s.savedCfg.RequireAuth && s.savedCfg.Token == "" && s.overrideCfg == nil && prevToken != ""
+	s.mu.Unlock()
+
+	_ = s.Stop()
+
+	if preserveEphemeral {
+		s.mu.Lock()
+		saved := s.savedCfg
+		cp := saved
+		cp.Token = prevToken
+		s.overrideCfg = &cp
+		s.mu.Unlock()
+		u, err := s.Start()
+		s.mu.Lock()
+		if err == nil {
+			// Restore savedCfg clean state (empty static Token) while keeping activeCfg aligned.
+			s.overrideCfg = nil
+			s.activeCfg.Token = ""
+		} else {
+			s.overrideCfg = nil
+		}
+		s.mu.Unlock()
+		return u, err
+	}
+	return s.Start()
 }
 
 // SyncPersistCore updates the in-memory saved PersistCore flag when changed externally (e.g. via TUI menu).
@@ -972,6 +1013,9 @@ func (s *Server) buildHandler(activeCfg Config, sessionToken string) (http.Handl
 				return
 			case "/webui/update/apply":
 				s.handleWebUIUpdateApply(boundedWriter, r, activeCfg.RequireAuth, activeCfg.TrustProxy, sessionToken)
+				return
+			case "/webui/restart":
+				s.handleWebUIRestart(boundedWriter, r, activeCfg.RequireAuth, activeCfg.TrustProxy, sessionToken)
 				return
 			default:
 				writeJSONError(boundedWriter, http.StatusNotFound, "NOT_FOUND", "unknown WebUI endpoint")
@@ -1813,6 +1857,96 @@ func (s *Server) handleWebUIUpdateApply(w http.ResponseWriter, r *http.Request, 
 		SignatureVerified: res.SignatureVerified,
 		Message:           msg,
 	})
+}
+
+type restartResponse struct {
+	Restarting bool   `json:"restarting"`
+	Mode       string `json:"mode"` // "hook" | "service" | "in-process"
+	Message    string `json:"message"`
+}
+
+func (s *Server) handleWebUIRestart(w http.ResponseWriter, r *http.Request, requireAuth, trustProxy bool, sessionToken string) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "use POST")
+		return
+	}
+	if !requireAuth {
+		writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "restarting WebUI requires WebUI token authentication to be enabled")
+		return
+	}
+	if !s.authorizeProtectedRequest(w, r, sessionToken, trustProxy, false) {
+		return
+	}
+
+	delay := s.restartDelay
+	if delay < 0 {
+		delay = 0
+	}
+
+	if s.restartFn != nil {
+		fn := s.restartFn
+		writeJSON(w, http.StatusAccepted, restartResponse{
+			Restarting: true,
+			Mode:       "hook",
+			Message:    "WebUI restart scheduled",
+		})
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		go func() {
+			if delay > 0 {
+				time.Sleep(delay)
+			}
+			rctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			_ = fn(rctx)
+		}()
+		return
+	}
+
+	statusFn := s.webuiStatusServiceFn
+	if statusFn == nil {
+		statusFn = coremgr.StatusWebUIService
+	}
+	svc := statusFn(r.Context())
+	if svc.Installed && svc.Running {
+		restartSvcFn := s.webuiRestartServiceFn
+		if restartSvcFn == nil {
+			restartSvcFn = coremgr.RestartWebUIService
+		}
+		writeJSON(w, http.StatusAccepted, restartResponse{
+			Restarting: true,
+			Mode:       "service",
+			Message:    "WebUI OS service restart scheduled",
+		})
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		go func() {
+			if delay > 0 {
+				time.Sleep(delay)
+			}
+			rctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			_, _ = restartSvcFn(rctx)
+		}()
+		return
+	}
+
+	writeJSON(w, http.StatusAccepted, restartResponse{
+		Restarting: true,
+		Mode:       "in-process",
+		Message:    "WebUI listener reload scheduled",
+	})
+	if fl, ok := w.(http.Flusher); ok {
+		fl.Flush()
+	}
+	go func() {
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		_, _ = s.Restart()
+	}()
 }
 
 func (s *Server) authorizeProtectedRequest(w http.ResponseWriter, r *http.Request, expected string, trustProxy, allowSSETicket bool) bool {

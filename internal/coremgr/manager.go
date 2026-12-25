@@ -576,6 +576,14 @@ func UninstallWebUIService(ctx context.Context) (ServiceStatus, error) {
 	return StatusWebUIService(ctx), nil
 }
 
+// RestartWebUIService restarts an installed OS background service for `nhctl webui`.
+func RestartWebUIService(ctx context.Context) (ServiceStatus, error) {
+	if err := platformRestartWebUIService(ctx); err != nil {
+		return StatusWebUIService(ctx), err
+	}
+	return StatusWebUIService(ctx), nil
+}
+
 func escapeSystemdArg(s string) string {
 	s = strings.ReplaceAll(s, `\`, `\\`)
 	s = strings.ReplaceAll(s, `"`, `\"`)

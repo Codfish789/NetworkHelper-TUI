@@ -229,3 +229,14 @@ func platformUninstallWebUIService(ctx context.Context) error {
 	}
 	return nil
 }
+
+func platformRestartWebUIService(ctx context.Context) error {
+	sysCtl, err := ResolveSystemBinary("systemctl")
+	if err != nil {
+		return fmt.Errorf("systemd is required to restart WebUI service")
+	}
+	if out, err := exec.CommandContext(ctx, sysCtl, "restart", webuiSystemdUnitName).CombinedOutput(); err != nil {
+		return fmt.Errorf("systemctl restart %s: %w (%s)", webuiSystemdUnitName, err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}

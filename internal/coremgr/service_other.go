@@ -47,3 +47,7 @@ func platformInstallWebUIService(_ context.Context, _ WebUIServiceOptions) error
 func platformUninstallWebUIService(_ context.Context) error {
 	return fmt.Errorf("OS service removal is unsupported on this platform")
 }
+
+func platformRestartWebUIService(_ context.Context) error {
+	return fmt.Errorf("OS service restart is unsupported on this platform")
+}

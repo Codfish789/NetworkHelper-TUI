@@ -70,6 +70,8 @@
 
     rulesTab: "rules",
     rulesSearch: "",
+    rulesStatusFilter: "all",
+    rulesSort: "default",
     rulesOpenGroups: new Set(),
     rulesInitOpen: false,
     subForceSync: false,
@@ -77,7 +79,11 @@
     cdnProviderTab: "cloudflare",
     proxyNewIp: "",
     proxyIpError: "",
+    proxyCustomProviderId: "",
+    proxyCustomProviderError: "",
+    proxyNetError: "",
     proxyCaHintsOpen: false,
+    firefoxPolicy: null,
 
     activityTab: "diagnostics",
     diagFreshProbe: false,
@@ -90,11 +96,21 @@
     diagTestLoading: false,
     diagTestResult: null,
     diagTestError: "",
+    proxyStats: null,
+    proxyStatsSearch: "",
+    diagHistory: null,
+    expandedProbeRules: new Set(),
 
     settingsAdvancedOpen: false,
     settingsAboutPathsOpen: false,
     webuiFormDirty: false,
     webuiFormDraft: null,
+    resolversDraft: null,
+    resolversFallbackDraft: null,
+    resolversDirty: false,
+    resolversError: "",
+    alertsTesting: false,
+    alertsTestResult: null,
 
     snapshot: null,
     webuiCfg: { ...DEFAULT_WEBUI_CFG },
@@ -300,6 +316,18 @@
     if (s === "" || !/^-?\d+$/.test(s)) return null;
     const n = Number(s);
     return Number.isSafeInteger(n) ? n : null;
+  }
+
+  function parseStrictFloat(raw) {
+    const s = String(raw ?? "").trim();
+    if (s === "" || !/^-?\d+(?:\.\d+)?$/.test(s)) return null;
+    const n = Number(s);
+    return Number.isFinite(n) ? n : null;
+  }
+
+  function isValidCustomProviderID(raw) {
+    const s = String(raw ?? "").trim();
+    return /^[a-z0-9][a-z0-9-]{1,31}$/.test(s);
   }
 
   function parseStrictIPv4(raw) {
@@ -717,9 +745,9 @@
       return Boolean(state.hostsRawDirty);
     }
     if (page === "settings") {
-      const settingsKeys = ["scheduler", "speedTestSchedule", "ipAutoUpdate", "advanced"];
+      const settingsKeys = ["scheduler", "speedTestSchedule", "ipAutoUpdate", "probeTuning", "alerts", "advanced"];
       const anySettingsDraft = settingsKeys.some((k) => Boolean(state.formDrafts[k]?.dirty));
-      return Boolean(anySettingsDraft || state.webuiFormDirty);
+      return Boolean(anySettingsDraft || state.webuiFormDirty || state.resolversDirty);
     }
     return false;
   }
@@ -757,11 +785,14 @@
     resetApplyTracking();
     state.formDrafts = {};
     state.webuiFormDirty = false;
+    state.resolversDirty = false;
+    state.resolversDraft = null;
+    state.resolversFallbackDraft = null;
     updateDirtyIndicators();
   }
 
   function isUserEditingForm() {
-    if (state.viewFormDirty || state.hostsRawDirty || state.hostsRawStale || state.webuiFormDirty || hasAnyDirtyForm()) {
+    if (state.viewFormDirty || state.hostsRawDirty || state.hostsRawStale || state.webuiFormDirty || state.resolversDirty || hasAnyDirtyForm()) {
       return true;
     }
     const active = document.activeElement;
@@ -887,6 +918,14 @@
     state.diagTestLoading = false;
     state.diagTestResult = null;
     state.diagTestError = "";
+    state.proxyStats = null;
+    state.proxyStatsSearch = "";
+    state.diagHistory = null;
+    state.expandedProbeRules = new Set();
+    state.firefoxPolicy = null;
+    state.proxyCustomProviderId = "";
+    state.proxyCustomProviderError = "";
+    state.proxyNetError = "";
     state.proxyUpstreams = null;
     state.proxySniCache = null;
     state.logsList = [];
@@ -901,6 +940,12 @@
     state.viewFormDirty = false;
     state.webuiFormDirty = false;
     state.webuiFormDraft = null;
+    state.resolversDraft = null;
+    state.resolversFallbackDraft = null;
+    state.resolversDirty = false;
+    state.resolversError = "";
+    state.alertsTesting = false;
+    state.alertsTestResult = null;
     state.formDrafts = {};
     resetApplyTracking();
     state.updateInfo = null;
@@ -1012,6 +1057,32 @@
         updateVersionBadge();
       }
     } catch {}
+  }
+
+  async function proxyStats(limit = 50, signal) {
+    const q = typeof limit === "number" && limit > 0 ? `?limit=${encodeURIComponent(String(limit))}` : "";
+    return api("GET", `/api/v1/proxy/stats${q}`, undefined, { signal });
+  }
+
+  async function resetProxyStats() {
+    return api("DELETE", "/api/v1/proxy/stats");
+  }
+
+  async function diagnosticsHistory(limit = 50, signal) {
+    const q = typeof limit === "number" && limit > 0 ? `?limit=${encodeURIComponent(String(limit))}` : "";
+    return api("GET", `/api/v1/diagnostics/history${q}`, undefined, { signal });
+  }
+
+  async function caFirefoxPolicy(signal) {
+    return api("GET", "/api/v1/ca/firefox-policy", undefined, { signal });
+  }
+
+  async function testAlerts() {
+    return api("POST", "/api/v1/alerts/test", {});
+  }
+
+  async function restartWebUI() {
+    return api("POST", "/webui/restart", {});
   }
 
   async function loadBackups(signal) {
@@ -1379,6 +1450,8 @@
     next.lastResults = asArray(next.lastResults).map((r) => ({
       ...r,
       cdnProviders: asArray(r.cdnProviders),
+      selections: asArray(r.selections),
+      candidates: asArray(r.candidates),
     }));
     next.hosts = {
       path: "",
@@ -1393,6 +1466,13 @@
       running: false,
       listen: "",
       httpListen: "",
+      forwardListen: "",
+      forwardListenError: "",
+      forwardConns: 0,
+      blockQuic: false,
+      quicBlockedCount: 0,
+      bytesIn: 0,
+      bytesOut: 0,
       sniMode: "auto",
       allowAll: false,
       allowedCount: 0,
@@ -1403,6 +1483,16 @@
       tunneledConns: 0,
       certCacheSize: 0,
       ...(next.proxy || {}),
+      extraPorts: asArray(next.proxy?.extraPorts),
+    };
+    next.alerts = {
+      enabled: false,
+      provider: "webhook",
+      urlConfigured: false,
+      tokenConfigured: false,
+      sentCount: 0,
+      failedCount: 0,
+      ...(next.alerts || {}),
     };
     next.ca = {
       exists: false,
@@ -1758,6 +1848,8 @@
     formatShortTime,
     pickEarliestNextTime,
     parseStrictInt,
+    parseStrictFloat,
+    isValidCustomProviderID,
     isValidPublicIP,
     isRoutablePublicIP: isValidPublicIP,
     isValidHostsIP,
@@ -1789,6 +1881,12 @@
     connectLogSSE,
     clearSessionState,
     api,
+    proxyStats,
+    resetProxyStats,
+    diagnosticsHistory,
+    caFirefoxPolicy,
+    testAlerts,
+    restartWebUI,
     loadWebUIConfig,
     updateVersionBadge,
     updateSseChrome,

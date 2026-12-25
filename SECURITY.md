@@ -6,7 +6,7 @@
 
 | Version | Supported |
 | :--- | :---: |
-| `1.6.x` | Yes |
+| `1.8.x` | Yes |
 
 ## Reporting a Vulnerability
 
@@ -14,9 +14,13 @@ Please report security vulnerabilities privately via GitHub Security Advisories 
 
 ## Security Architecture & Guarantees
 
-- **WebUI Binding & Authentication**:
-  - By default, the built-in WebUI binds strictly to loopback (`127.0.0.1:35567`) and requires Bearer token authentication (auto-generating a 192-bit ephemeral session token delivered via the launch URL fragment `#token=...`). Disabling authentication on loopback (`--webui-auth=false` or `requireAuth: false`) is an explicit opt-in that emits a startup warning when proxying to Core and restricts unauthenticated configuration changes.
-  - Listen address, non-loopback LAN binding (`allowLan`, which requires `requireAuth`), Bearer token authentication (`requireAuth`, static printable-ASCII token `>= 16` chars or ephemeral session token), and HTTPS TLS certificates can be configured via `webui.json`, CLI flags, TUI, or the WebUI Settings page.
+- **Single-Machine Loopback Data-Plane Boundary**:
+  - Core data-plane listeners (`proxyListen`, `proxyHttpListen`, `forwardListen` HTTP CONNECT/SOCKS5, `extraPorts`, `loopbackIP`, and `dnsServer.listen`) are validated strictly as loopback-only addresses in both `nhctl` CLI/TUI/WebUI and `NetworkHelper-Core`.
+  - When `passthrough` SNI mode is selected, TLS ClientHello fragmentation occurs without MITM decryption, eliminating the need to trust a local Root CA.
+- **WebUI Binding, TLS & Authentication**:
+  - By default, the built-in WebUI binds strictly to loopback (`127.0.0.1:35567`) and requires Bearer token authentication (`requireAuth: true`, auto-generating a 192-bit ephemeral session token delivered via the launch URL fragment `#token=...`). Disabling authentication on loopback (`--webui-auth=false` or `requireAuth: false`) is an explicit opt-in that emits a startup warning when proxying to Core and blocks sensitive browser mutations (`POST /webui/restart`, `POST /webui/update/apply`, LAN/TLS/token changes) with `403 FORBIDDEN_UNAUTH_CHANGE`.
+  - Listen address, non-loopback LAN binding (`allowLan`, which requires `requireAuth`), loopback reverse-proxy trust (`trustProxy`), Bearer token authentication (`requireAuth`, static printable-ASCII token `>= 16` chars or ephemeral session token), and HTTPS TLS certificates can be configured via `webui.json`, `nhctl webui config`, CLI flags, TUI, or the WebUI Settings page.
+  - `nhctl webui tls-init` generates an ECDSA P-256 self-signed certificate and private key using Go stdlib only, rejecting symlinks/reparse points and enforcing `0600` permissions (Unix) or owner/SYSTEM/Administrators DACL (Windows) on `webui-key.pem`.
   - Invalid or unknown-field `webui.json` files fail closed (exit `2`) when launching `nhctl webui` / `nhctl tui` so security settings are never silently downgraded.
   - When authentication is enabled, browser SSE connections exchange their Bearer token via `POST /webui/sse-ticket` for a short-lived single-use ticket (`30s`) rather than passing long-lived secrets in query strings.
 - **Always-On Browser & Cross-Origin Defenses**:
@@ -24,7 +28,7 @@ Please report security vulnerabilities privately via GitHub Security Advisories 
   - DNS-rebinding `Host` validation rejects non-loopback `Host` headers whenever `allowLan` is false.
   - All `/api/v1/*` and `/webui/*` endpoints enforce exact scheme + host `Origin` matching, `Sec-Fetch-Site` verification on all methods (including `GET`/`HEAD`), path-traversal rejection, `Cache-Control: no-store`, and `X-NH-Control: 1` on mutating requests.
 - **Secret & IPC Handling**:
-  - Control secrets are never accepted as raw CLI arguments (`argv`); use `--secret-file` / `--webui-token-file` (regular non-symlink single-line files) or `NETWORKHELPER_SECRET` / `NETWORKHELPER_WEBUI_TOKEN`.
+  - Control secrets and alert delivery tokens are never accepted as raw CLI arguments (`argv`) or echoed in API JSON snapshots; use `--secret-file` / `--webui-token-file` / `--token-file` (regular non-symlink single-line files) or `NETWORKHELPER_SECRET` / `NETWORKHELPER_WEBUI_TOKEN`.
   - `NetworkHelper-Core` secrets discovered from `core-endpoint.json` are injected server-side by the WebUI proxy and never exposed to browsers.
   - The API client uses OS-authenticated local IPC (Unix Domain Socket with `SO_PEERCRED` / `LOCAL_PEERCRED` peer UID verification or Windows Named Pipe with `SECURITY_ANONYMOUS` and server Owner SID verification) authoritatively whenever an IPC endpoint is configured or discovered, without silently downgrading to TCP.
 - **OS Service & Self-Update Hardening**:

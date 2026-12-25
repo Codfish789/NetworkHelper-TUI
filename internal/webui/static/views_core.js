@@ -15,11 +15,15 @@
     isValidPublicIP,
     isValidHostsIP,
     isValidHostsDomain,
+    isValidLoopbackListen,
+    isValidCustomProviderID,
     isPassthroughMode,
+    parseStrictInt,
     downloadFile,
     copyText,
     toast,
     api,
+    caFirefoxPolicy,
     hasAnyDirtyForm,
     updateDirtyIndicators,
     loadBackups,
@@ -63,6 +67,8 @@
     { id: "akamai", name: "Akamai", sample: "23.32.240.1" },
     { id: "gcore", name: "Gcore", sample: "92.223.64.1", defaultSource: "https://api.gcore.com/cdn/public-ip-list" },
     { id: "bunny", name: "Bunny CDN", sample: "185.152.64.1", defaultSource: "https://api.bunny.net/system/edgeserverlist" },
+    { id: "google-gfe", name: "Google GFE", sample: "142.250.190.46", defaultSource: "https://www.gstatic.com/ipranges/goog.json" },
+    { id: "azure-frontdoor", name: "Azure Front Door", sample: "13.107.246.40" },
   ];
 
   function renderJobCardHtml(job) {
@@ -778,7 +784,21 @@
     return "globe";
   }
 
-  function buildGroupedRules(rules, query) {
+  function matchesRuleStatusFilter(rule, res, statusFilter) {
+    if (!statusFilter || statusFilter === "all") return true;
+    if (statusFilter === "disabled") return !rule.enabled;
+    if (!rule.enabled) return false;
+    const st = String(res?.status || "").toLowerCase();
+    if (statusFilter === "ok") {
+      return st === "ok" || st === "reused" || Boolean(res?.sniRescued);
+    }
+    if (statusFilter === "no_candidate") {
+      return st === "no_candidate" || st === "fail" || st === "failed" || st === "error" || st === "sni_blocked";
+    }
+    return true;
+  }
+
+  function buildGroupedRules(rules, query, resultByRule = new Map(), statusFilter = "all", sortMode = "default") {
     const q = String(query || "").trim().toLowerCase();
     const order = [];
     const byName = new Map();
@@ -790,6 +810,9 @@
       st.total += 1;
       if (rule.enabled) st.enabled += 1;
       counts.set(groupName, st);
+
+      const res = resultByRule.get(rule.id);
+      if (!matchesRuleStatusFilter(rule, res, statusFilter)) continue;
 
       if (q) {
         const matches =
@@ -808,6 +831,18 @@
 
     return order.map((name) => {
       const list = byName.get(name);
+      if (sortMode === "latency") {
+        list.sort((a, b) => {
+          const ra = resultByRule.get(a.id);
+          const rb = resultByRule.get(b.id);
+          const la = (typeof ra?.bestLatencyMs === "number" && Number.isFinite(ra.bestLatencyMs) && ra.bestLatencyMs > 0) ? ra.bestLatencyMs : Infinity;
+          const lb = (typeof rb?.bestLatencyMs === "number" && Number.isFinite(rb.bestLatencyMs) && rb.bestLatencyMs > 0) ? rb.bestLatencyMs : Infinity;
+          if (la !== lb) return la - lb;
+          return String(a.name || a.id || "").localeCompare(String(b.name || b.id || ""));
+        });
+      } else if (sortMode === "name") {
+        list.sort((a, b) => String(a.name || a.id || "").localeCompare(String(b.name || b.id || "")));
+      }
       const st = counts.get(name) || { total: list.length, enabled: 0 };
       return { name, rules: list, totalCount: st.total, enabledCount: st.enabled };
     });
@@ -819,13 +854,13 @@
     asArray(snap.lastResults).forEach((r) => {
       if (r && r.ruleId) resultByRule.set(r.ruleId, r);
     });
-    const sections = buildGroupedRules(rules, state.rulesSearch);
+    const sections = buildGroupedRules(rules, state.rulesSearch, resultByRule, state.rulesStatusFilter, state.rulesSort);
     if (!state.rulesInitOpen && sections.length > 0) {
       state.rulesOpenGroups = new Set([sections[0].name]);
       state.rulesInitOpen = true;
     }
 
-    const searching = state.rulesSearch.trim().length > 0;
+    const searching = state.rulesSearch.trim().length > 0 || state.rulesStatusFilter !== "all";
     const hasActiveJob = Boolean(snap.activeJob && (snap.activeJob.status === "running" || snap.activeJob.status === "queued" || snap.activeJob.status === "canceling"));
 
     if (sections.length === 0) {
@@ -1063,11 +1098,30 @@
           </div>
 
           ${rules.length > 0 ? `
-            <div class="nh-flex-row" style="gap:6px;font-size:12px">
-              <span style="color:var(--muted);margin-right:4px">${esc(t("rules.presetsLabel"))}</span>
-              ${SCENE_PRESETS.map((p) => `
-                <button type="button" class="nh-btn nh-btn-secondary nh-btn-xs" data-preset="${esc(p.id)}">${esc(t(p.labelKey))}</button>
-              `).join("")}
+            <div class="nh-rules-filterbar">
+              <div class="nh-flex-row" style="gap:6px;font-size:12px">
+                <span style="color:var(--muted);margin-right:2px">${esc(t("rules.presetsLabel"))}</span>
+                ${SCENE_PRESETS.map((p) => `
+                  <button type="button" class="nh-btn nh-btn-secondary nh-btn-xs" data-preset="${esc(p.id)}">${esc(t(p.labelKey))}</button>
+                `).join("")}
+              </div>
+              <div class="nh-flex-row" style="gap:8px">
+                <div class="nh-flex-row" style="gap:4px" role="group" aria-label="${esc(t("rules.filterStatusLabel"))}">
+                  ${[
+                    { id: "all", label: t("rules.filterAll") },
+                    { id: "ok", label: t("rules.filterOk") },
+                    { id: "no_candidate", label: t("rules.filterNoCandidate") },
+                    { id: "disabled", label: t("rules.filterDisabled") },
+                  ].map((f) => `
+                    <button type="button" class="nh-filter-pill" data-rules-status="${f.id}" aria-pressed="${state.rulesStatusFilter === f.id ? "true" : "false"}">${esc(f.label)}</button>
+                  `).join("")}
+                </div>
+                <select id="rulesSortSelect" class="nh-select nh-select-surface nh-input-sm" aria-label="${esc(t("rules.sortLabel"))}">
+                  <option value="default" ${state.rulesSort === "default" ? "selected" : ""}>${esc(t("rules.sortDefault"))}</option>
+                  <option value="latency" ${state.rulesSort === "latency" ? "selected" : ""}>${esc(t("rules.sortLatency"))}</option>
+                  <option value="name" ${state.rulesSort === "name" ? "selected" : ""}>${esc(t("rules.sortName"))}</option>
+                </select>
+              </div>
             </div>
           ` : ""}
 
@@ -1171,6 +1225,29 @@
         $("btnRulesSearchClear").onclick = () => {
           state.rulesSearch = "";
           if (W.renderView) W.renderView();
+        };
+      }
+      root.querySelectorAll("[data-rules-status]").forEach((btn) => {
+        btn.onclick = () => {
+          const next = btn.dataset.rulesStatus || "all";
+          if (next === state.rulesStatusFilter) return;
+          state.rulesStatusFilter = next;
+          root.querySelectorAll("[data-rules-status]").forEach((b) => {
+            b.setAttribute("aria-pressed", b === btn ? "true" : "false");
+          });
+          if (drawersHost) {
+            drawersHost.innerHTML = renderRulesListContent(snap);
+            wireRulesDrawerEvents(drawersHost, rules);
+          }
+        };
+      });
+      if ($("rulesSortSelect")) {
+        $("rulesSortSelect").onchange = () => {
+          state.rulesSort = $("rulesSortSelect").value || "default";
+          if (drawersHost) {
+            drawersHost.innerHTML = renderRulesListContent(snap);
+            wireRulesDrawerEvents(drawersHost, rules);
+          }
         };
       }
       if ($("btnRulesProbe")) {
@@ -1338,8 +1415,9 @@
     const cfgCdnMap = (snap.config?.probe?.cdnCustomIPs && typeof snap.config.probe.cdnCustomIPs === "object")
       ? snap.config.probe.cdnCustomIPs
       : {};
+    let list;
     if (fromCore.length > 0) {
-      return fromCore.map((p) => {
+      list = fromCore.map((p) => {
         const meta = DEFAULT_CDN_PROVIDERS.find((m) => m.id === p.id);
         return {
           ...p,
@@ -1349,30 +1427,60 @@
           sampleIps: asArray(p.sampleIps),
         };
       });
+    } else {
+      list = DEFAULT_CDN_PROVIDERS.map((meta) => (
+        meta.id === "cloudflare"
+          ? {
+              id: meta.id,
+              name: meta.name,
+              source: cf.source || meta.defaultSource || "",
+              origin: cf.origin || "builtin",
+              poolSize: cf.poolSize || 0,
+              customIps: asArray(cf.customIps).length ? asArray(cf.customIps) : asArray(cfgCdnMap.cloudflare),
+              sampleIps: asArray(cf.sampleIps),
+              updatedAt: cf.updatedAt,
+              lastError: cf.lastError,
+            }
+          : {
+              id: meta.id,
+              name: meta.name,
+              source: meta.defaultSource || "",
+              origin: "builtin",
+              poolSize: 0,
+              customIps: asArray(cfgCdnMap[meta.id]),
+              sampleIps: [],
+            }
+      ));
     }
-    return DEFAULT_CDN_PROVIDERS.map((meta) => (
-      meta.id === "cloudflare"
-        ? {
-            id: meta.id,
-            name: meta.name,
-            source: cf.source || meta.defaultSource || "",
-            origin: cf.origin || "builtin",
-            poolSize: cf.poolSize || 0,
-            customIps: asArray(cf.customIps).length ? asArray(cf.customIps) : asArray(cfgCdnMap.cloudflare),
-            sampleIps: asArray(cf.sampleIps),
-            updatedAt: cf.updatedAt,
-            lastError: cf.lastError,
-          }
-        : {
-            id: meta.id,
-            name: meta.name,
-            source: meta.defaultSource || "",
-            origin: "builtin",
-            poolSize: 0,
-            customIps: asArray(cfgCdnMap[meta.id]),
-            sampleIps: [],
-          }
-    ));
+    const seen = new Set(list.map((item) => item.id));
+    for (const key of Object.keys(cfgCdnMap).sort()) {
+      const id = String(key || "").trim().toLowerCase();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      list.push({
+        id,
+        name: id,
+        source: "",
+        origin: "custom",
+        poolSize: asArray(cfgCdnMap[key]).length,
+        customIps: asArray(cfgCdnMap[key]),
+        sampleIps: [],
+        custom: true,
+      });
+    }
+    if (state.proxyCustomProviderId && !seen.has(state.proxyCustomProviderId)) {
+      list.push({
+        id: state.proxyCustomProviderId,
+        name: state.proxyCustomProviderId,
+        source: "",
+        origin: "custom",
+        poolSize: 0,
+        customIps: [],
+        sampleIps: [],
+        custom: true,
+      });
+    }
+    return list;
   }
 
   function readConfiguredSniMode(snap) {
@@ -1411,6 +1519,10 @@
     const originLabel = providerOrigin === "remote" ? t("proxy.originRemote") : (providerOrigin === "cache" ? t("proxy.originCache") : t("proxy.originBuiltin"));
     const providerSource = String(activeProvider.source || "").trim();
     const providerUpdated = formatShortTime(activeProvider.updatedAt);
+    const cfgForwardListen = String(snap.config?.proxy?.forwardListen ?? p.forwardListen ?? "").trim();
+    const cfgExtraPorts = asArray(snap.config?.proxy?.extraPorts ?? p.extraPorts).filter((n) => Number.isInteger(Number(n)) && Number(n) > 0);
+    const cfgBlockQuic = typeof snap.config?.proxy?.blockQuic === "boolean" ? snap.config.proxy.blockQuic : Boolean(p.blockQuic);
+    const ffPolicy = state.firefoxPolicy;
 
     const caHints = [
       { label: "Python (requests / pip)", cmd: `REQUESTS_CA_BUNDLE="${caCertPath}"` },
@@ -1427,6 +1539,7 @@
 
         ${p.lastError ? `<div class="nh-alert nh-alert-danger nh-banner" role="alert">${icon("alert", "", 15)}<span>${esc(p.lastError)}</span></div>` : ""}
         ${p.httpListenError ? `<div class="nh-alert nh-alert-warn nh-banner" id="proxyHttpListenError" role="alert">${icon("alert", "", 15)}<span>${esc(t("proxy.httpListenErrorBanner", { error: p.httpListenError }))}</span></div>` : ""}
+        ${p.forwardListenError ? `<div class="nh-alert nh-alert-warn nh-banner" id="proxyForwardListenError" role="alert">${icon("alert", "", 15)}<span>${esc(t("proxy.forwardListenErrorBanner", { error: p.forwardListenError }))}</span></div>` : ""}
         ${ca.error ? `<div class="nh-alert nh-alert-warn nh-banner" role="alert">${icon("alert", "", 15)}<span>${esc(ca.error)}</span></div>` : ""}
         ${p.restartRequired ? `
           <div class="nh-alert nh-alert-warn nh-banner nh-flex-between" style="align-items:center">
@@ -1471,7 +1584,7 @@
             <div>
               <div style="font-size:11px;color:var(--muted)">${esc(t("proxy.requests"))}</div>
               <div class="tabular-nums" style="font-size:13px;font-weight:600;margin-top:2px">${esc((p.httpsRequests || 0) + (p.httpRequests || 0))}</div>
-              <div class="tabular-nums" style="font-size:11px;color:var(--muted);margin-top:2px">${esc(t("proxy.certCacheSize", { count: p.certCacheSize || 0 }))}</div>
+              <div class="tabular-nums" style="font-size:11px;color:var(--muted);margin-top:2px">${(p.bytesIn || p.bytesOut) ? `${esc(fmtBytes(p.bytesIn || 0))} ↓ / ${esc(fmtBytes(p.bytesOut || 0))} ↑` : esc(t("proxy.certCacheSize", { count: p.certCacheSize || 0 }))}</div>
             </div>
             <div>
               <div style="font-size:11px;color:var(--muted)">${esc(t("proxy.allowlist"))}</div>
@@ -1486,6 +1599,40 @@
               ${allowedDomains.map((dom) => `<span class="nh-chip mono" style="font-size:11px;padding:2px 6px">${esc(dom)}</span>`).join("")}
             </div>
           ` : ""}
+        </div>
+
+        <div class="nh-card nh-card-clip" id="proxyPhase3Card">
+          <div class="nh-card-head">
+            <div>
+              <h2 class="nh-card-title">${esc(t("proxy.listenersTitle"))}</h2>
+              <p style="font-size:12px;color:var(--text-secondary);margin-top:2px">${esc(t("proxy.listenersDesc"))}</p>
+            </div>
+            <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="btnProxyNetSave">${icon("save", "", 13)}<span>${esc(t("common.save"))}</span></button>
+          </div>
+          <div class="nh-card-subtle nh-stack-sm" style="padding:14px 20px">
+            <div class="nh-grid-2" style="gap:12px">
+              <label class="nh-field">
+                <span class="nh-field-label">${esc(t("proxy.forwardListenLabel"))}</span>
+                <input id="proxyForwardListen" class="nh-input nh-input-sm mono" value="${esc(cfgForwardListen)}" placeholder="127.0.0.1:10808" />
+                <span style="font-size:11px;color:var(--muted)">${esc(t("proxy.forwardListenHint"))}${p.forwardConns > 0 ? ` · ${esc(t("proxy.forwardConnsCount", { count: p.forwardConns }))}` : ""}</span>
+              </label>
+              <label class="nh-field">
+                <span class="nh-field-label">${esc(t("proxy.extraPortsLabel"))}</span>
+                <input id="proxyExtraPorts" class="nh-input nh-input-sm mono" value="${esc(cfgExtraPorts.join(", "))}" placeholder="8443, 9443" />
+                <span style="font-size:11px;color:var(--muted)">${esc(t("proxy.extraPortsHint"))}</span>
+              </label>
+            </div>
+            <div class="nh-flex-between" style="padding-top:4px">
+              <div>
+                <div style="font-size:12.5px;font-weight:500">${esc(t("proxy.blockQuicTitle"))}</div>
+                <div style="font-size:11.5px;color:var(--text-secondary)">${esc(t("proxy.blockQuicDesc"))}${p.quicBlockedCount > 0 ? ` · ${esc(t("proxy.quicBlockedCount", { count: p.quicBlockedCount }))}` : ""}</div>
+              </div>
+              <button type="button" role="switch" id="proxyBlockQuic" class="nh-switch" aria-checked="${cfgBlockQuic ? "true" : "false"}" aria-label="${esc(t("proxy.blockQuicTitle"))}">
+                <span class="nh-switch-thumb"></span>
+              </button>
+            </div>
+            <div id="proxyNetError" class="nh-alert nh-alert-danger ${state.proxyNetError ? "" : "hidden"}" role="alert">${esc(state.proxyNetError)}</div>
+          </div>
         </div>
 
         <div class="nh-card nh-card-clip">
@@ -1572,6 +1719,27 @@
                   </div>
                 ` : ""}
               </div>
+              <div class="nh-stack-sm" style="padding-top:4px;border-top:1px solid var(--divider)">
+                <div class="nh-flex-between">
+                  <span style="font-size:11.5px;font-weight:500;color:var(--text)">${esc(t("proxy.firefoxPolicyTitle"))}</span>
+                  <div class="nh-flex-row" style="gap:6px">
+                    <button type="button" class="nh-btn nh-btn-secondary nh-btn-xs" id="btnLoadFirefoxPolicy">${icon("code", "", 12)}<span>${esc(t("proxy.firefoxPolicyLoad"))}</span></button>
+                    ${ffPolicy?.policyJson ? `<button type="button" class="nh-btn nh-btn-ghost nh-btn-xs" id="btnCopyFirefoxPolicy">${icon("copy", "", 12)}<span>${esc(t("common.copy"))}</span></button>` : ""}
+                  </div>
+                </div>
+                ${ffPolicy?.policyJson ? `
+                  <div id="firefoxPolicyBox" class="nh-stack-sm" style="gap:6px">
+                    <pre class="nh-pre-box" style="max-height:140px;padding:8px 10px;font-size:11px">${esc(ffPolicy.policyJson)}</pre>
+                    ${ffPolicy.paths && typeof ffPolicy.paths === "object" ? `
+                      <div class="nh-stack-sm" style="gap:3px;font-size:11px;color:var(--text-secondary)">
+                        ${Object.entries(ffPolicy.paths).map(([osName, pathVal]) => `
+                          <div><strong style="text-transform:capitalize">${esc(osName)}:</strong> <span class="mono">${esc(pathVal)}</span></div>
+                        `).join("")}
+                      </div>
+                    ` : ""}
+                  </div>
+                ` : ""}
+              </div>
             </div>
           ` : ""}
 
@@ -1653,6 +1821,17 @@
                     </span>
                   `).join("")}
                 </div>`}
+
+            <div class="nh-stack-sm" style="padding-top:10px;border-top:1px solid var(--divider);gap:6px">
+              <div class="nh-flex-row">
+                <input id="proxyCustomProviderInput" class="nh-input nh-input-sm mono" style="flex:1;min-width:180px" placeholder="${esc(t("proxy.customProviderPlaceholder"))}" aria-label="${esc(t("proxy.customProviderAdd"))}" />
+                <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnAddCustomProvider">
+                  ${icon("plus", "", 13)}
+                  <span>${esc(t("proxy.customProviderAdd"))}</span>
+                </button>
+              </div>
+              <div id="proxyCustomProviderError" class="nh-alert nh-alert-danger ${state.proxyCustomProviderError ? "" : "hidden"}" role="alert">${esc(state.proxyCustomProviderError)}</div>
+            </div>
           </div>
         </div>
       </div>
@@ -1670,6 +1849,82 @@
     };
     if ($("btnProxyRestart")) $("btnProxyRestart").onclick = doRestart;
     if ($("btnProxyRestartBanner")) $("btnProxyRestartBanner").onclick = doRestart;
+
+    // Phase-3 Forward Proxy, Extra Ports & Block QUIC
+    if ($("proxyBlockQuic")) {
+      $("proxyBlockQuic").onclick = () => {
+        const next = $("proxyBlockQuic").getAttribute("aria-checked") !== "true";
+        $("proxyBlockQuic").setAttribute("aria-checked", next ? "true" : "false");
+      };
+    }
+    if ($("btnProxyNetSave")) {
+      $("btnProxyNetSave").onclick = async () => {
+        const showErr = (m) => {
+          state.proxyNetError = m;
+          if ($("proxyNetError")) {
+            $("proxyNetError").textContent = m;
+            if (m) $("proxyNetError").classList.remove("hidden");
+            else $("proxyNetError").classList.add("hidden");
+          }
+        };
+        const rawFwd = String($("proxyForwardListen")?.value || "").trim();
+        const fwdVal = rawFwd.toLowerCase() === "off" ? "" : rawFwd;
+        if (fwdVal && !isValidLoopbackListen(fwdVal)) {
+          showErr(t("proxy.forwardListenInvalid"));
+          return;
+        }
+        const rawExtra = String($("proxyExtraPorts")?.value || "").trim();
+        const extraPorts = [];
+        const seenPorts = new Set();
+        if (rawExtra && rawExtra.toLowerCase() !== "none" && rawExtra !== "-") {
+          for (const tok of rawExtra.split(/[,\s]+/).filter(Boolean)) {
+            const port = parseStrictInt(tok);
+            if (port === null || port < 1 || port > 65535) {
+              showErr(t("proxy.extraPortsInvalid"));
+              return;
+            }
+            if (!seenPorts.has(port)) {
+              seenPorts.add(port);
+              extraPorts.push(port);
+            }
+          }
+        }
+        if (extraPorts.length > 8) {
+          showErr(t("proxy.extraPortsInvalid"));
+          return;
+        }
+        const blockQuic = $("proxyBlockQuic")?.getAttribute("aria-checked") === "true";
+        showErr("");
+        try {
+          await api("PATCH", "/api/v1/config", {
+            expectedVersion: state.snapshot?.configVersion,
+            proxyForwardListen: fwdVal,
+            proxyExtraPorts: extraPorts,
+            proxyBlockQuic: blockQuic,
+          });
+          toast(t("toast.proxyUpdated"));
+          await loadSnapshot();
+        } catch (e) {
+          showErr(e.message);
+          toast(t("toast.actionFailed", { error: e.message }), true);
+        }
+      };
+    }
+
+    // Firefox Enterprise Policy snippet
+    if ($("btnLoadFirefoxPolicy")) {
+      $("btnLoadFirefoxPolicy").onclick = async () => {
+        try {
+          state.firefoxPolicy = await caFirefoxPolicy();
+          if (W.renderView) W.renderView();
+        } catch (e) {
+          toast(t("toast.actionFailed", { error: e.message }), true);
+        }
+      };
+    }
+    if ($("btnCopyFirefoxPolicy")) {
+      $("btnCopyFirefoxPolicy").onclick = () => copyText(state.firefoxPolicy?.policyJson || "", t("common.copied"));
+    }
 
     if ($("btnProxyToggle")) {
       $("btnProxyToggle").onclick = async () => {
@@ -1922,6 +2177,25 @@
         } catch (e) {
           toast(t("toast.actionFailed", { error: e.message }), true);
         }
+      };
+    }
+    if ($("btnAddCustomProvider")) {
+      $("btnAddCustomProvider").onclick = () => {
+        const raw = String($("proxyCustomProviderInput")?.value || "").trim().toLowerCase();
+        if (!isValidCustomProviderID(raw)) {
+          state.proxyCustomProviderError = t("proxy.customProviderInvalid");
+          if ($("proxyCustomProviderError")) {
+            $("proxyCustomProviderError").textContent = state.proxyCustomProviderError;
+            $("proxyCustomProviderError").classList.remove("hidden");
+          }
+          return;
+        }
+        state.proxyCustomProviderError = "";
+        state.proxyCustomProviderId = raw;
+        state.cdnProviderTab = raw;
+        state.proxyNewIp = "";
+        state.proxyIpError = "";
+        if (W.renderView) W.renderView();
       };
     }
   }

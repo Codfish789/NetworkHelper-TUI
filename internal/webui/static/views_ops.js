@@ -16,6 +16,7 @@
     formatTimestamp,
     formatShortTime,
     parseStrictInt,
+    parseStrictFloat,
     extractHostname,
     isPassthroughMode,
     redactSecretsDeep,
@@ -33,6 +34,11 @@
     updateDirtyIndicators,
     invalidateLogQueries,
     api,
+    proxyStats,
+    resetProxyStats,
+    diagnosticsHistory,
+    testAlerts,
+    restartWebUI,
     fetchLogs,
     hydrateLogs,
     normalizeSnapshot,
@@ -277,6 +283,168 @@
       },
       buildPatch(changed, expectedVersion) {
         return { expectedVersion, ipAutoUpdate: changed };
+      },
+    },
+
+    probeTuning: {
+      bannerId: "ptConflictBanner",
+      errorId: "ptErrorBanner",
+      instant: false,
+      successToastKey: "toast.settingsSaved",
+      fieldKeys: {
+        timeoutMs: "settings.probeTimeoutMs",
+        concurrency: "settings.probeConcurrency",
+        samples: "settings.probeSamples",
+        rounds: "settings.probeRounds",
+        latencyWeight: "settings.scoreLatencyWeight",
+        speedWeight: "settings.scoreSpeedWeight",
+        dualStackLoopback: "settings.dualStackLoopback",
+      },
+      extractFromSnapshot(snap) {
+        const cfgProbe = snap?.config?.probe || {};
+        const cfgScore = snap?.config?.score || {};
+        const cfgHosts = snap?.config?.hosts || {};
+        return {
+          timeoutMs: typeof cfgProbe.timeoutMs === "number" && cfgProbe.timeoutMs > 0 ? cfgProbe.timeoutMs : 2500,
+          concurrency: typeof cfgProbe.concurrency === "number" && cfgProbe.concurrency > 0 ? cfgProbe.concurrency : 16,
+          samples: typeof cfgProbe.samples === "number" && cfgProbe.samples > 0 ? cfgProbe.samples : 3,
+          rounds: typeof cfgProbe.rounds === "number" && cfgProbe.rounds > 0 ? cfgProbe.rounds : 1,
+          latencyWeight: typeof cfgScore.latencyWeight === "number" ? cfgScore.latencyWeight : 0.7,
+          speedWeight: typeof cfgScore.speedWeight === "number" ? cfgScore.speedWeight : 0.3,
+          dualStackLoopback: Boolean(cfgHosts.dualStackLoopback),
+        };
+      },
+      isMounted() {
+        return Boolean($("ptTimeoutMs") && $("ptConcurrency") && $("ptSamples") && $("ptRounds") && $("ptLatencyWeight") && $("ptSpeedWeight") && $("ptDualStackLoopback"));
+      },
+      readDOM() {
+        return {
+          timeoutMs: parseStrictInt($("ptTimeoutMs")?.value ?? ""),
+          concurrency: parseStrictInt($("ptConcurrency")?.value ?? ""),
+          samples: parseStrictInt($("ptSamples")?.value ?? ""),
+          rounds: parseStrictInt($("ptRounds")?.value ?? ""),
+          latencyWeight: parseStrictFloat($("ptLatencyWeight")?.value ?? ""),
+          speedWeight: parseStrictFloat($("ptSpeedWeight")?.value ?? ""),
+          dualStackLoopback: readSwitchChecked("ptDualStackLoopback"),
+        };
+      },
+      validate(v) {
+        if (v.timeoutMs === null || v.timeoutMs < 100 || v.timeoutMs > 30000) return t("settings.validationProbeTimeout");
+        if (v.concurrency === null || v.concurrency < 1 || v.concurrency > 128) return t("settings.validationProbeConcurrency");
+        if (v.samples === null || v.samples < 1 || v.samples > 16) return t("settings.validationProbeSamples");
+        if (v.rounds === null || v.rounds < 1 || v.rounds > 10) return t("settings.validationProbeRounds");
+        if (v.latencyWeight === null || v.latencyWeight < 0 || v.speedWeight === null || v.speedWeight < 0 || (v.latencyWeight === 0 && v.speedWeight === 0)) {
+          return t("settings.validationScoreWeights");
+        }
+        return "";
+      },
+      applyToDOM(v) {
+        if ($("ptTimeoutMs")) $("ptTimeoutMs").value = String(v.timeoutMs ?? 2500);
+        if ($("ptConcurrency")) $("ptConcurrency").value = String(v.concurrency ?? 16);
+        if ($("ptSamples")) $("ptSamples").value = String(v.samples ?? 3);
+        if ($("ptRounds")) $("ptRounds").value = String(v.rounds ?? 1);
+        if ($("ptLatencyWeight")) $("ptLatencyWeight").value = String(v.latencyWeight ?? 0.7);
+        if ($("ptSpeedWeight")) $("ptSpeedWeight").value = String(v.speedWeight ?? 0.3);
+        writeSwitchChecked("ptDualStackLoopback", v.dualStackLoopback);
+      },
+      buildPatch(changed, expectedVersion) {
+        const patch = { expectedVersion };
+        const probe = {};
+        if (changed.timeoutMs !== undefined) probe.timeoutMs = changed.timeoutMs;
+        if (changed.concurrency !== undefined) probe.concurrency = changed.concurrency;
+        if (changed.samples !== undefined) probe.samples = changed.samples;
+        if (changed.rounds !== undefined) probe.rounds = changed.rounds;
+        if (Object.keys(probe).length > 0) patch.probe = probe;
+        const score = {};
+        if (changed.latencyWeight !== undefined) score.latencyWeight = changed.latencyWeight;
+        if (changed.speedWeight !== undefined) score.speedWeight = changed.speedWeight;
+        if (Object.keys(score).length > 0) patch.score = score;
+        if (changed.dualStackLoopback !== undefined) patch.hosts = { dualStackLoopback: changed.dualStackLoopback };
+        return patch;
+      },
+    },
+
+    alerts: {
+      bannerId: "alConflictBanner",
+      errorId: "alErrorBanner",
+      instant: false,
+      successToastKey: "toast.settingsSaved",
+      fieldKeys: {
+        enabled: "settings.alertsTitle",
+        provider: "settings.alertsProvider",
+        url: "settings.alertsUrl",
+        token: "settings.alertsToken",
+        chatId: "settings.alertsChatId",
+        events: "settings.alertsEvents",
+        cooldownSec: "settings.alertsCooldown",
+      },
+      extractFromSnapshot(snap) {
+        const cfg = snap?.config?.alerts || {};
+        const st = snap?.alerts || {};
+        const rawProv = String(cfg.provider || st.provider || "webhook").toLowerCase();
+        const provider = ["webhook", "telegram", "gotify", "bark"].includes(rawProv) ? rawProv : "webhook";
+        const events = asArray(cfg.events).map((s) => String(s || "").trim()).filter(Boolean).sort();
+        return {
+          enabled: typeof cfg.enabled === "boolean" ? cfg.enabled : Boolean(st.enabled),
+          provider,
+          url: String(cfg.url || "").trim(),
+          token: "",
+          chatId: String(cfg.chatId || "").trim(),
+          events,
+          cooldownSec: typeof cfg.cooldownSec === "number" && cfg.cooldownSec >= 0 ? cfg.cooldownSec : 300,
+        };
+      },
+      isMounted() {
+        return Boolean($("alEnabled") && $("alProvider") && $("alUrl") && $("alToken") && $("alChatId") && $("alCooldownSec"));
+      },
+      readDOM() {
+        const events = [];
+        const wrap = $("alEventsGroup");
+        if (wrap && typeof wrap.querySelectorAll === "function") {
+          wrap.querySelectorAll("[data-alert-event]").forEach((btn) => {
+            if (btn.getAttribute("aria-pressed") === "true") {
+              const ev = btn.dataset?.alertEvent || btn.getAttribute("data-alert-event");
+              if (ev) events.push(ev);
+            }
+          });
+        }
+        events.sort();
+        return {
+          enabled: readSwitchChecked("alEnabled"),
+          provider: String($("alProvider")?.value || "webhook"),
+          url: String($("alUrl")?.value || "").trim(),
+          token: String($("alToken")?.value || "").trim(),
+          chatId: String($("alChatId")?.value || "").trim(),
+          events,
+          cooldownSec: parseStrictInt($("alCooldownSec")?.value ?? ""),
+        };
+      },
+      validate(v) {
+        if (!["webhook", "telegram", "gotify", "bark"].includes(v.provider)) return t("settings.validationAlertsProvider");
+        if (v.cooldownSec === null || v.cooldownSec < 0 || v.cooldownSec > 86400) return t("settings.validationAlertsCooldown");
+        if (v.url && !/^https?:\/\/\S+$/i.test(v.url)) return t("settings.validationAlertsUrl");
+        return "";
+      },
+      applyToDOM(v) {
+        writeSwitchChecked("alEnabled", v.enabled);
+        if ($("alProvider")) $("alProvider").value = v.provider || "webhook";
+        if ($("alUrl")) $("alUrl").value = v.url || "";
+        if ($("alToken")) $("alToken").value = v.token || "";
+        if ($("alChatId")) $("alChatId").value = v.chatId || "";
+        if ($("alCooldownSec")) $("alCooldownSec").value = String(v.cooldownSec ?? 300);
+        const set = new Set(asArray(v.events));
+        const wrap = $("alEventsGroup");
+        if (wrap && typeof wrap.querySelectorAll === "function") {
+          wrap.querySelectorAll("[data-alert-event]").forEach((btn) => {
+            const ev = btn.dataset?.alertEvent || btn.getAttribute("data-alert-event");
+            btn.setAttribute("aria-pressed", set.has(ev) ? "true" : "false");
+          });
+        }
+      },
+      buildPatch(changed, expectedVersion) {
+        const alerts = { ...changed };
+        if (alerts.token === "") delete alerts.token;
+        return { expectedVersion, alerts };
       },
     },
 
@@ -527,6 +695,8 @@
       scheduler: { badge: "scDirtyBadge", discard: "scDiscard", save: "scSave" },
       speedTestSchedule: { badge: "stDirtyBadge", discard: "stDiscard", save: "stSave" },
       ipAutoUpdate: { badge: "ipDirtyBadge", discard: "ipDiscard", save: "ipSave" },
+      probeTuning: { badge: "ptDirtyBadge", discard: "ptDiscard", save: "ptSave" },
+      alerts: { badge: "alDirtyBadge", discard: "alDiscard", save: "alSave" },
       advanced: { badge: "advDirtyBadge", discard: "advDiscard", save: "advSave" },
     };
     const ids = map[formId];
@@ -980,6 +1150,213 @@
     return null;
   }
 
+  function renderHistoryChartSvg(points) {
+    const list = asArray(points).filter((pt) => pt && typeof pt === "object");
+    if (list.length === 0) {
+      return `<div class="nh-empty"><p class="nh-empty-msg">${esc(t("activity.historyEmpty"))}</p></div>`;
+    }
+    const W_BOX = 600;
+    const H_BOX = 180;
+    const padL = 46;
+    const padR = 48;
+    const padT = 18;
+    const padB = 28;
+    const plotW = W_BOX - padL - padR;
+    const plotH = H_BOX - padT - padB;
+
+    const latVals = list.map((p) => (typeof p.avgLatencyMs === "number" && p.avgLatencyMs > 0 ? p.avgLatencyMs : 0));
+    const maxLat = Math.max(10, ...latVals);
+    const spdVals = list.map((p) => (typeof p.avgSpeedKBps === "number" && p.avgSpeedKBps > 0 ? p.avgSpeedKBps : 0));
+    const maxSpd = Math.max(0, ...spdVals);
+    const hasSpeed = maxSpd > 0;
+
+    const xAt = (i) => (list.length === 1 ? padL + plotW / 2 : padL + (i / (list.length - 1)) * plotW);
+    const yLat = (v) => padT + plotH - (Math.max(0, v) / maxLat) * plotH;
+    const ySpd = (v) => padT + plotH - (Math.max(0, v) / Math.max(1, maxSpd)) * plotH;
+
+    const latPoints = list.map((p, i) => `${xAt(i).toFixed(1)},${yLat(latVals[i]).toFixed(1)}`).join(" ");
+    const spdPoints = hasSpeed
+      ? list.map((p, i) => `${xAt(i).toFixed(1)},${ySpd(spdVals[i]).toFixed(1)}`).join(" ")
+      : "";
+
+    const gridYs = [0, 0.5, 1].map((frac) => padT + plotH * frac);
+    const firstTs = formatShortTime(list[0].timestamp);
+    const lastTs = formatShortTime(list[list.length - 1].timestamp);
+
+    return `
+      <div class="nh-trend-wrap select-text">
+        <div class="nh-flex-between" style="font-size:11.5px;color:var(--text-secondary);margin-bottom:6px">
+          <div class="nh-flex-row" style="gap:14px">
+            <span class="nh-flex-row" style="gap:6px"><span class="nh-legend-dot" style="background:var(--primary)"></span>${esc(t("activity.historyLatencySeries"))} (max ${esc(maxLat.toFixed(1))} ms)</span>
+            ${hasSpeed ? `<span class="nh-flex-row" style="gap:6px"><span class="nh-legend-dot" style="background:var(--success)"></span>${esc(t("activity.historySpeedSeries"))} (max ${esc(fmtSpeed(maxSpd))})</span>` : ""}
+          </div>
+          <span class="tabular-nums" style="color:var(--muted)">${esc(t("activity.historyPointsCount", { count: list.length }))}</span>
+        </div>
+        <svg class="nh-trend-svg" viewBox="0 0 ${W_BOX} ${H_BOX}" role="img" aria-label="${esc(t("activity.historyTitle"))}">
+          ${gridYs.map((y) => `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W_BOX - padR}" y2="${y.toFixed(1)}" stroke="var(--divider)" stroke-width="1" />`).join("")}
+          <text x="${padL - 6}" y="${padT + 4}" text-anchor="end" fill="var(--muted)" font-size="10">${esc(maxLat.toFixed(0))}ms</text>
+          <text x="${padL - 6}" y="${padT + plotH + 3}" text-anchor="end" fill="var(--muted)" font-size="10">0</text>
+          ${hasSpeed ? `<text x="${W_BOX - padR + 6}" y="${padT + 4}" text-anchor="start" fill="var(--success)" font-size="10">${esc(fmtSpeed(maxSpd))}</text>` : ""}
+          <polyline fill="none" stroke="var(--primary)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" points="${latPoints}" />
+          ${hasSpeed ? `<polyline fill="none" stroke="var(--success)" stroke-width="2" stroke-dasharray="4 3" stroke-linejoin="round" stroke-linecap="round" points="${spdPoints}" />` : ""}
+          ${list.map((p, i) => {
+            const cx = xAt(i).toFixed(1);
+            const cy = yLat(latVals[i]).toFixed(1);
+            const tip = `${formatShortTime(p.timestamp)} · ${p.kind || "probe"} · ${latVals[i].toFixed(1)} ms${spdVals[i] > 0 ? ` · ${fmtSpeed(spdVals[i])}` : ""}`;
+            return `<circle cx="${cx}" cy="${cy}" r="3.2" fill="var(--primary)"><title>${esc(tip)}</title></circle>`;
+          }).join("")}
+          ${hasSpeed ? list.map((p, i) => {
+            if (spdVals[i] <= 0) return "";
+            const cx = xAt(i).toFixed(1);
+            const cy = ySpd(spdVals[i]).toFixed(1);
+            const tip = `${formatShortTime(p.timestamp)} · ${fmtSpeed(spdVals[i])}`;
+            return `<circle cx="${cx}" cy="${cy}" r="2.8" fill="var(--success)"><title>${esc(tip)}</title></circle>`;
+          }).join("") : ""}
+          <text x="${padL}" y="${H_BOX - 6}" text-anchor="start" fill="var(--muted)" font-size="10">${esc(firstTs)}</text>
+          ${list.length > 1 ? `<text x="${W_BOX - padR}" y="${H_BOX - 6}" text-anchor="end" fill="var(--muted)" font-size="10">${esc(lastTs)}</text>` : ""}
+        </svg>
+      </div>
+    `;
+  }
+
+  function renderTrafficTableHtml(stats, query) {
+    if (!stats) {
+      return `<div class="nh-empty"><p class="nh-empty-msg">${esc(t("activity.trafficNotLoaded"))}</p></div>`;
+    }
+    const items = asArray(stats.items);
+    const q = String(query || "").trim().toLowerCase();
+    const filtered = q
+      ? items.filter((d) =>
+          String(d.host || "").toLowerCase().includes(q) ||
+          String(d.lastUpstreamIp || "").toLowerCase().includes(q) ||
+          String(d.lastSniMode || "").toLowerCase().includes(q))
+      : items;
+    if (filtered.length === 0) {
+      return `<div class="nh-empty"><p class="nh-empty-msg">${esc(t("activity.trafficEmpty"))}</p></div>`;
+    }
+    return `
+      <div class="nh-table-wrap select-text">
+        <table class="nh-table">
+          <thead>
+            <tr>
+              <th>${esc(t("activity.colDomain"))}</th>
+              <th class="ta-right">${esc(t("activity.colRequests"))}</th>
+              <th class="ta-right">${esc(t("activity.colErrors"))}</th>
+              <th class="ta-right">${esc(t("activity.colCaRejects"))}</th>
+              <th class="ta-right">${esc(t("activity.colBytes"))}</th>
+              <th class="ta-right">${esc(t("activity.colLatency"))}</th>
+              <th>${esc(t("activity.colSniMode"))}</th>
+              <th>${esc(t("activity.colUpstream"))}</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${filtered.map((d) => `
+              <tr>
+                <td class="mono" style="color:var(--text)">${esc(d.host)}</td>
+                <td class="ta-right mono tabular-nums">${esc(d.requests || 0)}</td>
+                <td class="ta-right mono tabular-nums" style="color:${(d.errors || 0) > 0 ? "var(--danger)" : "var(--text-secondary)"}">${esc(d.errors || 0)}</td>
+                <td class="ta-right mono tabular-nums" style="color:${(d.caTrustErrors || 0) > 0 ? "var(--warn)" : "var(--text-secondary)"}">${esc(d.caTrustErrors || 0)}</td>
+                <td class="ta-right mono tabular-nums">${esc(fmtBytes((d.bytesIn || 0) + (d.bytesOut || 0)))}</td>
+                <td class="ta-right mono tabular-nums">${esc(typeof d.avgLatencyMs === "number" && d.avgLatencyMs > 0 ? fmtMs(d.avgLatencyMs) : "—")}</td>
+                <td>${d.lastSniMode ? `<span class="nh-badge nh-badge-primary">${esc(d.lastSniMode)}</span>` : "—"}</td>
+                <td class="mono" style="font-size:11.5px;color:var(--text-secondary)">${esc(d.lastUpstreamIp || "—")}</td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      </div>
+    `;
+  }
+
+  function renderProbeDetailsHtml(r) {
+    const selections = asArray(r.selections);
+    const candidates = asArray(r.candidates);
+    if (selections.length === 0 && candidates.length === 0) {
+      return `<div style="font-size:12px;color:var(--muted)">${esc(t("activity.probeDetailsEmpty"))}</div>`;
+    }
+    return `
+      <div class="nh-stack-sm">
+        ${selections.length > 0 ? `
+          <div>
+            <div style="font-size:11px;font-weight:600;color:var(--text-secondary);margin-bottom:4px">${esc(t("activity.probeSelectionsTitle"))} (${selections.length})</div>
+            <div class="nh-table-wrap">
+              <table class="nh-table nh-table-compact">
+                <thead>
+                  <tr>
+                    <th>${esc(t("activity.colDomain"))}</th>
+                    <th>IPv4 / IPv6</th>
+                    <th class="ta-right">${esc(t("activity.colLatency"))}</th>
+                    <th class="ta-right">${esc(t("activity.colSpeed"))}</th>
+                    <th>TLS</th>
+                    <th>${esc(t("activity.colSource"))}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${selections.map((sel) => `
+                    <tr>
+                      <td class="mono">${esc(sel.domain)}</td>
+                      <td class="mono" style="color:var(--text-secondary)">${esc([sel.ipv4, sel.ipv6].filter(Boolean).join(" / ") || "—")}</td>
+                      <td class="ta-right mono tabular-nums">${esc(fmtMs(sel.latencyMs))}</td>
+                      <td class="ta-right mono tabular-nums">${esc(fmtSpeed(sel.speedKBps))}</td>
+                      <td><span class="nh-badge ${sel.tlsVerified ? "nh-badge-success" : "nh-badge-neutral"}">${esc(sel.tlsVerified ? t("activity.statusOk") : "—")}</span></td>
+                      <td style="font-size:11px;color:var(--muted)">${esc(sel.source || "—")}</td>
+                    </tr>
+                  `).join("")}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ` : ""}
+        ${candidates.length > 0 ? `
+          <div>
+            <div style="font-size:11px;font-weight:600;color:var(--text-secondary);margin-bottom:4px">${esc(t("activity.probeCandidatesTitle"))} (${candidates.length})</div>
+            <div class="nh-table-wrap">
+              <table class="nh-table nh-table-compact">
+                <thead>
+                  <tr>
+                    <th>IP</th>
+                    <th>${esc(t("activity.colSource"))}</th>
+                    <th class="ta-right">${esc(t("activity.colLatency"))}</th>
+                    <th class="ta-right">${esc(t("activity.colPacketLoss"))}</th>
+                    <th>TLS / ${esc(t("activity.colHttpStatus"))}</th>
+                    <th class="ta-right">${esc(t("activity.colScore"))}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${candidates.map((cand) => {
+                    const lossPct = typeof cand.packetLoss === "number" && Number.isFinite(cand.packetLoss)
+                      ? `${(cand.packetLoss <= 1 ? cand.packetLoss * 100 : cand.packetLoss).toFixed(0)}%`
+                      : "0%";
+                    const tlsBadge = cand.tlsChecked
+                      ? (cand.tlsValid
+                        ? `<span class="nh-badge nh-badge-success">TLS OK</span>`
+                        : `<span class="nh-badge nh-badge-danger" title="${esc(cand.tlsError || "")}">${esc(cand.tlsErrorKind || "fail")}</span>`)
+                      : `<span class="nh-badge nh-badge-neutral">—</span>`;
+                    return `
+                      <tr>
+                        <td class="mono">${esc(cand.ip)}${cand.family ? ` <span style="color:var(--muted);font-size:10px">${esc(cand.family)}</span>` : ""}</td>
+                        <td style="font-size:11px;color:var(--text-secondary)">${esc(cand.source || "—")}</td>
+                        <td class="ta-right mono tabular-nums">${esc(cand.tcpReachable ? fmtMs(cand.tcpLatencyMs) : "—")}</td>
+                        <td class="ta-right mono tabular-nums">${esc(lossPct)}</td>
+                        <td>
+                          <div class="nh-flex-row" style="gap:4px">
+                            ${tlsBadge}
+                            ${cand.httpStatus ? `<span class="nh-badge nh-badge-neutral mono">HTTP ${esc(cand.httpStatus)}</span>` : ""}
+                          </div>
+                        </td>
+                        <td class="ta-right mono tabular-nums">${esc(typeof cand.score === "number" ? cand.score.toFixed(1) : "—")}</td>
+                      </tr>
+                    `;
+                  }).join("")}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        ` : ""}
+      </div>
+    `;
+  }
+
   function renderDiagnosticsTab(snap) {
     const results = asArray(snap.lastResults);
     const health = state.healthReport;
@@ -997,6 +1374,11 @@
     const sniEntries = asArray(state.proxySniCache);
     const proxyDiagLoaded = state.proxyUpstreams !== null || state.proxySniCache !== null;
     const hasActiveJob = Boolean(snap.activeJob && (snap.activeJob.status === "running" || snap.activeJob.status === "queued" || snap.activeJob.status === "canceling"));
+    const trafficStats = state.proxyStats;
+    const sniHitsEntries = trafficStats?.sniHits && typeof trafficStats.sniHits === "object"
+      ? Object.entries(trafficStats.sniHits).sort((a, b) => b[1] - a[1])
+      : [];
+    const historyPoints = state.diagHistory ? asArray(state.diagHistory.points) : null;
 
     return `
       <div class="nh-tab-panel nh-stack">
@@ -1045,6 +1427,7 @@
                 <div class="nh-flex-row" style="gap:8px">
                   <span class="mono" style="font-weight:600;font-size:13px">${esc(domainRep.domain || "")}</span>
                   <span class="nh-badge nh-badge-${domainVerdict.tone}"><span class="nh-dot"></span>${esc(domainVerdict.label)}</span>
+                  ${domainRep.echSupported ? `<span class="nh-badge nh-badge-primary" id="diagDomainEchBadge">ECH</span>` : ""}
                   ${domainRep.httpStatus ? `<span class="nh-badge nh-badge-neutral mono">HTTP ${esc(domainRep.httpStatus)}</span>` : ""}
                   <span class="nh-badge nh-badge-neutral tabular-nums">${esc(Number(domainRep.durationMs || 0))} ms</span>
                 </div>
@@ -1102,10 +1485,20 @@
                     </tr>
                   </thead>
                   <tbody>
-                    ${results.map((r) => `
+                    ${results.map((r) => {
+                      const hasDetails = asArray(r.selections).length > 0 || asArray(r.candidates).length > 0;
+                      const isExpanded = Boolean(r.ruleId && state.expandedProbeRules.has(r.ruleId));
+                      return `
                       <tr>
                         <td>
-                          <div style="font-weight:500">${esc(r.ruleName || r.ruleId)}</div>
+                          <div class="nh-flex-row" style="gap:6px">
+                            ${hasDetails ? `
+                              <button type="button" class="nh-icon-btn nh-probe-expand-btn" data-expand-probe-rule="${esc(r.ruleId)}" aria-expanded="${isExpanded ? "true" : "false"}" aria-label="${esc(t("activity.probeToggleDetails"))} ${esc(r.ruleName || r.ruleId)}">
+                                ${icon(isExpanded ? "chevronDown" : "chevronRight", "", 14)}
+                              </button>
+                            ` : ""}
+                            <span style="font-weight:500">${esc(r.ruleName || r.ruleId)}</span>
+                          </div>
                           ${r.reason ? `<div style="font-size:11px;color:var(--text-secondary);margin-top:2px;word-break:break-word">${esc(r.reason)}</div>` : ""}
                           ${(r.sniBlocked || r.cloudflareActive || r.reused || r.selectedIpv6 || asArray(r.cdnProviders).length > 0) ? `
                             <div class="nh-flex-row" style="margin-top:4px;gap:4px">
@@ -1126,10 +1519,53 @@
                         <td class="ta-right mono tabular-nums" style="color:var(--text-secondary)">${esc(fmtSpeed(r.speedKBps))}</td>
                         <td class="ta-right"><span class="nh-badge nh-badge-${statusTone(r.status, r.sniRescued)}">${esc(r.sniRescued ? t("home.modeSni") : formatStatusLabel(r.status))}</span></td>
                       </tr>
-                    `).join("")}
+                      ${isExpanded ? `
+                        <tr class="nh-probe-detail-row" data-probe-detail="${esc(r.ruleId)}">
+                          <td colspan="6" style="padding:12px 16px;background:var(--surface-subtle)">
+                            ${renderProbeDetailsHtml(r)}
+                          </td>
+                        </tr>
+                      ` : ""}
+                    `;
+                    }).join("")}
                   </tbody>
                 </table>
               </div>`}
+        </div>
+
+        <!-- Latency & Speed Trend Chart -->
+        <div class="nh-card nh-card-clip" id="diagHistoryCard">
+          <div class="nh-card-head">
+            <h2 class="nh-card-title">${esc(t("activity.historyTitle"))}</h2>
+            <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnDiagHistoryRefresh">${icon("refresh", "", 13)}<span>${esc(t("common.refresh"))}</span></button>
+          </div>
+          <div style="padding:14px 20px">
+            ${historyPoints === null
+              ? `<div class="nh-empty" style="padding:24px"><p class="nh-empty-msg">${esc(t("activity.historyNotLoaded"))}</p></div>`
+              : renderHistoryChartSvg(historyPoints)}
+          </div>
+        </div>
+
+        <!-- Live Domain Traffic -->
+        <div class="nh-card nh-card-clip" id="diagTrafficCard">
+          <div class="nh-card-head">
+            <div class="nh-flex-row" style="gap:8px">
+              <h2 class="nh-card-title">${esc(t("activity.trafficTitle"))}</h2>
+              ${trafficStats ? `
+                <span class="nh-badge nh-badge-neutral mono tabular-nums">${esc(fmtBytes(trafficStats.totalBytesIn || 0))} ↓ / ${esc(fmtBytes(trafficStats.totalBytesOut || 0))} ↑</span>
+                ${sniHitsEntries.map(([mode, cnt]) => `<span class="nh-badge nh-badge-primary mono">${esc(mode)}: ${esc(cnt)}</span>`).join("")}
+              ` : ""}
+            </div>
+            <div class="nh-flex-row" style="gap:8px">
+              <div class="nh-search-wrap" style="width:190px">
+                <span class="nh-search-icon">${icon("search", "", 13)}</span>
+                <input id="proxyStatsSearch" class="nh-input nh-input-sm nh-search-input" value="${esc(state.proxyStatsSearch)}" placeholder="${esc(t("activity.trafficSearchPlaceholder"))}" aria-label="${esc(t("activity.trafficSearchPlaceholder"))}" />
+              </div>
+              <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnDiagTrafficRefresh">${icon("refresh", "", 13)}<span>${esc(t("common.refresh"))}</span></button>
+              <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnDiagTrafficReset">${icon("trash", "", 13)}<span>${esc(t("activity.trafficReset"))}</span></button>
+            </div>
+          </div>
+          <div id="diagTrafficTableHost">${renderTrafficTableHtml(trafficStats, state.proxyStatsSearch)}</div>
         </div>
 
         <!-- Health Check Details -->
@@ -1851,6 +2287,49 @@
           } catch (e) { toast(t("toast.actionFailed", { error: e.message }), true); }
         };
       }
+      root.querySelectorAll("[data-expand-probe-rule]").forEach((btn) => {
+        btn.onclick = () => {
+          const rid = btn.dataset.expandProbeRule;
+          if (!rid) return;
+          if (state.expandedProbeRules.has(rid)) state.expandedProbeRules.delete(rid);
+          else state.expandedProbeRules.add(rid);
+          if (W.renderView) W.renderView();
+        };
+      });
+      if ($("btnDiagHistoryRefresh")) {
+        $("btnDiagHistoryRefresh").onclick = async () => {
+          try {
+            state.diagHistory = await diagnosticsHistory(50);
+            if (W.renderView) W.renderView();
+          } catch (e) { toast(t("toast.actionFailed", { error: e.message }), true); }
+        };
+      }
+      if ($("proxyStatsSearch")) {
+        $("proxyStatsSearch").oninput = () => {
+          state.proxyStatsSearch = $("proxyStatsSearch").value;
+          if ($("diagTrafficTableHost")) {
+            $("diagTrafficTableHost").innerHTML = renderTrafficTableHtml(state.proxyStats, state.proxyStatsSearch);
+          }
+        };
+      }
+      if ($("btnDiagTrafficRefresh")) {
+        $("btnDiagTrafficRefresh").onclick = async () => {
+          try {
+            state.proxyStats = await proxyStats(50);
+            if (W.renderView) W.renderView();
+          } catch (e) { toast(t("toast.actionFailed", { error: e.message }), true); }
+        };
+      }
+      if ($("btnDiagTrafficReset")) {
+        $("btnDiagTrafficReset").onclick = async () => {
+          try {
+            await resetProxyStats();
+            state.proxyStats = { items: [], totalBytesIn: 0, totalBytesOut: 0, sniHits: {} };
+            toast(t("toast.trafficReset"));
+            if (W.renderView) W.renderView();
+          } catch (e) { toast(t("toast.actionFailed", { error: e.message }), true); }
+        };
+      }
       if ($("btnDiagBundle")) {
         $("btnDiagBundle").onclick = async () => {
           try {
@@ -2128,6 +2607,9 @@
     ];
 
     let automationHtml = "";
+    let resolversHtml = "";
+    let probeTuningHtml = "";
+    let alertsHtml = "";
     let advancedHtml = "";
     let aboutPathsHtml = "";
 
@@ -2139,16 +2621,22 @@
       const scEntry = ensureFormDraft("scheduler", snap);
       const stEntry = ensureFormDraft("speedTestSchedule", snap);
       const ipEntry = ensureFormDraft("ipAutoUpdate", snap);
+      const ptEntry = ensureFormDraft("probeTuning", snap);
+      const alEntry = ensureFormDraft("alerts", snap);
       const advEntry = ensureFormDraft("advanced", snap);
 
       const scForm = (scEntry.dirty && scEntry.draftValues) ? scEntry.draftValues : scEntry.baseValues;
       const stForm = (stEntry.dirty && stEntry.draftValues) ? stEntry.draftValues : stEntry.baseValues;
       const ipForm = (ipEntry.dirty && ipEntry.draftValues) ? ipEntry.draftValues : ipEntry.baseValues;
+      const ptForm = (ptEntry.dirty && ptEntry.draftValues) ? ptEntry.draftValues : ptEntry.baseValues;
+      const alForm = (alEntry.dirty && alEntry.draftValues) ? alEntry.draftValues : alEntry.baseValues;
       const advForm = (advEntry.dirty && advEntry.draftValues) ? advEntry.draftValues : advEntry.baseValues;
 
       const scConflictMsg = formatConflictMessage("scheduler", scEntry.conflict);
       const stConflictMsg = formatConflictMessage("speedTestSchedule", stEntry.conflict);
       const ipConflictMsg = formatConflictMessage("ipAutoUpdate", ipEntry.conflict);
+      const ptConflictMsg = formatConflictMessage("probeTuning", ptEntry.conflict);
+      const alConflictMsg = formatConflictMessage("alerts", alEntry.conflict);
       const advConflictMsg = formatConflictMessage("advanced", advEntry.conflict);
 
       const hasSchedOverride = Boolean(
@@ -2305,6 +2793,208 @@
                 <span id="ipDirtyBadge" class="nh-badge nh-badge-warn nh-chip-in ${ipEntry.dirty ? "" : "hidden"}">${esc(t("settings.unsavedChanges"))}</span>
                 <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm ${ipEntry.dirty ? "" : "hidden"}" id="ipDiscard">${icon("undo", "", 13)}<span>${esc(t("common.discard"))}</span></button>
                 <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="ipSave" ${ipEntry.dirty ? "" : "disabled"}>${esc(t("common.save"))}</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      `;
+
+      if (!state.resolversDirty || !Array.isArray(state.resolversDraft)) {
+        state.resolversDraft = asArray(snap.config?.resolvers).map((r) => ({
+          name: String(r?.name || ""),
+          type: String(r?.type || "doh").toLowerCase(),
+          address: String(r?.address || ""),
+          serverName: String(r?.serverName || ""),
+          enabled: r?.enabled === undefined ? true : Boolean(r.enabled),
+        }));
+      }
+      if (!state.resolversDirty || state.resolversFallbackDraft === null) {
+        state.resolversFallbackDraft = snap.config?.fallbackToSystem === undefined ? true : Boolean(snap.config.fallbackToSystem);
+      }
+
+      resolversHtml = `
+        <section class="nh-section">
+          <h2 class="nh-section-title">${esc(t("settings.sectionResolvers"))}</h2>
+          <div class="nh-card nh-card-clip" id="resolversSettingsCard">
+            <div class="nh-setting-row">
+              <div class="nh-setting-info">
+                <div class="nh-setting-title">${esc(t("settings.resolversTitle"))}</div>
+                <div class="nh-setting-desc">${esc(t("settings.resolversDesc"))}</div>
+              </div>
+              <div class="nh-setting-ctrl">
+                <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnAddResolver">
+                  ${icon("plus", "", 13)}
+                  <span>${esc(t("settings.resolversAdd"))}</span>
+                </button>
+              </div>
+            </div>
+            <div class="nh-card-subtle nh-stack-sm" style="padding:14px 20px">
+              ${state.resolversDraft.length === 0
+                ? `<p style="font-size:12px;color:var(--muted)">${esc(t("settings.resolversEmpty"))}</p>`
+                : `<div class="nh-stack-sm" style="gap:8px">
+                    ${state.resolversDraft.map((res, idx) => `
+                      <div class="nh-resolver-row" data-resolver-idx="${idx}">
+                        <input class="nh-input nh-input-sm" data-res-idx="${idx}" data-res-field="name" value="${esc(res.name)}" placeholder="${esc(t("settings.resolverNamePlaceholder"))}" aria-label="${esc(t("settings.resolverNamePlaceholder"))}" />
+                        <select class="nh-select nh-input-sm" data-res-idx="${idx}" data-res-field="type" aria-label="${esc(t("settings.resolverTypeLabel"))}">
+                          ${["doh", "dot", "udp", "system"].map((tp) => `<option value="${tp}" ${res.type === tp ? "selected" : ""}>${tp.toUpperCase()}</option>`).join("")}
+                        </select>
+                        <input class="nh-input nh-input-sm mono" data-res-idx="${idx}" data-res-field="address" value="${esc(res.address)}" placeholder="https://1.1.1.1/dns-query" aria-label="${esc(t("settings.resolverAddrPlaceholder"))}" />
+                        <input class="nh-input nh-input-sm mono" data-res-idx="${idx}" data-res-field="serverName" value="${esc(res.serverName)}" placeholder="${esc(t("settings.resolverSniPlaceholder"))}" aria-label="${esc(t("settings.resolverSniPlaceholder"))}" />
+                        <div class="nh-flex-row" style="gap:6px;justify-content:flex-end">
+                          <button type="button" role="switch" class="nh-switch" data-res-toggle="${idx}" aria-checked="${res.enabled ? "true" : "false"}" aria-label="${esc(res.name || res.address || "resolver")}"><span class="nh-switch-thumb"></span></button>
+                          <button type="button" class="nh-icon-btn is-danger" data-res-del="${idx}" aria-label="${esc(t("common.delete"))}">${icon("trash", "", 13)}</button>
+                        </div>
+                      </div>
+                    `).join("")}
+                  </div>`}
+              <div class="nh-flex-between" style="padding-top:8px;border-top:1px solid var(--divider)">
+                <div class="nh-flex-row" style="gap:8px;font-size:12px;color:var(--text-secondary)">
+                  <span>${esc(t("settings.resolversFallback"))}</span>
+                  <button type="button" role="switch" id="resFallbackSystem" class="nh-switch" aria-checked="${state.resolversFallbackDraft ? "true" : "false"}" aria-label="${esc(t("settings.resolversFallback"))}"><span class="nh-switch-thumb"></span></button>
+                </div>
+                <div class="nh-flex-row">
+                  <span id="resDirtyBadge" class="nh-badge nh-badge-warn nh-chip-in ${state.resolversDirty ? "" : "hidden"}">${esc(t("settings.unsavedChanges"))}</span>
+                  <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm ${state.resolversDirty ? "" : "hidden"}" id="resDiscard">${icon("undo", "", 13)}<span>${esc(t("common.discard"))}</span></button>
+                  <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="resSave" ${state.resolversDirty ? "" : "disabled"}>${esc(t("common.save"))}</button>
+                </div>
+              </div>
+              <div id="resErrorBanner" class="nh-alert nh-alert-danger ${state.resolversError ? "" : "hidden"}" role="alert">${esc(state.resolversError)}</div>
+            </div>
+          </div>
+        </section>
+      `;
+
+      probeTuningHtml = `
+        <section class="nh-section">
+          <h2 class="nh-section-title">${esc(t("settings.sectionProbeTuning"))}</h2>
+          <div class="nh-card nh-card-clip" id="probeTuningCard">
+            <div class="nh-setting-row">
+              <div class="nh-setting-info">
+                <div class="nh-setting-title">${esc(t("settings.probeTuningTitle"))}</div>
+                <div class="nh-setting-desc">${esc(t("settings.probeTuningDesc"))}</div>
+              </div>
+            </div>
+            <div class="nh-card-subtle nh-stack-sm" style="padding:14px 20px">
+              <div class="nh-grid-2" style="gap:10px">
+                <label class="nh-field">
+                  <span class="nh-field-label">${esc(t("settings.probeTimeoutMs"))}</span>
+                  <input id="ptTimeoutMs" type="number" min="100" max="30000" step="1" class="nh-input nh-input-sm tabular-nums" value="${esc(ptForm.timeoutMs)}" />
+                </label>
+                <label class="nh-field">
+                  <span class="nh-field-label">${esc(t("settings.probeConcurrency"))}</span>
+                  <input id="ptConcurrency" type="number" min="1" max="128" step="1" class="nh-input nh-input-sm tabular-nums" value="${esc(ptForm.concurrency)}" />
+                </label>
+                <label class="nh-field">
+                  <span class="nh-field-label">${esc(t("settings.probeSamples"))}</span>
+                  <input id="ptSamples" type="number" min="1" max="16" step="1" class="nh-input nh-input-sm tabular-nums" value="${esc(ptForm.samples)}" />
+                </label>
+                <label class="nh-field">
+                  <span class="nh-field-label">${esc(t("settings.probeRounds"))}</span>
+                  <input id="ptRounds" type="number" min="1" max="10" step="1" class="nh-input nh-input-sm tabular-nums" value="${esc(ptForm.rounds)}" />
+                </label>
+                <label class="nh-field">
+                  <span class="nh-field-label">${esc(t("settings.scoreLatencyWeight"))}</span>
+                  <input id="ptLatencyWeight" type="number" min="0" step="0.1" class="nh-input nh-input-sm tabular-nums" value="${esc(ptForm.latencyWeight)}" />
+                </label>
+                <label class="nh-field">
+                  <span class="nh-field-label">${esc(t("settings.scoreSpeedWeight"))}</span>
+                  <input id="ptSpeedWeight" type="number" min="0" step="0.1" class="nh-input nh-input-sm tabular-nums" value="${esc(ptForm.speedWeight)}" />
+                </label>
+              </div>
+              <div class="nh-flex-between" style="padding-top:4px">
+                <div>
+                  <div style="font-size:12.5px;font-weight:500">${esc(t("settings.dualStackLoopback"))}</div>
+                  <div style="font-size:11.5px;color:var(--text-secondary)">${esc(t("settings.dualStackLoopbackDesc"))}</div>
+                </div>
+                <button type="button" role="switch" id="ptDualStackLoopback" class="nh-switch" aria-checked="${ptForm.dualStackLoopback ? "true" : "false"}" aria-label="${esc(t("settings.dualStackLoopback"))}"><span class="nh-switch-thumb"></span></button>
+              </div>
+              <div id="ptErrorBanner" class="nh-alert nh-alert-danger hidden" role="alert"></div>
+              <div id="ptConflictBanner" class="nh-alert nh-alert-warn ${ptConflictMsg ? "" : "hidden"}" role="alert">${esc(ptConflictMsg)}</div>
+              <div class="nh-flex-row" style="justify-content:flex-end;padding-top:8px;border-top:1px solid var(--divider)">
+                <span id="ptDirtyBadge" class="nh-badge nh-badge-warn nh-chip-in ${ptEntry.dirty ? "" : "hidden"}">${esc(t("settings.unsavedChanges"))}</span>
+                <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm ${ptEntry.dirty ? "" : "hidden"}" id="ptDiscard">${icon("undo", "", 13)}<span>${esc(t("common.discard"))}</span></button>
+                <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="ptSave" ${ptEntry.dirty ? "" : "disabled"}>${esc(t("common.save"))}</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      `;
+
+      const alSt = snap.alerts || {};
+      const alertEventDefs = [
+        { id: "health_fail", labelKey: "settings.alertEvHealthFail" },
+        { id: "ip_update_fail", labelKey: "settings.alertEvIpUpdateFail" },
+        { id: "subscription_fail", labelKey: "settings.alertEvSubFail" },
+        { id: "ca_expiring", labelKey: "settings.alertEvCaExpiring" },
+      ];
+      const activeEvents = new Set(asArray(alForm.events));
+      alertsHtml = `
+        <section class="nh-section">
+          <h2 class="nh-section-title">${esc(t("settings.sectionAlerts"))}</h2>
+          <div class="nh-card nh-card-clip" id="alertsSettingsCard">
+            <div class="nh-setting-row">
+              <div class="nh-setting-info">
+                <div class="nh-flex-row" style="gap:8px">
+                  <span class="nh-setting-title">${esc(t("settings.alertsTitle"))}</span>
+                  <span class="nh-badge ${alSt.enabled ? "nh-badge-success" : "nh-badge-neutral"}">${esc(alSt.enabled ? t("common.active") : t("common.off"))}</span>
+                  ${(alSt.sentCount > 0 || alSt.failedCount > 0) ? `<span class="nh-badge nh-badge-neutral tabular-nums">${esc(t("settings.alertsCounters", { sent: alSt.sentCount || 0, failed: alSt.failedCount || 0 }))}</span>` : ""}
+                </div>
+                <div class="nh-setting-desc">${esc(t("settings.alertsDesc"))}</div>
+              </div>
+              <div class="nh-setting-ctrl">
+                <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnAlertsTest" ${state.alertsTesting ? "disabled" : ""}>
+                  ${icon(state.alertsTesting ? "loader" : "zap", state.alertsTesting ? "nh-spin" : "", 13)}
+                  <span>${esc(t("settings.alertsTestBtn"))}</span>
+                </button>
+                <button type="button" role="switch" id="alEnabled" class="nh-switch" aria-checked="${alForm.enabled ? "true" : "false"}" aria-label="${esc(t("settings.alertsTitle"))}"><span class="nh-switch-thumb"></span></button>
+              </div>
+            </div>
+            <div class="nh-card-subtle nh-stack-sm" style="padding:14px 20px">
+              <div class="nh-grid-2" style="gap:10px">
+                <label class="nh-field">
+                  <span class="nh-field-label">${esc(t("settings.alertsProvider"))}</span>
+                  <select id="alProvider" class="nh-select nh-input-sm">
+                    <option value="webhook" ${alForm.provider === "webhook" ? "selected" : ""}>Webhook</option>
+                    <option value="telegram" ${alForm.provider === "telegram" ? "selected" : ""}>Telegram</option>
+                    <option value="gotify" ${alForm.provider === "gotify" ? "selected" : ""}>Gotify</option>
+                    <option value="bark" ${alForm.provider === "bark" ? "selected" : ""}>Bark</option>
+                  </select>
+                </label>
+                <label class="nh-field">
+                  <span class="nh-field-label">${esc(t("settings.alertsCooldown"))}</span>
+                  <input id="alCooldownSec" type="number" min="0" max="86400" step="1" class="nh-input nh-input-sm tabular-nums" value="${esc(alForm.cooldownSec)}" />
+                </label>
+              </div>
+              <label class="nh-field">
+                <span class="nh-field-label">${esc(t("settings.alertsUrl"))}</span>
+                <input id="alUrl" class="nh-input nh-input-sm mono" value="${esc(alForm.url)}" placeholder="https://hooks.example.com/notify" />
+              </label>
+              <div class="nh-grid-2" style="gap:10px">
+                <label class="nh-field">
+                  <span class="nh-field-label">${esc(t("settings.alertsToken"))}${alSt.tokenConfigured ? ` (${esc(t("settings.alertsTokenSet"))})` : ""}</span>
+                  <input id="alToken" type="password" class="nh-input nh-input-sm mono" value="${esc(alForm.token)}" placeholder="${esc(t("settings.alertsTokenPlaceholder"))}" autocomplete="off" />
+                </label>
+                <label class="nh-field">
+                  <span class="nh-field-label">${esc(t("settings.alertsChatId"))}</span>
+                  <input id="alChatId" class="nh-input nh-input-sm mono" value="${esc(alForm.chatId)}" placeholder="-1001234567890" />
+                </label>
+              </div>
+              <div class="nh-stack-sm" style="gap:6px">
+                <span class="nh-field-label">${esc(t("settings.alertsEvents"))}</span>
+                <div class="nh-flex-row" id="alEventsGroup" style="gap:6px;flex-wrap:wrap">
+                  ${alertEventDefs.map((ev) => `
+                    <button type="button" class="nh-filter-pill" data-alert-event="${ev.id}" aria-pressed="${activeEvents.has(ev.id) ? "true" : "false"}">${esc(t(ev.labelKey))}</button>
+                  `).join("")}
+                </div>
+              </div>
+              ${alSt.lastError ? `<div class="nh-alert nh-alert-warn" role="alert">${icon("alert", "", 14)}<span>${esc(alSt.lastError)}</span></div>` : ""}
+              ${state.alertsTestResult ? `<div id="alertsTestFeedback" class="nh-alert ${state.alertsTestResult.sent ? "nh-alert-success" : "nh-alert-danger"}" role="status">${esc(state.alertsTestResult.message)}</div>` : ""}
+              <div id="alErrorBanner" class="nh-alert nh-alert-danger hidden" role="alert"></div>
+              <div id="alConflictBanner" class="nh-alert nh-alert-warn ${alConflictMsg ? "" : "hidden"}" role="alert">${esc(alConflictMsg)}</div>
+              <div class="nh-flex-row" style="justify-content:flex-end;padding-top:8px;border-top:1px solid var(--divider)">
+                <span id="alDirtyBadge" class="nh-badge nh-badge-warn nh-chip-in ${alEntry.dirty ? "" : "hidden"}">${esc(t("settings.unsavedChanges"))}</span>
+                <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm ${alEntry.dirty ? "" : "hidden"}" id="alDiscard">${icon("undo", "", 13)}<span>${esc(t("common.discard"))}</span></button>
+                <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="alSave" ${alEntry.dirty ? "" : "disabled"}>${esc(t("common.save"))}</button>
               </div>
             </div>
           </div>
@@ -2548,6 +3238,9 @@
         </section>
 
         ${automationHtml}
+        ${resolversHtml}
+        ${probeTuningHtml}
+        ${alertsHtml}
         ${advancedHtml}
 
         <!-- WebUI Server & Auth -->
@@ -2617,6 +3310,10 @@
                     <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnChangeToken">${icon("key", "", 13)}<span>${esc(t("auth.changeToken"))}</span></button>
                     <button type="button" class="nh-btn nh-btn-danger nh-btn-sm" id="btnSignOut">${icon("logOut", "", 13)}<span>${esc(t("auth.signOut"))}</span></button>
                   ` : ""}
+                  <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnRestartWebUI" ${lockedAttr} title="${unauthLocked ? esc(t("settings.webuiRestartUnauthHint")) : ""}">
+                    ${icon("refresh", "", 13)}
+                    <span>${esc(t("settings.webuiRestartBtn"))}</span>
+                  </button>
                 </div>
                 <div class="nh-flex-row">
                   <span id="wDirtyBadge" class="nh-badge nh-badge-warn nh-chip-in ${state.webuiFormDirty ? "" : "hidden"}">${esc(t("settings.unsavedChanges"))}</span>
@@ -2796,6 +3493,162 @@
           if (W.renderView) W.renderView();
         };
       }
+
+      // Wire Upstream DNS Resolvers editor
+      const markResolversDirty = () => {
+        state.resolversDirty = true;
+        state.resolversError = "";
+        if ($("resErrorBanner")) $("resErrorBanner").classList.add("hidden");
+        if ($("resDirtyBadge")) $("resDirtyBadge").classList.remove("hidden");
+        if ($("resDiscard")) $("resDiscard").classList.remove("hidden");
+        if ($("resSave")) $("resSave").disabled = false;
+        updateDirtyIndicators();
+      };
+      root.querySelectorAll("[data-res-field]").forEach((el) => {
+        const onChange = () => {
+          const idx = Number(el.dataset.resIdx);
+          const field = el.dataset.resField;
+          if (!Array.isArray(state.resolversDraft) || !state.resolversDraft[idx]) return;
+          state.resolversDraft[idx][field] = String(el.value ?? "");
+          markResolversDirty();
+        };
+        el.addEventListener("input", onChange);
+        el.addEventListener("change", onChange);
+      });
+      root.querySelectorAll("[data-res-toggle]").forEach((sw) => {
+        sw.onclick = () => {
+          const idx = Number(sw.dataset.resToggle);
+          if (!Array.isArray(state.resolversDraft) || !state.resolversDraft[idx]) return;
+          const next = !state.resolversDraft[idx].enabled;
+          state.resolversDraft[idx].enabled = next;
+          sw.setAttribute("aria-checked", next ? "true" : "false");
+          markResolversDirty();
+        };
+      });
+      root.querySelectorAll("[data-res-del]").forEach((btn) => {
+        btn.onclick = () => {
+          const idx = Number(btn.dataset.resDel);
+          if (!Array.isArray(state.resolversDraft)) return;
+          state.resolversDraft.splice(idx, 1);
+          state.resolversDirty = true;
+          updateDirtyIndicators();
+          if (W.renderView) W.renderView();
+        };
+      });
+      if ($("btnAddResolver")) {
+        $("btnAddResolver").onclick = () => {
+          if (!Array.isArray(state.resolversDraft)) state.resolversDraft = [];
+          state.resolversDraft.push({ name: "", type: "doh", address: "", serverName: "", enabled: true });
+          state.resolversDirty = true;
+          updateDirtyIndicators();
+          if (W.renderView) W.renderView();
+        };
+      }
+      if ($("resFallbackSystem")) {
+        $("resFallbackSystem").onclick = () => {
+          state.resolversFallbackDraft = !state.resolversFallbackDraft;
+          $("resFallbackSystem").setAttribute("aria-checked", state.resolversFallbackDraft ? "true" : "false");
+          markResolversDirty();
+        };
+      }
+      if ($("resDiscard")) {
+        $("resDiscard").onclick = () => {
+          state.resolversDirty = false;
+          state.resolversDraft = null;
+          state.resolversFallbackDraft = null;
+          state.resolversError = "";
+          updateDirtyIndicators();
+          if (W.renderView) W.renderView();
+        };
+      }
+      if ($("resSave")) {
+        $("resSave").onclick = async () => {
+          const cleaned = [];
+          for (const r of asArray(state.resolversDraft)) {
+            const tp = String(r.type || "doh").toLowerCase().trim();
+            const addr = String(r.address || "").trim();
+            if (!["doh", "dot", "udp", "system"].includes(tp) || (tp !== "system" && !addr)) {
+              state.resolversError = t("settings.validationResolverInvalid");
+              if ($("resErrorBanner")) {
+                $("resErrorBanner").textContent = state.resolversError;
+                $("resErrorBanner").classList.remove("hidden");
+              }
+              return;
+            }
+            const item = { type: tp, address: addr, enabled: Boolean(r.enabled) };
+            if (String(r.name || "").trim()) item.name = String(r.name).trim();
+            if (String(r.serverName || "").trim()) item.serverName = String(r.serverName).trim();
+            cleaned.push(item);
+          }
+          try {
+            await api("PATCH", "/api/v1/config", {
+              expectedVersion: state.snapshot?.configVersion,
+              resolvers: cleaned,
+              fallbackToSystem: Boolean(state.resolversFallbackDraft),
+            });
+            state.resolversDirty = false;
+            state.resolversDraft = null;
+            state.resolversFallbackDraft = null;
+            state.resolversError = "";
+            updateDirtyIndicators();
+            toast(t("toast.settingsSaved"));
+            await loadSnapshot();
+          } catch (e) {
+            state.resolversError = e.message;
+            if ($("resErrorBanner")) {
+              $("resErrorBanner").textContent = e.message;
+              $("resErrorBanner").classList.remove("hidden");
+            }
+            toast(t("toast.actionFailed", { error: e.message }), true);
+          }
+        };
+      }
+
+      // Wire Probe & Scoring Tuning form
+      bindSettingsFormControls("probeTuning", ["ptTimeoutMs", "ptConcurrency", "ptSamples", "ptRounds", "ptLatencyWeight", "ptSpeedWeight"], ["ptDualStackLoopback"]);
+      if ($("ptDiscard")) $("ptDiscard").onclick = () => discardSettingsForm("probeTuning");
+      if ($("ptSave")) $("ptSave").onclick = () => saveSettingsForm("probeTuning");
+
+      // Wire Webhook / Push Alerts form
+      bindSettingsFormControls("alerts", ["alProvider", "alUrl", "alToken", "alChatId", "alCooldownSec"], ["alEnabled"]);
+      root.querySelectorAll("[data-alert-event]").forEach((btn) => {
+        btn.onclick = () => {
+          const next = btn.getAttribute("aria-pressed") !== "true";
+          btn.setAttribute("aria-pressed", next ? "true" : "false");
+          showFormErrorDOM("alerts", "");
+          const entry = ensureFormDraft("alerts", state.snapshot);
+          const domVals = SETTINGS_FORMS.alerts.readDOM();
+          entry.draftValues = domVals;
+          entry.dirty = Boolean(!valuesEqual(entry.baseValues, domVals) || entry.conflict);
+          state.viewFormDirty = hasAnyDirtyForm();
+          syncFormDirtyControls("alerts", entry.dirty);
+          updateDirtyIndicators();
+        };
+      });
+      if ($("alDiscard")) $("alDiscard").onclick = () => discardSettingsForm("alerts");
+      if ($("alSave")) $("alSave").onclick = () => saveSettingsForm("alerts");
+      if ($("btnAlertsTest")) {
+        $("btnAlertsTest").onclick = async () => {
+          state.alertsTesting = true;
+          state.alertsTestResult = null;
+          if (W.renderView) W.renderView();
+          try {
+            const res = await testAlerts();
+            const ok = Boolean(res?.sent);
+            const msg = ok
+              ? t("settings.alertsTestOk", { provider: res.provider || "webhook", status: res.statusCode || 200 })
+              : t("settings.alertsTestFail", { error: res?.error || "failed" });
+            state.alertsTestResult = { sent: ok, message: msg };
+            toast(msg, !ok);
+          } catch (e) {
+            state.alertsTestResult = { sent: false, message: e.message };
+            toast(t("toast.actionFailed", { error: e.message }), true);
+          } finally {
+            state.alertsTesting = false;
+            if (W.renderView) W.renderView();
+          }
+        };
+      }
       if (state.settingsAdvancedOpen) {
         bindSettingsFormControls("advanced", ["advPreferFamily", "advLogMaxMB", "advLogBackups", "advProxyRespTimeout", "advDnsListen"], ["advRefreshStartup", "advDnsEnabled"]);
         if ($("advDiscard")) $("advDiscard").onclick = () => discardSettingsForm("advanced");
@@ -2947,6 +3800,23 @@
       $("btnSignOut").onclick = () => {
         sessionStorage.removeItem("nh_webui_token");
         clearSessionState(true);
+      };
+    }
+    if ($("btnRestartWebUI")) {
+      $("btnRestartWebUI").onclick = () => {
+        if ($("btnRestartWebUI").disabled) return;
+        W.openConfirmDialog({
+          title: t("settings.webuiRestartTitle"),
+          description: t("settings.webuiRestartConfirmDesc"),
+          confirmLabel: t("settings.webuiRestartBtn"),
+          cancelLabel: t("common.cancel"),
+          danger: false,
+          onConfirm: async () => {
+            await restartWebUI();
+            toast(t("toast.webuiRestarting"), "info");
+            return true;
+          },
+        });
       };
     }
 

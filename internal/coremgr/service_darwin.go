@@ -260,3 +260,16 @@ func platformUninstallWebUIService(ctx context.Context) error {
 	}
 	return nil
 }
+
+func platformRestartWebUIService(ctx context.Context) error {
+	if out, err := exec.CommandContext(ctx, launchctlBin, "kickstart", "-k", "system/"+webuiLaunchdLabel).CombinedOutput(); err == nil {
+		return nil
+	} else {
+		_, _ = exec.CommandContext(ctx, launchctlBin, "bootout", "system", webuiLaunchdPlistPath).CombinedOutput()
+		_ = waitLaunchdUnloaded(ctx, webuiLaunchdLabel, 10*time.Second)
+		if bout, berr := exec.CommandContext(ctx, launchctlBin, "bootstrap", "system", webuiLaunchdPlistPath).CombinedOutput(); berr != nil {
+			return fmt.Errorf("launchctl restart %s: %w (%s; %s)", webuiLaunchdLabel, berr, strings.TrimSpace(string(out)), strings.TrimSpace(string(bout)))
+		}
+	}
+	return nil
+}

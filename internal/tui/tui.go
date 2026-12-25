@@ -323,6 +323,12 @@ func (a *App) Run(ctx context.Context) error {
 			a.showLogs(ctx)
 		case "a":
 			a.showAuditLogs(ctx)
+		case "n", "dns":
+			a.menuLocalDNS(ctx)
+		case "t", "traffic":
+			a.menuProxyStats(ctx)
+		case "e", "alerts":
+			a.menuAlerts(ctx)
 		case "w":
 			a.menuWebUI(ctx)
 		case "v", "update":
@@ -403,9 +409,25 @@ func (a *App) renderDashboard(snap client.Snapshot, err error) {
 			sanitizeTerminalText(snap.Hosts.Path), snap.Hosts.EntryCount, hostsPerm, sanitizeTerminalText(snap.Hosts.Mode))
 		fmt.Fprintf(a.out, "  %-16s: %d / %d (%d groups · %d subscriptions)\n", i18n.T(a.lang, "rules_status"), enabled, len(snap.Rules), len(snap.Groups), len(snap.Subscriptions))
 		fmt.Fprintf(a.out, "  %-16s: %s\n", i18n.T(a.lang, "proxy_status"), proxyState)
+		if snap.DNSServer.Enabled || snap.DNSServer.Running || snap.DNSServer.Listen != "" {
+			dnsState := i18n.T(a.lang, "stopped")
+			if snap.DNSServer.Running {
+				dnsState = fmt.Sprintf("%s (%s, queries=%d, hits=%d)", i18n.T(a.lang, "running"), sanitizeTerminalText(snap.DNSServer.Listen), snap.DNSServer.Queries, snap.DNSServer.RuleHits)
+			} else if snap.DNSServer.Listen != "" {
+				dnsState = fmt.Sprintf("%s (%s)", i18n.T(a.lang, "stopped"), sanitizeTerminalText(snap.DNSServer.Listen))
+			}
+			fmt.Fprintf(a.out, "  %-16s: %s\n", i18n.T(a.lang, "dns_status"), dnsState)
+		}
 		fmt.Fprintf(a.out, "  %-16s: %s\n", i18n.T(a.lang, "scheduler_status"), schedState)
 		fmt.Fprintf(a.out, "  %-16s: %s\n", i18n.T(a.lang, "ipupdate_status"), ipUpState)
 		fmt.Fprintf(a.out, "  %-16s: %s\n", i18n.T(a.lang, "speedtest_status"), speedState)
+		if snap.Alerts.Enabled || snap.Alerts.SentCount > 0 || snap.Alerts.FailedCount > 0 {
+			prov := sanitizeTerminalText(snap.Alerts.Provider)
+			if prov == "" {
+				prov = "webhook"
+			}
+			fmt.Fprintf(a.out, "  %-16s: %s (%s, sent=%d, failed=%d)\n", i18n.T(a.lang, "alerts_status"), a.onOffLabel(snap.Alerts.Enabled), prov, snap.Alerts.SentCount, snap.Alerts.FailedCount)
+		}
 		if snap.Logging.Level != "" || snap.Logging.RingCap > 0 {
 			logLevel := sanitizeTerminalText(snap.Logging.Level)
 			if logLevel == "" {

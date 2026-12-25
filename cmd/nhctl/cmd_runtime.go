@@ -108,6 +108,7 @@ func runWebUICommand(
 		fmt.Fprintf(os.Stderr, "unexpected webui arguments: %v\n", subArgs)
 		return 2
 	}
+	restartCh := make(chan struct{}, 1)
 	srv := webui.NewServer(webui.Options{
 		Listen:              effectiveCfg.Listen,
 		AllowLAN:            effectiveCfg.AllowLAN,
@@ -127,6 +128,13 @@ func runWebUICommand(
 		OnCoreUnauthorized:  func() { prov.Refresh() },
 		OnPersistCoreChange: onPersistChange,
 		CorePersistStatusFn: persistStatusFn,
+		OnRestart: func(context.Context) error {
+			select {
+			case restartCh <- struct{}{}:
+			default:
+			}
+			return nil
+		},
 	})
 	launchURL, err := srv.Start()
 	if err != nil {
@@ -157,17 +165,224 @@ func runWebUICommand(
 	}
 	fmt.Printf("  Core Target: %s\n", termutil.Sanitize(prov.Current().EndpointSummary()))
 	fmt.Printf("  Press Ctrl+C to stop.\n")
-	select {
-	case <-ctx.Done():
-		_ = srv.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			_ = srv.Stop()
+			return 0
+		case <-restartCh:
+			nextURL, rerr := srv.Restart()
+			if rerr != nil {
+				fmt.Fprintf(os.Stderr, "WebUI restart error: %s\n", termutil.Sanitize(rerr.Error()))
+				return 1
+			}
+			fmt.Printf("NetworkHelper Built-in WebUI restarted: %s\n", termutil.Sanitize(nextURL))
+		case <-srv.Done():
+			if serr := srv.Err(); serr != nil {
+				fmt.Fprintf(os.Stderr, "WebUI listener exited unexpectedly: %s\n", termutil.Sanitize(serr.Error()))
+				return 1
+			}
+			return 0
+		}
+	}
+}
+
+func runWebUIConfigCommand(g globalOpts, args []string) int {
+	action := "show"
+	var rest []string
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+		rest = args[1:]
+	} else {
+		rest = args
+	}
+	cfgPath := ""
+	if strings.TrimSpace(g.dataDir) != "" {
+		cfgPath = filepath.Join(g.dataDir, "webui.json")
+	}
+	cfg, err := webui.LoadConfig(cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "webui config load error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+
+	printWebUICfg := func(c webui.Config) {
+		if g.asJSON {
+			printJSON(map[string]any{
+				"configPath":       cfgPath,
+				"listen":           c.Listen,
+				"allowLan":         c.AllowLAN,
+				"requireAuth":      c.RequireAuth,
+				"tokenConfigured":  c.Token != "",
+				"trustProxy":       c.TrustProxy,
+				"tlsCertFile":      c.TLSCertFile,
+				"tlsKeyFile":       c.TLSKeyFile,
+				"tlsEnabled":       c.TLSCertFile != "" && c.TLSKeyFile != "",
+				"persistCore":      c.PersistCore,
+				"autoCheckUpdates": c.AutoCheckUpdatesEnabled(),
+			})
+			return
+		}
+		fmt.Printf("Config File      : %s\n", termutil.Sanitize(cfgPath))
+		fmt.Printf("Listen           : %s\n", termutil.Sanitize(c.Listen))
+		fmt.Printf("Allow LAN        : %v\n", c.AllowLAN)
+		fmt.Printf("Require Auth     : %v (staticToken=%v)\n", c.RequireAuth, c.Token != "")
+		fmt.Printf("Trust Proxy      : %v\n", c.TrustProxy)
+		fmt.Printf("TLS Enabled      : %v\n", c.TLSCertFile != "" && c.TLSKeyFile != "")
+		if c.TLSCertFile != "" {
+			fmt.Printf("TLS Cert / Key   : %s / %s\n", termutil.Sanitize(c.TLSCertFile), termutil.Sanitize(c.TLSKeyFile))
+		}
+		fmt.Printf("Persist Core     : %v\n", c.PersistCore)
+		fmt.Printf("Auto Check Update: %v\n", c.AutoCheckUpdatesEnabled())
+	}
+
+	switch action {
+	case "show", "get":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected webui config show arguments: %v\n", rest)
+			return 2
+		}
+		printWebUICfg(cfg)
 		return 0
-	case <-srv.Done():
-		if serr := srv.Err(); serr != nil {
-			fmt.Fprintf(os.Stderr, "WebUI listener exited unexpectedly: %s\n", termutil.Sanitize(serr.Error()))
+
+	case "set":
+		wfs := flag.NewFlagSet("webui config set", flag.ContinueOnError)
+		listen := wfs.String("listen", "", "WebUI listen address (host:port)")
+		allowLANStr := wfs.String("allow-lan", "", "Allow non-loopback LAN bind (true|false)")
+		authStr := wfs.String("auth", "", "Require Bearer token auth (true|false)")
+		trustProxyStr := wfs.String("trust-proxy", "", "Trust forwarded headers from loopback proxy (true|false)")
+		persistCoreStr := wfs.String("persist-core", "", "Keep Core running after TUI/WebUI exits (true|false)")
+		autoUpdatesStr := wfs.String("auto-check-updates", "", "Auto-check GitHub Releases on WebUI startup (true|false)")
+		tlsCert := wfs.String("tls-cert", "", "TLS certificate PEM path ('-' to clear)")
+		tlsKey := wfs.String("tls-key", "", "TLS private key PEM path ('-' to clear)")
+		if err := wfs.Parse(rest); err != nil {
+			return 2
+		}
+		if wfs.NArg() > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected webui config set arguments: %v\n", wfs.Args())
+			return 2
+		}
+		visited := map[string]bool{}
+		wfs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+		if len(visited) == 0 {
+			fmt.Fprintln(os.Stderr, "usage: nhctl webui config set [--listen ADDR] [--allow-lan true|false] [--auth true|false] [--trust-proxy true|false] [--persist-core true|false] [--auto-check-updates true|false] [--tls-cert PATH] [--tls-key PATH]")
+			return 2
+		}
+		next := cfg
+		if visited["listen"] {
+			next.Listen = strings.TrimSpace(*listen)
+		}
+		if visited["allow-lan"] {
+			b, berr := parseBoolStrict("allow-lan", *allowLANStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "webui config set error: %v\n", berr)
+				return 2
+			}
+			next.AllowLAN = b
+		}
+		if visited["auth"] {
+			b, berr := parseBoolStrict("auth", *authStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "webui config set error: %v\n", berr)
+				return 2
+			}
+			next.RequireAuth = b
+		}
+		if visited["trust-proxy"] {
+			b, berr := parseBoolStrict("trust-proxy", *trustProxyStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "webui config set error: %v\n", berr)
+				return 2
+			}
+			next.TrustProxy = b
+		}
+		if visited["persist-core"] {
+			b, berr := parseBoolStrict("persist-core", *persistCoreStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "webui config set error: %v\n", berr)
+				return 2
+			}
+			next.PersistCore = b
+		}
+		if visited["auto-check-updates"] {
+			b, berr := parseBoolStrict("auto-check-updates", *autoUpdatesStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "webui config set error: %v\n", berr)
+				return 2
+			}
+			next.AutoCheckUpdates = &b
+		}
+		if visited["tls-cert"] {
+			v := strings.TrimSpace(*tlsCert)
+			if v == "-" {
+				v = ""
+			}
+			next.TLSCertFile = v
+		}
+		if visited["tls-key"] {
+			v := strings.TrimSpace(*tlsKey)
+			if v == "-" {
+				v = ""
+			}
+			next.TLSKeyFile = v
+		}
+		next = webui.NormalizeConfig(next)
+		if err := webui.ValidateConfig(next); err != nil {
+			fmt.Fprintf(os.Stderr, "webui config set error: %s\n", termutil.Sanitize(err.Error()))
+			return 2
+		}
+		if err := webui.SaveConfig(cfgPath, next); err != nil {
+			fmt.Fprintf(os.Stderr, "webui config save error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
+		printWebUICfg(next)
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown webui config action: %s (use show|set)\n", termutil.Sanitize(action))
+		return 2
+	}
+}
+
+func runWebUITLSInitCommand(g globalOpts, args []string) int {
+	tfs := flag.NewFlagSet("webui tls-init", flag.ContinueOnError)
+	outDir := tfs.String("out-dir", "", "Output directory for webui-cert.pem and webui-key.pem")
+	hostsStr := tfs.String("hosts", "", "Comma-separated SAN hostnames or IPs (default: 127.0.0.1,::1,localhost)")
+	if err := tfs.Parse(args); err != nil {
+		return 2
+	}
+	if tfs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected webui tls-init arguments: %v\n", tfs.Args())
+		return 2
+	}
+	dir := strings.TrimSpace(*outDir)
+	if dir == "" {
+		base := strings.TrimSpace(g.dataDir)
+		if base == "" {
+			base = coremgr.DefaultDataDir()
+		}
+		dir = filepath.Join(base, "tls")
+	}
+	var hosts []string
+	if strings.TrimSpace(*hostsStr) != "" {
+		hosts = splitCSV(*hostsStr)
+	}
+	res, err := webui.GenerateSelfSignedTLS(dir, hosts)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "webui tls-init error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	if g.asJSON {
+		printJSON(res)
 		return 0
 	}
+	fmt.Printf("Generated self-signed WebUI TLS certificate (ECDSA P-256):\n")
+	fmt.Printf("  Cert        : %s\n", termutil.Sanitize(res.CertPath))
+	fmt.Printf("  Private Key : %s (0600)\n", termutil.Sanitize(res.KeyPath))
+	fmt.Printf("  Hosts / SAN : %s\n", termutil.Sanitize(strings.Join(res.Hosts, ", ")))
+	fmt.Printf("  Expires     : %s\n", res.NotAfter.UTC().Format("2006-01-02"))
+	fmt.Printf("  SHA-256     : %s\n", termutil.Sanitize(res.FingerprintSHA256))
+	return 0
 }
 
 func runProxyCommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
@@ -198,6 +413,21 @@ func runProxyCommand(ctx context.Context, cli *client.Client, args []string, asJ
 			termutil.Sanitize(snap.DisplayProxySNIMode()),
 			snap.Proxy.RestartRequired,
 			snap.Proxy.HTTPSRequests, snap.Proxy.TunneledConns, snap.Proxy.CertCacheSize)
+		if snap.Proxy.ForwardListen != "" {
+			fmt.Printf("Forward Proxy   : %s (conns=%d)\n", termutil.Sanitize(snap.Proxy.ForwardListen), snap.Proxy.ForwardConns)
+		}
+		if snap.Proxy.ForwardListenError != "" {
+			fmt.Printf("Forward Error   : %s\n", termutil.Sanitize(snap.Proxy.ForwardListenError))
+		}
+		if len(snap.Proxy.ExtraPorts) > 0 {
+			fmt.Printf("Extra Ports     : %v\n", snap.Proxy.ExtraPorts)
+		}
+		if snap.Proxy.BlockQUIC {
+			fmt.Printf("Block QUIC      : enabled (blocked=%d)\n", snap.Proxy.QUICBlockedCount)
+		}
+		if snap.Proxy.BytesIn > 0 || snap.Proxy.BytesOut > 0 {
+			fmt.Printf("Traffic         : in=%s out=%s\n", termutil.FormatBytes(snap.Proxy.BytesIn), termutil.FormatBytes(snap.Proxy.BytesOut))
+		}
 		if snap.Proxy.HTTPListenError != "" {
 			fmt.Printf("HTTP Error      : %s\n", termutil.Sanitize(snap.Proxy.HTTPListenError))
 		}
@@ -216,7 +446,11 @@ func runProxyCommand(ctx context.Context, cli *client.Client, args []string, asJ
 			fmt.Fprintf(os.Stderr, "proxy start error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(st)
+		if asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("Proxy started: running=%v listen=%s sni=%s\n", st.Running, termutil.Sanitize(st.Listen), termutil.Sanitize(st.SNIMode))
+		}
 		return 0
 
 	case "stop":
@@ -229,7 +463,11 @@ func runProxyCommand(ctx context.Context, cli *client.Client, args []string, asJ
 			fmt.Fprintf(os.Stderr, "proxy stop error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(st)
+		if asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("Proxy stopped: running=%v\n", st.Running)
+		}
 		return 0
 
 	case "restart":
@@ -242,7 +480,11 @@ func runProxyCommand(ctx context.Context, cli *client.Client, args []string, asJ
 			fmt.Fprintf(os.Stderr, "proxy restart error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(st)
+		if asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("Proxy restarted: running=%v listen=%s sni=%s\n", st.Running, termutil.Sanitize(st.Listen), termutil.Sanitize(st.SNIMode))
+		}
 		return 0
 
 	case "sni-mode", "sni":
@@ -337,8 +579,77 @@ func runProxyCommand(ctx context.Context, cli *client.Client, args []string, asJ
 		}
 		return 0
 
+	case "stats":
+		sfs := flag.NewFlagSet("proxy stats", flag.ContinueOnError)
+		limit := sfs.Int("limit", 50, "Maximum domain entries to return")
+		clearFlag := sfs.Bool("clear", false, "Reset live proxy domain traffic stats")
+		if err := sfs.Parse(rest); err != nil {
+			return 2
+		}
+		if sfs.NArg() > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected proxy stats arguments: %v\n", sfs.Args())
+			return 2
+		}
+		if *limit < 0 {
+			fmt.Fprintln(os.Stderr, "proxy stats error: --limit must be >= 0")
+			return 2
+		}
+		if *clearFlag {
+			if err := cli.ResetProxyStats(ctx); err != nil {
+				fmt.Fprintf(os.Stderr, "proxy stats clear error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
+			}
+			if asJSON {
+				printJSON(map[string]any{"reset": true})
+			} else {
+				fmt.Println("Cleared live proxy domain traffic stats.")
+			}
+			return 0
+		}
+		res, err := cli.ProxyStats(ctx, *limit)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "proxy stats error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(res)
+			return 0
+		}
+		fmt.Printf("Total Traffic: in=%s out=%s\n", termutil.FormatBytes(res.TotalBytesIn), termutil.FormatBytes(res.TotalBytesOut))
+		if len(res.SNIHits) > 0 {
+			keys := make([]string, 0, len(res.SNIHits))
+			for k := range res.SNIHits {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			parts := make([]string, 0, len(keys))
+			for _, k := range keys {
+				parts = append(parts, fmt.Sprintf("%s=%d", termutil.Sanitize(k), res.SNIHits[k]))
+			}
+			fmt.Printf("SNI Hits     : %s\n", strings.Join(parts, ", "))
+		}
+		if len(res.Items) == 0 {
+			fmt.Println("No domain traffic recorded yet.")
+			return 0
+		}
+		fmt.Printf("%-30s  %6s  %5s  %5s  %10s  %10s  %8s  %-11s  %s\n",
+			"HOST", "REQS", "ERRS", "CAERR", "IN", "OUT", "AVG LAT", "SNI", "UPSTREAM")
+		for _, it := range res.Items {
+			fmt.Printf("%-30s  %6d  %5d  %5d  %10s  %10s  %6.1fms  %-11s  %s\n",
+				termutil.Sanitize(it.Host),
+				it.Requests,
+				it.Errors,
+				it.CATrustErrors,
+				termutil.FormatBytes(it.BytesIn),
+				termutil.FormatBytes(it.BytesOut),
+				it.AvgLatencyMs,
+				termutil.Sanitize(it.LastSNIMode),
+				termutil.Sanitize(it.LastUpstreamIP))
+		}
+		return 0
+
 	default:
-		fmt.Fprintf(os.Stderr, "unknown proxy action: %s (use status|start|stop|restart|sni-mode|upstreams|sni-cache)\n", termutil.Sanitize(action))
+		fmt.Fprintf(os.Stderr, "unknown proxy action: %s (use status|start|stop|restart|sni-mode|upstreams|sni-cache|stats)\n", termutil.Sanitize(action))
 		return 2
 	}
 }
@@ -549,7 +860,11 @@ func runSchedulerCommand(ctx context.Context, cli *client.Client, args []string,
 			fmt.Fprintf(os.Stderr, "scheduler start error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(st)
+		if asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("Scheduler started: running=%v refresh=%ds health=%ds\n", st.Running, st.RefreshIntervalSec, st.HealthCheckSec)
+		}
 		return 0
 
 	case "stop":
@@ -562,7 +877,11 @@ func runSchedulerCommand(ctx context.Context, cli *client.Client, args []string,
 			fmt.Fprintf(os.Stderr, "scheduler stop error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(st)
+		if asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("Scheduler stopped: running=%v\n", st.Running)
+		}
 		return 0
 
 	default:
@@ -573,7 +892,7 @@ func runSchedulerCommand(ctx context.Context, cli *client.Client, args []string,
 
 func isValidCDNProvider(id string) bool {
 	switch id {
-	case "cloudflare", "fastly", "cloudfront", "akamai", "gcore", "bunny":
+	case "cloudflare", "fastly", "cloudfront", "akamai", "gcore", "bunny", "google-gfe", "azure-frontdoor":
 		return true
 	default:
 		return false
@@ -849,7 +1168,11 @@ func runCloudflareCommand(ctx context.Context, cli *client.Client, args []string
 			fmt.Fprintf(os.Stderr, "cf refresh error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(st)
+		if asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("Refreshed CDN pool: poolSize=%d origin=%s providers=%d\n", st.PoolSize, termutil.Sanitize(st.Origin), len(st.Providers))
+		}
 		return 0
 
 	case "custom-ips", "custom", "ips":
@@ -905,7 +1228,11 @@ func runIPUpdateCommand(ctx context.Context, cli *client.Client, args []string, 
 			fmt.Fprintf(os.Stderr, "ip-update start error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(st)
+		if asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("IP auto-update started: running=%v interval=%ds attempts=%d\n", st.Running, st.IntervalSec, st.AttemptsPerInterval)
+		}
 		return 0
 
 	case "stop":
@@ -918,7 +1245,11 @@ func runIPUpdateCommand(ctx context.Context, cli *client.Client, args []string, 
 			fmt.Fprintf(os.Stderr, "ip-update stop error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(st)
+		if asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("IP auto-update stopped: running=%v\n", st.Running)
+		}
 		return 0
 
 	case "run":
@@ -931,7 +1262,11 @@ func runIPUpdateCommand(ctx context.Context, cli *client.Client, args []string, 
 			fmt.Fprintf(os.Stderr, "ip-update run error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(st)
+		if asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("IP auto-update run complete: attempts=%d poolSize=%d\n", st.TotalAttempts, st.LastPoolSize)
+		}
 		if errMsg := strings.TrimSpace(st.LastError); errMsg != "" {
 			fmt.Fprintf(os.Stderr, "ip-update run failed: %s\n", termutil.Sanitize(errMsg))
 			return 1
@@ -1025,7 +1360,12 @@ func runIPUpdateCommand(ctx context.Context, cli *client.Client, args []string, 
 			fmt.Fprintf(os.Stderr, "ip-update config saved, but failed to fetch updated status: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(updated)
+		if asJSON {
+			printJSON(updated)
+		} else {
+			fmt.Printf("IP auto-update config updated: enabled=%v interval=%ds attempts=%d backoff=%ds\n",
+				updated.Enabled, updated.IntervalSec, updated.AttemptsPerInterval, updated.RetryBackoffSec)
+		}
 		return 0
 
 	default:
@@ -1288,7 +1628,11 @@ func runCACommand(ctx context.Context, cli *client.Client, args []string, asJSON
 			fmt.Fprintf(os.Stderr, "ca init error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(st)
+		if asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("CA initialized: exists=%v valid=%v cert=%s\n", st.Exists, st.Valid, termutil.Sanitize(st.CertPath))
+		}
 		return 0
 	case "install":
 		if len(rest) > 0 {
@@ -1300,7 +1644,11 @@ func runCACommand(ctx context.Context, cli *client.Client, args []string, asJSON
 			fmt.Fprintf(os.Stderr, "ca install error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(st)
+		if asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("CA trust installed: systemTrusted=%v nssTrusted=%v\n", st.SystemTrusted, st.NSSTrusted)
+		}
 		return 0
 	case "remove":
 		if len(rest) > 0 {
@@ -1312,7 +1660,11 @@ func runCACommand(ctx context.Context, cli *client.Client, args []string, asJSON
 			fmt.Fprintf(os.Stderr, "ca remove error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(st)
+		if asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("CA trust removed: systemTrusted=%v nssTrusted=%v\n", st.SystemTrusted, st.NSSTrusted)
+		}
 		return 0
 	case "rotate":
 		fs := flag.NewFlagSet("ca rotate", flag.ContinueOnError)
@@ -1329,7 +1681,11 @@ func runCACommand(ctx context.Context, cli *client.Client, args []string, asJSON
 			fmt.Fprintf(os.Stderr, "ca rotate error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(st)
+		if asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("CA rotated: valid=%v systemTrusted=%v sha256=%s\n", st.Valid, st.SystemTrusted, termutil.Sanitize(st.FingerprintSHA256))
+		}
 		return 0
 	case "export":
 		fs := flag.NewFlagSet("ca export", flag.ContinueOnError)
@@ -1409,7 +1765,12 @@ func runServiceCommand(ctx context.Context, g globalOpts, seen map[string]bool, 
 	switch action {
 	case "status":
 		st := coremgr.StatusService(ctx)
-		printJSON(st)
+		if g.asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("Core Service: installed=%v running=%v (%s/%s) %s\n",
+				st.Installed, st.Running, termutil.Sanitize(st.Platform), termutil.Sanitize(st.Manager), termutil.Sanitize(st.Detail))
+		}
 		if st.Warning != "" {
 			fmt.Fprintf(os.Stderr, "warning: %s\n", termutil.Sanitize(st.Warning))
 		}
@@ -1431,14 +1792,22 @@ func runServiceCommand(ctx context.Context, g globalOpts, seen map[string]bool, 
 			fmt.Fprintf(os.Stderr, "service install error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(st)
+		if g.asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("Core Service installed: unit=%s running=%v\n", termutil.Sanitize(st.UnitPath), st.Running)
+		}
 	case "uninstall", "remove":
 		st, err := coremgr.UninstallService(ctx)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "service uninstall error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(st)
+		if g.asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("Core Service removed: installed=%v running=%v\n", st.Installed, st.Running)
+		}
 	default:
 		fmt.Fprintf(os.Stderr, "unknown service action: %s (use status|install|uninstall)\n", termutil.Sanitize(action))
 		return 2
@@ -1535,7 +1904,13 @@ func runWebUIServiceCommand(ctx context.Context, g globalOpts, seen map[string]b
 			fmt.Fprintf(os.Stderr, "unexpected webui service status arguments: %v\n", rest)
 			return 2
 		}
-		printJSON(coremgr.StatusWebUIService(ctx))
+		st := coremgr.StatusWebUIService(ctx)
+		if g.asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("WebUI Service: installed=%v running=%v (%s/%s) %s\n",
+				st.Installed, st.Running, termutil.Sanitize(st.Platform), termutil.Sanitize(st.Manager), termutil.Sanitize(st.Detail))
+		}
 		return 0
 	case "install":
 		opts, code, err := prepareWebUIServiceInstallOptions(g, seen, rest)
@@ -1548,7 +1923,11 @@ func runWebUIServiceCommand(ctx context.Context, g globalOpts, seen map[string]b
 			fmt.Fprintf(os.Stderr, "webui service install error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(st)
+		if g.asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("WebUI Service installed: unit=%s running=%v\n", termutil.Sanitize(st.UnitPath), st.Running)
+		}
 		return 0
 	case "uninstall", "remove":
 		if len(rest) > 0 {
@@ -1560,10 +1939,30 @@ func runWebUIServiceCommand(ctx context.Context, g globalOpts, seen map[string]b
 			fmt.Fprintf(os.Stderr, "webui service uninstall error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(st)
+		if g.asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("WebUI Service removed: installed=%v running=%v\n", st.Installed, st.Running)
+		}
+		return 0
+	case "restart":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected webui service restart arguments: %v\n", rest)
+			return 2
+		}
+		st, err := coremgr.RestartWebUIService(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "webui service restart error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if g.asJSON {
+			printJSON(st)
+		} else {
+			fmt.Printf("WebUI Service restarted: installed=%v running=%v\n", st.Installed, st.Running)
+		}
 		return 0
 	default:
-		fmt.Fprintf(os.Stderr, "unknown webui service action: %s (use status|install|uninstall)\n", termutil.Sanitize(action))
+		fmt.Fprintf(os.Stderr, "unknown webui service action: %s (use status|install|uninstall|restart)\n", termutil.Sanitize(action))
 		return 2
 	}
 }

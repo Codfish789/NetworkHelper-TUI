@@ -8,10 +8,10 @@
 
 ## 運作原理
 
-- **嚴格的控制平面解耦**：`nhctl` 不包含任何內嵌的 DNS、hosts、代理或 CA 實作，也從不匯入 `NetworkHelper-Core` 的 Go 套件。所有運作狀態與特權網路操作均保留於 `NetworkHelper-Core` 中，嚴格透過 **Control API v1** 存取（在 Linux/macOS 上優先使用具備 `SO_PEERCRED` / `LOCAL_PEERCRED` 對端 UID 驗證的 Unix Domain Socket，在 Windows 上優先使用具備伺服器擁有者 SID 驗證的 Windows 具名管道，無法使用時則退回本機迴環 HTTP+SSE）。
-- **內建 WebUI 反向代理**：提供內嵌的單頁式儀表板，並將 Control API v1 請求反向代理至 Core，同時將 Core 憑證與金鑰嚴格保留在伺服器端。
-  - 預設僅繫結 `127.0.0.1:35567` 並啟用 Bearer 權杖驗證（自動產生 192 位元臨時工作階段權杖並透過啟動網址中的 `#token=...` 傳遞；本機迴環僅在明確指定 `--webui-auth=false` 時停用）。
-  - 支援自訂監聽位址（`--webui-listen`）、選用的非迴環區域網路繫結（`--allow-lan`，必須搭配 `--webui-auth` 使用）、Bearer 權杖驗證（`--webui-auth`，支援長度 `>= 16` 個字元的靜態權杖或臨時工作階段權杖，並結合短效一次性 SSE 票證），以及 TLS（`--webui-tls-cert` / `--webui-tls-key`）。
+- **嚴格的控制平面解耦與單機資料平面**：`nhctl` 不包含任何內嵌的 DNS、hosts、代理或 CA 實作，也從不匯入 `NetworkHelper-Core` 的 Go 套件。所有運作狀態與特權網路操作均保留於 `NetworkHelper-Core` 中，嚴格透過 **Control API v1** 存取（Linux/macOS 優先 Unix Domain Socket + `SO_PEERCRED`/`LOCAL_PEERCRED`，Windows 優先具名管道 + 擁有者 SID 驗證，回退本機迴環 HTTP+SSE）。Core 資料平面監聽（`proxyListen`、`proxyHttpListen`、`forwardListen` HTTP CONNECT/SOCKS5、`extraPorts`、`loopbackIP`、`dnsServer.listen`）嚴格限制為單機本機迴環，支援 `passthrough`（零 MITM ClientHello 分片）、`fragment`、`auto`、`random`、`empty` 與 `real` SNI 模式。
+- **內建 WebUI 反向代理**：提供內嵌 5 頁單頁式控制台（`首頁`、`規則`、`代理`、`活動與診斷`、`設定`），將 Control API v1 請求反向代理至 Core 並將憑證保留於伺服器端。
+  - 預設僅繫結 `127.0.0.1:35567` 並啟用 Bearer 權杖驗證（`requireAuth: true`，自動產生 192 位元臨時權杖經 `#token=...` 傳遞；僅在顯式傳入 `--webui-auth=false` 時關閉）。
+  - 支援 `--webui-listen`、`--allow-lan`（須搭配 `--webui-auth`）、`--webui-trust-proxy`、HTTPS TLS（`--webui-tls-cert` / `--webui-tls-key` 或 `nhctl webui tls-init` 自簽 ECDSA P-256 憑證）、持久化設定（`nhctl webui config`）、作業系統服務（`nhctl webui service`）及驗證後重啟（`POST /webui/restart`）。
   - 始終強制執行嚴格的 `Content-Security-Policy`（`script-src 'self'`）、`Host` 標頭 DNS 重新繫結檢查、精確主機 `Origin` 驗證、`Sec-Fetch-Site` Fetch Metadata 檢查，以及針對變更型請求的 `X-NH-Control: 1` 標頭驗證。
 - **Core 生命週期管理與經驗證的自動更新**：透過 `core-endpoint.json` 探索執行中的 `NetworkHelper-Core` 執行個體，啟動／停止背景 Core 常駐程式，管理作業系統服務（`systemd`、`launchd` 及以 `SYSTEM` 身分執行的 Windows 工作排程器）並執行強化的執行檔／目錄擁有權與 ACL 檢查，同時支援針對白名單 GitHub Release 主機的失敗關閉式（fail-closed）SHA-256（`SHA256SUMS.txt`）HTTPS 自動更新驗證（`nhctl update`）。
 
@@ -35,13 +35,13 @@
 
 | 分類 | 命令 |
 | :--- | :--- |
-| **狀態與運作模式** | `status`, `mode`, `version` |
-| **最佳化與 Hosts** | `test`, `apply`, `hosts`, `restore`, `backups` |
-| **規則與訂閱** | `rules`, `sub` |
-| **代理、CA 與 CDN 節點池** | `proxy`, `redirect`, `ca`, `cf` |
-| **自動化與排程** | `scheduler`, `ip-update`, `speed-test` |
-| **診斷與遙測** | `resolvers`, `health`, `doctor`, `logs`, `support-bundle`, `audit` |
-| **執行期、WebUI 與更新** | `core`, `service`, `webui`, `update` |
+| **狀態、模式與設定** | `status`, `mode`, `config`, `version` |
+| **最佳化與 Hosts** | `test`, `preview`, `apply`, `hosts`, `restore`, `backups`, `state` |
+| **規則與訂閱** | `rules`（`list`/`toggle`/`group`/`add`/`patch`/`rm`/`reset`/`import`/`export`）, `sub`（`list`/`add`/`edit`/`toggle`/`preview`/`rm`/`sync`/`sync-all`） |
+| **代理、CA 與 CDN 節點池** | `proxy`（`status`/`start`/`stop`/`restart`/`sni-mode`/`upstreams`/`sni-cache`/`stats`）, `redirect`, `ca`, `cf`（8 家內建 CDN + 自訂） |
+| **自動化與告警** | `scheduler`, `ip-update`, `speed-test`, `alerts`（`status`/`set`/`test`） |
+| **診斷與遙測** | `diagnose`, `history`, `dns`, `resolvers`, `health`, `doctor`, `logs`, `jobs`, `metrics`, `support-bundle`, `audit` |
+| **執行期、WebUI 與更新** | `core`, `service`, `webui`（`service`/`config`/`tls-init`）, `update`, `completion` |
 
 常用範例：
 

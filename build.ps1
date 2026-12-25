@@ -1,7 +1,7 @@
 param(
     [ValidateSet("build", "test", "race", "vet", "fmt", "dist", "clean")]
     [string]$Target = "build",
-    [string]$Version = "1.4.3"
+    [string]$Version = "1.8.0"
 )
 
 $ErrorActionPreference = "Stop"

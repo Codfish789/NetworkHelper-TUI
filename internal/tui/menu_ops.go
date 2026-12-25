@@ -658,6 +658,132 @@ func (a *App) showAuditLogs(ctx context.Context) {
 	}
 }
 
+func (a *App) menuProxyStats(ctx context.Context) {
+	for {
+		stats, err := a.currentClient().ProxyStats(ctx, 30)
+		if err != nil {
+			a.printOpFailed(err)
+			return
+		}
+		var totalSNIHits int64
+		for _, v := range stats.SNIHits {
+			totalSNIHits += v
+		}
+		fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "traffic_header",
+			len(stats.Items),
+			termutil.FormatBytes(stats.TotalBytesIn),
+			termutil.FormatBytes(stats.TotalBytesOut),
+			totalSNIHits))
+		if len(stats.Items) == 0 {
+			fmt.Fprintln(a.out, "  "+i18n.T(a.lang, "traffic_empty"))
+		} else {
+			fmt.Fprintf(a.out, "  %-30s %6s %5s %5s %10s %7s %-11s %s\n",
+				"HOST", "REQS", "ERRS", "CA", "BYTES", "LAT", "SNI", "UPSTREAM")
+			for _, d := range stats.Items {
+				lat := "-"
+				if d.AvgLatencyMs > 0 {
+					lat = fmt.Sprintf("%.1fms", d.AvgLatencyMs)
+				}
+				fmt.Fprintf(a.out, "  %-30s %6d %5d %5d %10s %7s %-11s %s\n",
+					truncate(sanitizeTerminalText(d.Host), 30),
+					d.Requests,
+					d.Errors,
+					d.CATrustErrors,
+					termutil.FormatBytes(d.BytesIn+d.BytesOut),
+					lat,
+					truncate(sanitizeTerminalText(d.LastSNIMode), 11),
+					truncate(sanitizeTerminalText(d.LastUpstreamIP), 22))
+			}
+		}
+		fmt.Fprintln(a.out, i18n.T(a.lang, "traffic_menu"))
+		c, ok := a.prompt(ctx, "traffic> ")
+		if !ok || strings.EqualFold(c, "b") || c == "" {
+			return
+		}
+		switch strings.ToLower(strings.TrimSpace(c)) {
+		case "c":
+			if err := a.currentClient().ResetProxyStats(ctx); err != nil {
+				a.printOpFailed(err)
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "traffic_reset_done"))
+			}
+		case "r":
+			continue
+		}
+	}
+}
+
+func (a *App) menuAlerts(ctx context.Context) {
+	for {
+		snap, err := a.currentClient().Snapshot(ctx)
+		if err != nil {
+			a.printOpFailed(err)
+			return
+		}
+		al := snap.Alerts
+		prov := sanitizeTerminalText(al.Provider)
+		if prov == "" {
+			prov = "webhook"
+		}
+		urlLabel := i18n.T(a.lang, "off")
+		if al.URLConfigured {
+			urlLabel = i18n.T(a.lang, "on")
+		}
+		tokLabel := i18n.T(a.lang, "off")
+		if al.TokenConfigured {
+			tokLabel = i18n.T(a.lang, "on")
+		}
+		fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "alerts_header", al.Enabled, prov))
+		fmt.Fprintln(a.out, i18n.T(a.lang, "alerts_stats_line", urlLabel, tokLabel, al.SentCount, al.FailedCount))
+		if !al.LastSentAt.IsZero() {
+			fmt.Fprintf(a.out, "  Last Sent : %s\n", al.LastSentAt.UTC().Format(time.RFC3339))
+		}
+		if al.LastError != "" {
+			fmt.Fprintf(a.out, "  Last Error: %s\n", sanitizeTerminalText(al.LastError))
+		}
+		nextToggle := a.onOffLabel(!al.Enabled)
+		fmt.Fprintln(a.out, i18n.T(a.lang, "alerts_menu", nextToggle))
+		c, ok := a.prompt(ctx, "alerts> ")
+		if !ok || strings.EqualFold(c, "b") || c == "" {
+			return
+		}
+		switch strings.ToLower(strings.TrimSpace(c)) {
+		case "1":
+			res, terr := a.currentClient().TestAlerts(ctx)
+			if terr != nil {
+				a.printOpFailed(terr)
+			} else if res.Sent {
+				p := sanitizeTerminalText(res.Provider)
+				if p == "" {
+					p = prov
+				}
+				fmt.Fprintln(a.out, i18n.T(a.lang, "alerts_test_ok", p, res.StatusCode))
+			} else {
+				p := sanitizeTerminalText(res.Provider)
+				if p == "" {
+					p = prov
+				}
+				fmt.Fprintln(a.out, i18n.T(a.lang, "alerts_test_fail", p, sanitizeTerminalText(res.Error)))
+			}
+		case "2":
+			next := !al.Enabled
+			patch := map[string]any{
+				"expectedVersion": snap.ConfigVersion,
+				"alerts": map[string]any{
+					"enabled": next,
+				},
+			}
+			if _, perr := a.currentClient().PatchConfig(ctx, patch); perr != nil {
+				a.printOpFailed(perr)
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "alerts_toggled", a.onOffLabel(next)))
+			}
+		case "r":
+			continue
+		}
+	}
+}
+
 func (a *App) menuUpdate(ctx context.Context) {
 	for {
 		fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "update_header"))

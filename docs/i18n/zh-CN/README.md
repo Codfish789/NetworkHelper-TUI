@@ -8,10 +8,10 @@
 
 ## 工作原理
 
-- **严格的控制平面解耦**：`nhctl` 不包含任何嵌入式 DNS、hosts、代理或 CA 实现，也从不导入 `NetworkHelper-Core` 的 Go 包。所有运行状态与特权网络操作均保留在 `NetworkHelper-Core` 中，严格通过 **Control API v1** 访问（在 Linux/macOS 上优先使用带 `SO_PEERCRED` / `LOCAL_PEERCRED` 对端 UID 校验的 Unix 域套接字，在 Windows 上优先使用带服务端所有者 SID 校验的 Windows 命名管道，不可用时回退至本地回环 HTTP+SSE）。
-- **内置 WebUI 反向代理**：提供嵌入式单页控制台，并将 Control API v1 请求反向代理至 Core，同时将 Core 凭据严格保留在服务端。
-  - 默认仅绑定 `127.0.0.1:35567` 并启用 Bearer 令牌认证（自动生成 192 位临时会话令牌并通过启动地址中的 `#token=...` 传递；本地回环仅在显式指定 `--webui-auth=false` 时关闭）。
-  - 支持自定义监听地址（`--webui-listen`）、可选的非回环局域网绑定（`--allow-lan`，必须配合 `--webui-auth` 使用）、Bearer 令牌鉴权（`--webui-auth`，支持长度 `>= 16` 个字符的静态令牌或临时会话令牌，并结合短时效一次性 SSE 票据）以及 TLS（`--webui-tls-cert` / `--webui-tls-key`）。
+- **严格的控制平面解耦与单机数据平面**：`nhctl` 不包含任何嵌入式 DNS、hosts、代理或 CA 实现，也从不导入 `NetworkHelper-Core` 的 Go 包。所有运行状态与特权网络操作均保留在 `NetworkHelper-Core` 中，严格通过 **Control API v1** 访问（在 Linux/macOS 上优先使用带 `SO_PEERCRED` / `LOCAL_PEERCRED` 对端 UID 校验的 Unix 域套接字，在 Windows 上优先使用带服务端所有者 SID 校验的 Windows 命名管道，不可用时回退至本地回环 HTTP+SSE）。Core 的数据平面监听（`proxyListen`、`proxyHttpListen`、`forwardListen` HTTP CONNECT/SOCKS5、`extraPorts`、`loopbackIP` 与 `dnsServer.listen`）严格限定为单机本地回环，支持 `passthrough`（零 MITM ClientHello 分片）、`fragment`、`auto`、`random`、`empty` 与 `real` SNI 模式。
+- **内置 WebUI 反向代理**：提供嵌入式 5 页单页控制台（`首页`、`规则`、`代理`、`活动与诊断`、`设置`），并将 Control API v1 请求反向代理至 Core，同时将 Core 凭据严格保留在服务端。
+  - 默认仅绑定 `127.0.0.1:35567` 并启用 Bearer 令牌认证（`requireAuth: true`，自动生成 192 位临时会话令牌并通过启动地址中的 `#token=...` 传递；本地回环仅在显式指定 `--webui-auth=false` 时关闭）。
+  - 支持自定义监听地址（`--webui-listen`）、可选的非回环局域网绑定（`--allow-lan`，必须配合 `--webui-auth` 使用）、本地反向代理头信任（`--webui-trust-proxy`）、Bearer 令牌鉴权（`--webui-auth`，支持长度 `>= 16` 个字符的静态令牌或临时会话令牌，并结合短时效一次性 SSE 票据）、HTTPS TLS（`--webui-tls-cert` / `--webui-tls-key` 或 `nhctl webui tls-init` 自签 ECDSA P-256 证书）、持久化配置（`nhctl webui config`）、OS 服务管理（`nhctl webui service`）以及鉴权重启（`POST /webui/restart`）。
   - 始终强制执行严格的 `Content-Security-Policy`（`script-src 'self'`）、`Host` 头 DNS 重绑定校验、精确主机 `Origin` 校验、`Sec-Fetch-Site` Fetch Metadata 校验，以及针对变更类请求的 `X-NH-Control: 1` 请求头校验。
 - **Core 生命周期管理与经校验的自更新**：通过 `core-endpoint.json` 发现正在运行的 `NetworkHelper-Core` 实例，启停后台 Core 守护进程，管理操作系统服务（`systemd`、`launchd` 及以 `SYSTEM` 身份运行的 Windows 任务计划程序）并执行强化的二进制/目录所有权与 ACL 校验，同时支持针对白名单 GitHub Release 主机的故障关闭式（fail-closed）SHA-256（`SHA256SUMS.txt`）HTTPS 自更新校验（`nhctl update`）。
 
@@ -35,13 +35,13 @@
 
 | 分组 | 命令 |
 | :--- | :--- |
-| **状态与运行模式** | `status`, `mode`, `version` |
-| **优化与 Hosts** | `test`, `apply`, `hosts`, `restore`, `backups` |
-| **规则与订阅** | `rules`, `sub` |
-| **代理、CA 与 CDN 节点池** | `proxy`, `redirect`, `ca`, `cf` |
-| **自动化与定时任务** | `scheduler`, `ip-update`, `speed-test` |
-| **诊断与遥测** | `resolvers`, `health`, `doctor`, `logs`, `support-bundle`, `audit` |
-| **运行时、WebUI 与更新** | `core`, `service`, `webui`, `update` |
+| **状态、模式与配置** | `status`, `mode`, `config`, `version` |
+| **优化与 Hosts** | `test`, `preview`, `apply`, `hosts`, `restore`, `backups`, `state` |
+| **规则与订阅** | `rules`（`list`/`toggle`/`group`/`add`/`patch`/`rm`/`reset`/`import`/`export`）, `sub`（`list`/`add`/`edit`/`toggle`/`preview`/`rm`/`sync`/`sync-all`） |
+| **代理、CA 与 CDN 节点池** | `proxy`（`status`/`start`/`stop`/`restart`/`sni-mode`/`upstreams`/`sni-cache`/`stats`）, `redirect`, `ca`, `cf`（8 家内置 CDN + 自定义） |
+| **自动化与告警** | `scheduler`, `ip-update`, `speed-test`, `alerts`（`status`/`set`/`test`） |
+| **诊断与遥测** | `diagnose`, `history`, `dns`, `resolvers`, `health`, `doctor`, `logs`, `jobs`, `metrics`, `support-bundle`, `audit` |
+| **运行时、WebUI 与更新** | `core`, `service`, `webui`（`service`/`config`/`tls-init`）, `update`, `completion` |
 
 常用示例：
 
@@ -49,27 +49,37 @@
 # 指定语言与密钥文件，以 JSON 格式查看 Core 状态
 ./nhctl --lang en-US --secret-file /path/to/secret status --json
 
-# 切换运行模式并执行测速评估 / 应用 hosts 优化
-./nhctl mode --hosts-optimize=true --sni-guard=true
+# 切换运行模式、SNI 策略（passthrough/fragment/auto）并配置回环正向代理与 QUIC 阻断
+./nhctl mode --hosts-optimize=true --sni-guard=true --sni-mode passthrough
+./nhctl config set forwardListen 127.0.0.1:10808
+./nhctl config set extraPorts 8443,9443
+./nhctl config set blockQuic true
 ./nhctl test --fresh
 ./nhctl apply --speed
 
-# 管理系统 hosts、规则、订阅、代理、CA 及 CDN 节点池
+# 管理系统 hosts、规则、订阅、代理流量统计、CA 及 8+ CDN 节点池
 ./nhctl hosts status
 ./nhctl hosts add 104.16.0.1 example.com
 ./nhctl backups list
 ./nhctl restore
 ./nhctl rules list
+./nhctl rules patch github --sni-mode fragment --prefer-family ipv4
+./nhctl sub edit my-sub --interval 7200 --auto-apply true
 ./nhctl sub sync-all --apply
 ./nhctl proxy status
+./nhctl proxy stats --limit 20
 ./nhctl redirect status
 ./nhctl ca status
-./nhctl cf custom --provider bunny set 185.152.64.1
+./nhctl cf custom --provider google-gfe set 142.250.190.46
 
-# 管理定时任务、下载测速、诊断检查与实时日志
+# 管理定时任务、下载测速、单域名诊断、历史趋势、告警与实时日志
 ./nhctl scheduler status
 ./nhctl ip-update status
 ./nhctl speed-test status
+./nhctl diagnose github.com
+./nhctl history --limit 20
+./nhctl alerts status
+./nhctl alerts test
 ./nhctl health
 ./nhctl doctor
 ./nhctl resolvers bench
@@ -77,9 +87,11 @@
 ./nhctl support-bundle > bundle.json
 ./nhctl audit --limit 50
 
-# 管理 Core 守护进程、系统服务与经 SHA-256 校验的自更新
+# 管理 Core 守护进程、系统服务、WebUI 配置/TLS 与经 SHA-256 校验的自更新
 ./nhctl core start
 ./nhctl service status
+./nhctl webui tls-init --hosts 127.0.0.1,localhost
+./nhctl webui config show
 ./nhctl update check
 ./nhctl update apply --yes
 ```

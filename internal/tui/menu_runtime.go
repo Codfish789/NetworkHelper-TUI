@@ -13,6 +13,13 @@ import (
 	"github.com/Codfish789/NetworkHelper-TUI/internal/webui"
 )
 
+var (
+	tuiWebUIStatusServiceFn    = coremgr.StatusWebUIService
+	tuiWebUIInstallServiceFn   = coremgr.InstallWebUIService
+	tuiWebUIUninstallServiceFn = coremgr.UninstallWebUIService
+	tuiWebUIRestartServiceFn   = coremgr.RestartWebUIService
+)
+
 func (a *App) menuScheduler(ctx context.Context) {
 	for {
 		snap, err := a.currentClient().Snapshot(ctx)
@@ -181,6 +188,26 @@ func (a *App) menuProxyAndCA(ctx context.Context) {
 	if snap.Proxy.HTTPListenError != "" {
 		fmt.Fprintf(a.out, "  [!] HTTP listen error: %s\n", sanitizeTerminalText(snap.Proxy.HTTPListenError))
 	}
+	if snap.Proxy.ForwardListen != "" || snap.Proxy.BlockQUIC || len(snap.Proxy.ExtraPorts) > 0 {
+		var extras []string
+		if snap.Proxy.ForwardListen != "" {
+			extras = append(extras, fmt.Sprintf("forward=%s (conns=%d)", sanitizeTerminalText(snap.Proxy.ForwardListen), snap.Proxy.ForwardConns))
+		}
+		if len(snap.Proxy.ExtraPorts) > 0 {
+			ps := make([]string, 0, len(snap.Proxy.ExtraPorts))
+			for _, p := range snap.Proxy.ExtraPorts {
+				ps = append(ps, strconv.Itoa(p))
+			}
+			extras = append(extras, "extraPorts="+strings.Join(ps, ","))
+		}
+		if snap.Proxy.BlockQUIC {
+			extras = append(extras, fmt.Sprintf("blockQUIC=ON (blocked=%d)", snap.Proxy.QUICBlockedCount))
+		}
+		fmt.Fprintf(a.out, "  Extended   : %s\n", strings.Join(extras, "  "))
+	}
+	if snap.Proxy.ForwardListenError != "" {
+		fmt.Fprintf(a.out, "  [!] Forward listen error: %s\n", sanitizeTerminalText(snap.Proxy.ForwardListenError))
+	}
 	if snap.Proxy.RestartRequired {
 		fmt.Fprintln(a.out, "  [!] "+i18n.T(a.lang, "proxy_restart_notice"))
 	}
@@ -205,11 +232,15 @@ func (a *App) menuProxyAndCA(ctx context.Context) {
 		fmt.Fprintln(a.out, i18n.T(a.lang, "proxy_menu_3_no_redirect"))
 	}
 	fmt.Fprintln(a.out, i18n.T(a.lang, "proxy_menu_4"))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "proxy_menu_5"))
 	c, ok := a.prompt(ctx, "proxy> ")
 	if !ok {
 		return
 	}
 	switch strings.ToLower(c) {
+	case "t":
+		a.menuProxyStats(ctx)
+		return
 	case "1":
 		_, err = a.currentClient().ProxyStart(ctx)
 	case "2":
@@ -332,6 +363,7 @@ func (a *App) menuCoreAndService(ctx context.Context) {
 	fmt.Fprintln(a.out, i18n.T(a.lang, "core_menu_1"))
 	fmt.Fprintln(a.out, i18n.T(a.lang, "core_menu_2"))
 	fmt.Fprintln(a.out, i18n.T(a.lang, "core_menu_3", a.onOffLabel(persistOn)))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "core_menu_webui_svc"))
 	c, ok := a.prompt(ctx, "core> ")
 	if !ok {
 		return
@@ -401,6 +433,75 @@ func (a *App) menuCoreAndService(ctx context.Context) {
 			fmt.Fprintln(a.out, i18n.T(a.lang, "core_persist_disabled"))
 		}
 		a.refreshClient()
+	case "6":
+		a.menuWebUIService(ctx)
+	}
+}
+
+func (a *App) menuLocalDNS(ctx context.Context) {
+	for {
+		snap, err := a.currentClient().Snapshot(ctx)
+		if err != nil {
+			a.printOpFailed(err)
+			return
+		}
+		ds := snap.DNSServer
+		listen := ds.Listen
+		if listen == "" {
+			if cfgMap, ok := snap.Config["dnsServer"].(map[string]any); ok {
+				if l, ok := cfgMap["listen"].(string); ok && strings.TrimSpace(l) != "" {
+					listen = strings.TrimSpace(l)
+				}
+			}
+		}
+		if listen == "" {
+			listen = "127.0.0.1:5353"
+		}
+		fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "dns_header", ds.Running, ds.Enabled, sanitizeTerminalText(listen)))
+		fmt.Fprintln(a.out, i18n.T(a.lang, "dns_stats_line", ds.Queries, ds.RuleHits, ds.HTTPSSuppressed))
+		if ds.LastError != "" {
+			fmt.Fprintf(a.out, "  Last Error : %s\n", sanitizeTerminalText(ds.LastError))
+		}
+		fmt.Fprintln(a.out, i18n.T(a.lang, "dns_menu", a.onOffLabel(!ds.Enabled)))
+		c, ok := a.prompt(ctx, "dns> ")
+		if !ok || strings.EqualFold(c, "b") || c == "" {
+			return
+		}
+		switch strings.ToLower(strings.TrimSpace(c)) {
+		case "1":
+			next := !ds.Enabled
+			if _, perr := a.currentClient().PatchConfig(ctx, map[string]any{
+				"expectedVersion": snap.ConfigVersion,
+				"dnsServer":       map[string]any{"enabled": next},
+			}); perr != nil {
+				a.printOpFailed(perr)
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "dns_toggled", a.onOffLabel(next)))
+			}
+		case "2":
+			addrRaw, ok := a.prompt(ctx, i18n.T(a.lang, "dns_listen_prompt", sanitizeTerminalText(listen)))
+			if !ok {
+				return
+			}
+			addr := strings.TrimSpace(addrRaw)
+			if addr == "" {
+				continue
+			}
+			if verr := coremgr.ValidateLoopbackListen(addr); verr != nil {
+				a.printOpFailed(verr)
+				continue
+			}
+			if _, perr := a.currentClient().PatchConfig(ctx, map[string]any{
+				"expectedVersion": snap.ConfigVersion,
+				"dnsServer":       map[string]any{"listen": addr},
+			}); perr != nil {
+				a.printOpFailed(perr)
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "dns_listen_saved", sanitizeTerminalText(addr)))
+			}
+		case "r":
+			continue
+		}
 	}
 }
 
@@ -687,10 +788,12 @@ func (a *App) menuIPAutoUpdate(ctx context.Context) {
 				provider = "cloudflare"
 			}
 			switch provider {
-			case "cloudflare", "fastly", "cloudfront", "akamai", "gcore", "bunny":
+			case "cloudflare", "fastly", "cloudfront", "akamai", "gcore", "bunny", "google-gfe", "azure-frontdoor":
 			default:
-				fmt.Fprintf(a.out, "Unsupported CDN provider: %q (use cloudflare|fastly|cloudfront|akamai|gcore|bunny)\n", sanitizeTerminalText(provRaw))
-				continue
+				if !isValidTUICustomProviderID(provider) {
+					fmt.Fprintf(a.out, "Unsupported CDN provider: %q (use cloudflare|fastly|cloudfront|akamai|gcore|bunny|google-gfe|azure-frontdoor or lowercase custom ID)\n", sanitizeTerminalText(provRaw))
+					continue
+				}
 			}
 			rawIPs, ok := a.prompt(ctx, i18n.T(a.lang, "cdn_custom_ips_prompt", provider))
 			if !ok {
@@ -717,9 +820,9 @@ func (a *App) menuIPAutoUpdate(ctx context.Context) {
 			provider := strings.ToLower(strings.TrimSpace(provRaw))
 			if provider != "" {
 				switch provider {
-				case "cloudflare", "fastly", "cloudfront", "akamai", "gcore", "bunny":
+				case "cloudflare", "fastly", "cloudfront", "akamai", "gcore", "bunny", "google-gfe", "azure-frontdoor":
 				default:
-					fmt.Fprintf(a.out, "Unsupported CDN provider: %q (use cloudflare|fastly|cloudfront|akamai|gcore|bunny)\n", sanitizeTerminalText(provRaw))
+					fmt.Fprintf(a.out, "Unsupported CDN provider: %q (use cloudflare|fastly|cloudfront|akamai|gcore|bunny|google-gfe|azure-frontdoor)\n", sanitizeTerminalText(provRaw))
 					continue
 				}
 			}
@@ -776,12 +879,31 @@ func buildTUICDNCustomIPsPatch(snap client.Snapshot, provider string, ips []stri
 	return patch
 }
 
+func isValidTUICustomProviderID(id string) bool {
+	if len(id) < 2 || len(id) > 32 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if i == 0 && !isAlphaNum {
+			return false
+		}
+		if !isAlphaNum && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *App) menuWebUI(ctx context.Context) {
 	on, u := a.web.Running()
 	cfg := a.web.Config()
+	wsvc := tuiWebUIStatusServiceFn(ctx)
 	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "webui_header", on))
 	fmt.Fprintf(a.out, "  Listen : %s (allowLAN=%v, auth=%v, tokenSet=%v, tls=%v)\n",
 		sanitizeTerminalText(cfg.Listen), cfg.AllowLAN, cfg.RequireAuth, cfg.Token != "", cfg.TLSCertFile != "" && cfg.TLSKeyFile != "")
+	fmt.Fprintln(a.out, i18n.T(a.lang, "webui_svc_line", wsvc.Installed, wsvc.Running, sanitizeTerminalText(wsvc.Detail)))
 	if on {
 		fmt.Fprintf(a.out, "  URL    : %s\n", sanitizeTerminalText(redactLaunchURL(u)))
 		fmt.Fprintln(a.out, i18n.T(a.lang, "webui_stop_menu"))
@@ -789,11 +911,12 @@ func (a *App) menuWebUI(ctx context.Context) {
 		if hasToken {
 			fmt.Fprintln(a.out, i18n.T(a.lang, "webui_reveal_menu"))
 		}
+		fmt.Fprintln(a.out, i18n.T(a.lang, "webui_svc_opt"))
 		c, ok := a.prompt(ctx, "webui> ")
 		if !ok {
 			return
 		}
-		switch c {
+		switch strings.ToLower(strings.TrimSpace(c)) {
 		case "1":
 			_ = a.web.Stop()
 			fmt.Fprintln(a.out, i18n.T(a.lang, "webui_stopped"))
@@ -808,15 +931,18 @@ func (a *App) menuWebUI(ctx context.Context) {
 					}
 				}
 			}
+		case "s":
+			a.menuWebUIService(ctx)
 		}
 		return
 	}
 	fmt.Fprintln(a.out, i18n.T(a.lang, "webui_start_menu"))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "webui_svc_opt"))
 	c, ok := a.prompt(ctx, "webui> ")
 	if !ok {
 		return
 	}
-	switch c {
+	switch strings.ToLower(strings.TrimSpace(c)) {
 	case "1":
 		launchURL, err := a.web.Start()
 		if err != nil {
@@ -826,6 +952,51 @@ func (a *App) menuWebUI(ctx context.Context) {
 		fmt.Fprintln(a.out, i18n.T(a.lang, "webui_started", sanitizeTerminalText(launchURL)))
 	case "2":
 		a.configureWebUI(ctx, cfg, false)
+	case "s":
+		a.menuWebUIService(ctx)
+	}
+}
+
+func (a *App) menuWebUIService(ctx context.Context) {
+	for {
+		svc := tuiWebUIStatusServiceFn(ctx)
+		fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "webui_svc_header", sanitizeTerminalText(svc.Platform), sanitizeTerminalText(svc.Manager)))
+		fmt.Fprintln(a.out, i18n.T(a.lang, "webui_svc_line", svc.Installed, svc.Running, sanitizeTerminalText(svc.Detail)))
+		if svc.UnitPath != "" {
+			fmt.Fprintf(a.out, "  Unit Path : %s\n", sanitizeTerminalText(svc.UnitPath))
+		}
+		fmt.Fprintln(a.out, i18n.T(a.lang, "webui_svc_menu"))
+		c, ok := a.prompt(ctx, "webui-service> ")
+		if !ok || strings.EqualFold(c, "b") || c == "" {
+			return
+		}
+		switch strings.ToLower(strings.TrimSpace(c)) {
+		case "1":
+			opts := coremgr.WebUIServiceOptions{}
+			if a.dataDirExplicit {
+				opts.DataDir = a.dataDir
+			}
+			st, err := tuiWebUIInstallServiceFn(ctx, opts)
+			if err != nil {
+				a.printOpFailed(err)
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "webui_svc_installed", sanitizeTerminalText(st.UnitPath), st.Running))
+			}
+		case "2":
+			if _, err := tuiWebUIUninstallServiceFn(ctx); err != nil {
+				a.printOpFailed(err)
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "webui_svc_removed"))
+			}
+		case "3":
+			if _, err := tuiWebUIRestartServiceFn(ctx); err != nil {
+				a.printOpFailed(err)
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "webui_svc_restarted"))
+			}
+		case "r":
+			continue
+		}
 	}
 }
 

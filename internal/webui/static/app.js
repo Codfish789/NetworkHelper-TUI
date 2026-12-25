@@ -269,11 +269,15 @@
       }
       state.hostsRawFeedback = null;
     } else if (page === "settings") {
-      ["scheduler", "speedTestSchedule", "ipAutoUpdate", "advanced"].forEach((k) => {
+      ["scheduler", "speedTestSchedule", "ipAutoUpdate", "probeTuning", "alerts", "advanced"].forEach((k) => {
         delete state.formDrafts[k];
       });
       state.webuiFormDirty = false;
       state.webuiFormDraft = null;
+      state.resolversDirty = false;
+      state.resolversDraft = null;
+      state.resolversFallbackDraft = null;
+      state.resolversError = "";
     }
     state.viewFormDirty = false;
     updateDirtyIndicators();

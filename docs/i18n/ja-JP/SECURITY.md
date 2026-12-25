@@ -6,7 +6,7 @@
 
 | バージョン | サポート状況 |
 | :--- | :---: |
-| `1.6.x` | サポート対象 |
+| `1.8.x` | サポート対象 |
 
 ## 脆弱性の報告
 
@@ -14,9 +14,12 @@
 
 ## セキュリティアーキテクチャと保証
 
-- **WebUI のバインドと認証**：
-  - デフォルトでは、内蔵 WebUI は厳格にループバック（`127.0.0.1:35567`）にのみバインドし、Bearer トークン認証を要求します（192 ビットの一時セッショントークンを自動生成し、起動 URL フラグメント `#token=...` 経由で渡します）。ループバック上で認証を無効化すること（`--webui-auth=false` または `requireAuth: false`）は明示的なオプトアウトであり、Core プロキシ時に起動警告が出力され、未認証状態での設定変更が制限されます。
-  - リッスンアドレス、非ループバック LAN バインド（`allowLan`：`requireAuth` の併用が必須）、Bearer トークン認証（`requireAuth`：16 文字以上の印字可能 ASCII 静的トークンまたは一時セッショントークン）、および HTTPS TLS 証明書は、`webui.json`、CLI フラグ、TUI、または WebUI の設定ページから構成できます。
+- **単一マシン・ループバック・データプレーン境界**：
+  - Core データプレーンリスナー（`proxyListen`、`proxyHttpListen`、`forwardListen` HTTP CONNECT/SOCKS5、`extraPorts`、`loopbackIP`、`dnsServer.listen`）は `nhctl` と `NetworkHelper-Core` の双方でループバック限定に検証されます。
+  - `passthrough` SNI モードでは MITM 復号を行わず TLS ClientHello 分割のみを実施するため、ローカル Root CA の信頼登録は不要です。
+- **WebUI のバインド・TLS・認証**：
+  - デフォルトでは `127.0.0.1:35567` に限定して Bearer トークン認証を強制します（`requireAuth: true`、192 ビット一時トークンを `#token=...` 経由で引き渡し）。ループバック上での認証無効化は明示的なオプトアウトとなり、機微な変更（`POST /webui/restart`、`POST /webui/update/apply`、LAN/TLS/トークン変更）を `403 FORBIDDEN_UNAUTH_CHANGE` で拒否します。
+  - `webui.json`、`nhctl webui config`、CLI フラグ、TUI、WebUI 設定ページで `allowLan`・`trustProxy`・`requireAuth`・HTTPS TLS 証明書を構成でき、`nhctl webui tls-init` は Go 標準ライブラリのみで ECDSA P-256 自己署名証明書と `0600`/制限 DACL の秘密鍵を生成します。
   - `nhctl webui` / `nhctl tui` の起動時に `webui.json` が不正または未知のフィールドを含む場合は、セキュリティ設定が暗黙にダウングレードされないようフェイルクローズ（終了コード `2`）します。
   - 認証が有効な場合、ブラウザーの SSE 接続は長期シークレットをクエリ文字列に渡す代わりに、`POST /webui/sse-ticket` 経由で Bearer トークンを短命の使い捨てチケット（`30s`）へ交換します。
 - **常時有効なブラウザーおよびクロスオリジン防御**：
@@ -24,7 +27,7 @@
   - `allowLan` が false の場合、DNS リバインディング対策の `Host` 検証により、非ループバックの `Host` ヘッダーはすべて拒否されます。
   - すべての `/api/v1/*` および `/webui/*` エンドポイントにおいて、スキーム＋ホストの完全一致による `Origin` 検証、すべての HTTP メソッド（`GET`/`HEAD` を含む）に対する `Sec-Fetch-Site` 検証、パストラバーサルの拒否、`Cache-Control: no-store`、および状態変更リクエストに対する `X-NH-Control: 1` ヘッダー検証を強制します。
 - **シークレットと IPC の取り扱い**：
-  - 制御用シークレットは生の CLI 引数（`argv`）では一切受け付けません。`--secret-file` / `--webui-token-file`（シンボリックリンクでない単一行の通常ファイル）または環境変数 `NETWORKHELPER_SECRET` / `NETWORKHELPER_WEBUI_TOKEN` を使用してください。
+  - 制御用シークレットおよびアラートトークンは生の CLI 引数（`argv`）で受け付けず API JSON スナップショットにも出力しません。`--secret-file` / `--webui-token-file` / `--token-file` または環境変数 `NETWORKHELPER_SECRET` / `NETWORKHELPER_WEBUI_TOKEN` を使用してください。
   - `core-endpoint.json` から検出された `NetworkHelper-Core` シークレットは WebUI プロキシによってサーバー側で注入され、ブラウザーに露出することはありません。
   - ローカル IPC エンドポイントが設定または検出された場合、API クライアントは OS 認証済みのローカル IPC（`SO_PEERCRED` / `LOCAL_PEERCRED` ピア UID 検証付き Unix ドメインソケット、または `SECURITY_ANONYMOUS` とサーバー所有者 SID 検証付き Windows 名前付きパイプ）を権威的に使用し、TCP へ暗黙にダウングレードしません。
 - **OS サービスおよびセルフアップデートの強化**：

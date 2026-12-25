@@ -342,6 +342,34 @@
     const initSniMode = String(initialRule?.sniMode || "").trim();
     const initCdnProvider = String(initialRule?.cdnProvider || "").trim();
     const initPreferFamily = String(initialRule?.preferFamily || "").trim();
+    const groupSuggestions = Array.from(new Set([
+      "Custom",
+      ...asArray(state.snapshot?.rules).map((r) => String(r.group || "").trim()).filter(Boolean),
+    ])).sort((a, b) => a.localeCompare(b));
+    const builtinProviderOpts = [
+      { id: "cloudflare", name: "Cloudflare" },
+      { id: "fastly", name: "Fastly" },
+      { id: "cloudfront", name: "AWS CloudFront" },
+      { id: "akamai", name: "Akamai" },
+      { id: "gcore", name: "Gcore" },
+      { id: "bunny", name: "Bunny CDN" },
+      { id: "google-gfe", name: "Google GFE" },
+      { id: "azure-frontdoor", name: "Azure Front Door" },
+    ];
+    const seenProvIds = new Set(builtinProviderOpts.map((p) => p.id));
+    const customProviderOpts = [];
+    const cfgCdnMap = state.snapshot?.config?.probe?.cdnCustomIPs || {};
+    for (const id of Object.keys(cfgCdnMap).sort()) {
+      const clean = String(id || "").trim().toLowerCase();
+      if (clean && !seenProvIds.has(clean)) {
+        seenProvIds.add(clean);
+        customProviderOpts.push({ id: clean, name: clean });
+      }
+    }
+    if (initCdnProvider && !seenProvIds.has(initCdnProvider)) {
+      customProviderOpts.push({ id: initCdnProvider, name: initCdnProvider });
+    }
+    const allProviderOpts = [...builtinProviderOpts, ...customProviderOpts];
 
     setModalHeader(isEdit ? t("rules.editorTitleEdit") : t("rules.editorTitleNew"));
     $("modalBody").innerHTML = `
@@ -354,7 +382,10 @@
           </label>
           <label class="nh-field">
             <span class="nh-field-label">${esc(t("rules.fieldGroup"))}</span>
-            <input id="rmGroup" class="nh-input" value="${esc(initialRule?.group || "Custom")}" placeholder="Custom" />
+            <input id="rmGroup" list="rmGroupList" class="nh-input" value="${esc(initialRule?.group || "Custom")}" placeholder="Custom" />
+            <datalist id="rmGroupList">
+              ${groupSuggestions.map((g) => `<option value="${esc(g)}"></option>`).join("")}
+            </datalist>
           </label>
         </div>
         <label class="nh-field">
@@ -404,12 +435,7 @@
                 <span class="nh-field-label">${esc(t("rules.fieldCdnProvider"))}</span>
                 <select id="rmCdnProvider" class="nh-select">
                   <option value="" ${initCdnProvider === "" ? "selected" : ""}>${esc(t("rules.optionAuto"))}</option>
-                  <option value="cloudflare" ${initCdnProvider === "cloudflare" ? "selected" : ""}>Cloudflare</option>
-                  <option value="fastly" ${initCdnProvider === "fastly" ? "selected" : ""}>Fastly</option>
-                  <option value="cloudfront" ${initCdnProvider === "cloudfront" ? "selected" : ""}>AWS CloudFront</option>
-                  <option value="akamai" ${initCdnProvider === "akamai" ? "selected" : ""}>Akamai</option>
-                  <option value="gcore" ${initCdnProvider === "gcore" ? "selected" : ""}>Gcore</option>
-                  <option value="bunny" ${initCdnProvider === "bunny" ? "selected" : ""}>Bunny CDN</option>
+                  ${allProviderOpts.map((p) => `<option value="${esc(p.id)}" ${initCdnProvider === p.id ? "selected" : ""}>${esc(p.name)}</option>`).join("")}
                 </select>
               </label>
               <label class="nh-field">
@@ -606,11 +632,12 @@
 
         <div id="impPasteBox" class="nh-stack-sm">
           <div class="nh-flex-between">
-            <input id="impFileInput" type="file" accept=".yaml,.yml,.json,.txt" class="hidden" />
+            <input id="impFileInput" type="file" accept=".yaml,.yml,.json,.txt,.list,.hosts,.conf" class="hidden" />
             <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnImpChooseFile">${icon("upload", "", 13)}${esc(t("rules.importChooseFile"))}</button>
             <span id="impFileName" class="mono truncate" style="font-size:11.5px;color:var(--text-secondary)"></span>
           </div>
           <textarea id="impYaml" class="nh-textarea mono" rows="6" placeholder="${esc(t("rules.importPlaceholder"))}"></textarea>
+          <span id="impFormatsHint" style="font-size:11px;color:var(--muted)">${esc(t("rules.importFormatsHint"))}</span>
         </div>
 
         <div id="impUrlBox" class="hidden">

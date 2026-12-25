@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -57,6 +58,18 @@ func runStatusCommand(ctx context.Context, cli *client.Client, subArgs []string,
 	}
 	fmt.Printf("Proxy    : running=%v listen=%s sni=%s%s\n",
 		snap.Proxy.Running, termutil.Sanitize(snap.Proxy.Listen), termutil.Sanitize(snap.DisplayProxySNIMode()), restartTag)
+	if snap.Proxy.ForwardListen != "" || snap.Proxy.BlockQUIC || len(snap.Proxy.ExtraPorts) > 0 {
+		fmt.Printf("ProxyExt : forward=%s extraPorts=%v blockQuic=%v (quicBlocked=%d)\n",
+			termutil.Sanitize(snap.Proxy.ForwardListen), snap.Proxy.ExtraPorts, snap.Proxy.BlockQUIC, snap.Proxy.QUICBlockedCount)
+	}
+	if snap.DNSServer.Enabled || snap.DNSServer.Running {
+		fmt.Printf("LocalDNS : running=%v enabled=%v listen=%s queries=%d hits=%d\n",
+			snap.DNSServer.Running, snap.DNSServer.Enabled, termutil.Sanitize(snap.DNSServer.Listen), snap.DNSServer.Queries, snap.DNSServer.RuleHits)
+	}
+	if snap.Alerts.Enabled || snap.Alerts.Provider != "" {
+		fmt.Printf("Alerts   : enabled=%v provider=%s sent=%d failed=%d\n",
+			snap.Alerts.Enabled, termutil.Sanitize(snap.Alerts.Provider), snap.Alerts.SentCount, snap.Alerts.FailedCount)
+	}
 	fmt.Printf("Scheduler: running=%v runs=%d healthChecks=%d\n", snap.Scheduler.Running, snap.Scheduler.RunCount, snap.Scheduler.HealthCount)
 	fmt.Printf("IP Update: running=%v (%d attempts/%ds, spacing=%ds, total=%d)\n",
 		snap.IPAutoUpdate.Running, snap.IPAutoUpdate.AttemptsPerInterval, snap.IPAutoUpdate.IntervalSec, snap.IPAutoUpdate.AttemptSpacingSec, snap.IPAutoUpdate.TotalAttempts)
@@ -275,6 +288,9 @@ func runDiagnoseCommand(ctx context.Context, cli *client.Client, subArgs []strin
 	if rep.HTTPStatus > 0 {
 		fmt.Printf("HTTP       : %d\n", rep.HTTPStatus)
 	}
+	if rep.ECHSupported {
+		fmt.Println("ECH        : supported")
+	}
 	fmt.Printf("Verdict    : %s (%dms)\n", termutil.Sanitize(rep.Verdict), rep.DurationMs)
 	if rep.RecommendedAction != "" && rep.RecommendedAction != "none" {
 		fmt.Printf("Recommend  : %s\n", termutil.Sanitize(rep.RecommendedAction))
@@ -283,6 +299,295 @@ func runDiagnoseCommand(ctx context.Context, cli *client.Client, subArgs []strin
 		fmt.Printf("Summary    : %s\n", termutil.Sanitize(rep.Summary))
 	}
 	return 0
+}
+
+func runHistoryCommand(ctx context.Context, cli *client.Client, subArgs []string, asJSON bool) int {
+	hfs := flag.NewFlagSet("history", flag.ContinueOnError)
+	limit := hfs.Int("limit", 30, "Maximum history points to return (0 = default)")
+	if err := hfs.Parse(subArgs); err != nil {
+		return 2
+	}
+	if hfs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "unexpected history arguments: %v\n", hfs.Args())
+		return 2
+	}
+	if *limit < 0 {
+		fmt.Fprintln(os.Stderr, "history error: --limit must be >= 0")
+		return 2
+	}
+	res, err := cli.DiagnosticsHistory(ctx, *limit)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "history error: %s\n", termutil.Sanitize(err.Error()))
+		return 1
+	}
+	if asJSON {
+		printJSON(res)
+		return 0
+	}
+	if len(res.Points) == 0 {
+		fmt.Println("No probe/diagnostics history recorded yet.")
+		return 0
+	}
+	fmt.Printf("%-19s  %-10s  %-10s  %-6s  %9s  %11s  %7s\n", "TIMESTAMP", "KIND", "OK/TOTAL", "NOCAND", "AVG LAT", "AVG SPEED", "ENTRIES")
+	for _, pt := range res.Points {
+		ts := "-"
+		if !pt.Timestamp.IsZero() {
+			ts = pt.Timestamp.UTC().Format("2006-01-02 15:04:05")
+		}
+		speedStr := "-"
+		if pt.AvgSpeedKBps > 0 {
+			speedStr = fmt.Sprintf("%.1f KB/s", pt.AvgSpeedKBps)
+		}
+		latStr := "-"
+		if pt.AvgLatencyMs > 0 {
+			latStr = fmt.Sprintf("%.1fms", pt.AvgLatencyMs)
+		}
+		fmt.Printf("%-19s  %-10s  %3d/%-6d  %-6d  %9s  %11s  %7d\n",
+			ts,
+			termutil.Sanitize(pt.Kind),
+			pt.OKRules, pt.TotalRules,
+			pt.NoCandidate,
+			latStr,
+			speedStr,
+			pt.EntryCount)
+	}
+	return 0
+}
+
+func isValidAlertProvider(p string) bool {
+	switch p {
+	case "webhook", "telegram", "gotify", "bark":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidAlertEvent(ev string) bool {
+	switch ev {
+	case "health_fail", "ip_update_fail", "subscription_fail", "ca_expiring":
+		return true
+	default:
+		return false
+	}
+}
+
+func runAlertsCommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
+	action := "status"
+	var rest []string
+	if len(args) > 0 {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+		rest = args[1:]
+	}
+	switch action {
+	case "status":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected alerts status arguments: %v\n", rest)
+			return 2
+		}
+		snap, err := cli.Snapshot(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "alerts status error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			out := map[string]any{
+				"status": snap.Alerts,
+			}
+			if alCfg, ok := snap.Config["alerts"]; ok {
+				out["config"] = alCfg
+			}
+			printJSON(out)
+			return 0
+		}
+		al := snap.Alerts
+		fmt.Printf("Enabled        : %v\n", al.Enabled)
+		fmt.Printf("Provider       : %s\n", termutil.Sanitize(al.Provider))
+		fmt.Printf("URL Configured : %v\n", al.URLConfigured)
+		fmt.Printf("Token Set      : %v\n", al.TokenConfigured)
+		fmt.Printf("Counters       : sent=%d failed=%d\n", al.SentCount, al.FailedCount)
+		if !al.LastSentAt.IsZero() {
+			fmt.Printf("Last Sent      : %s\n", al.LastSentAt.UTC().Format("2006-01-02 15:04:05Z"))
+		}
+		if al.LastError != "" {
+			fmt.Printf("Last Error     : %s\n", termutil.Sanitize(al.LastError))
+		}
+		if alCfg, ok := snap.Config["alerts"].(map[string]any); ok {
+			if rawEvents, ok := alCfg["events"].([]any); ok && len(rawEvents) > 0 {
+				var evs []string
+				for _, e := range rawEvents {
+					if s, ok := e.(string); ok && s != "" {
+						evs = append(evs, termutil.Sanitize(s))
+					}
+				}
+				if len(evs) > 0 {
+					fmt.Printf("Events         : %s\n", strings.Join(evs, ", "))
+				}
+			}
+			if cool, ok := alCfg["cooldownSec"].(float64); ok && cool > 0 {
+				fmt.Printf("Cooldown       : %ds\n", int(cool))
+			}
+		}
+		return 0
+
+	case "set":
+		afs := flag.NewFlagSet("alerts set", flag.ContinueOnError)
+		enabledStr := afs.String("enabled", "", "Enable/disable alerts (true|false)")
+		provider := afs.String("provider", "", "Alert provider (webhook|telegram|gotify|bark)")
+		rawURL := afs.String("url", "", "Webhook or push endpoint URL")
+		tokenFile := afs.String("token-file", "", "Path to private file containing alert API token/secret")
+		chatID := afs.String("chat-id", "", "Telegram chat ID")
+		eventsStr := afs.String("events", "", "Comma-separated events (health_fail,ip_update_fail,subscription_fail,ca_expiring, or '-' to clear)")
+		cooldown := afs.Int("cooldown", -1, "Alert debounce cooldown in seconds")
+		if err := afs.Parse(rest); err != nil {
+			return 2
+		}
+		if afs.NArg() > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected alerts set arguments: %v\n", afs.Args())
+			return 2
+		}
+		visited := map[string]bool{}
+		afs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+		var patch client.AlertsPatch
+		changed := false
+		if visited["enabled"] {
+			b, berr := parseBoolStrict("enabled", *enabledStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "alerts set error: %v\n", berr)
+				return 2
+			}
+			patch.Enabled = &b
+			changed = true
+		}
+		if visited["provider"] {
+			p := strings.ToLower(strings.TrimSpace(*provider))
+			if !isValidAlertProvider(p) {
+				fmt.Fprintf(os.Stderr, "alerts set error: invalid --provider %q (use webhook|telegram|gotify|bark)\n", *provider)
+				return 2
+			}
+			patch.Provider = &p
+			changed = true
+		}
+		if visited["url"] {
+			u := strings.TrimSpace(*rawURL)
+			if u == "-" {
+				u = ""
+			}
+			patch.URL = &u
+			changed = true
+		}
+		if visited["token-file"] {
+			tf := strings.TrimSpace(*tokenFile)
+			if tf == "-" {
+				empty := ""
+				patch.Token = &empty
+			} else {
+				tok, terr := readSecretFromFileOrEnv(tf, "")
+				if terr != nil {
+					fmt.Fprintf(os.Stderr, "alerts set error: %v\n", terr)
+					return 2
+				}
+				patch.Token = &tok
+			}
+			changed = true
+		}
+		if visited["chat-id"] {
+			c := strings.TrimSpace(*chatID)
+			if c == "-" {
+				c = ""
+			}
+			patch.ChatID = &c
+			changed = true
+		}
+		if visited["events"] {
+			var evList []string
+			if strings.TrimSpace(*eventsStr) != "-" {
+				for _, ev := range splitCSV(*eventsStr) {
+					low := strings.ToLower(strings.TrimSpace(ev))
+					if !isValidAlertEvent(low) {
+						fmt.Fprintf(os.Stderr, "alerts set error: unsupported event %q (use health_fail|ip_update_fail|subscription_fail|ca_expiring)\n", ev)
+						return 2
+					}
+					evList = append(evList, low)
+				}
+			}
+			if evList == nil {
+				evList = []string{}
+			}
+			patch.Events = &evList
+			changed = true
+		}
+		if visited["cooldown"] {
+			if *cooldown < 0 || *cooldown > 86400 {
+				fmt.Fprintf(os.Stderr, "alerts set error: --cooldown must be between 0 and 86400 seconds\n")
+				return 2
+			}
+			v := *cooldown
+			patch.CooldownSec = &v
+			changed = true
+		}
+		if !changed {
+			fmt.Fprintln(os.Stderr, "usage: nhctl alerts set [--enabled true|false] [--provider webhook|telegram|gotify|bark] [--url URL] [--token-file PATH] [--chat-id ID] [--events LIST] [--cooldown SEC]")
+			return 2
+		}
+		snap, err := cli.Snapshot(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "alerts set error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if _, err := cli.PatchConfig(ctx, map[string]any{
+			"expectedVersion": snap.ConfigVersion,
+			"alerts":          patch,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "alerts set save error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		updated, uerr := cli.Snapshot(ctx)
+		if asJSON {
+			if uerr == nil {
+				printJSON(updated.Alerts)
+			} else {
+				printJSON(map[string]any{"updated": true})
+			}
+			return 0
+		}
+		if uerr == nil {
+			fmt.Printf("Alerts updated: enabled=%v provider=%s urlConfigured=%v tokenSet=%v\n",
+				updated.Alerts.Enabled, termutil.Sanitize(updated.Alerts.Provider), updated.Alerts.URLConfigured, updated.Alerts.TokenConfigured)
+		} else {
+			fmt.Println("Alerts configuration updated.")
+		}
+		return 0
+
+	case "test":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected alerts test arguments: %v\n", rest)
+			return 2
+		}
+		res, err := cli.TestAlerts(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "alerts test error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(res)
+		} else if res.Sent {
+			fmt.Printf("Test alert delivered via %s (HTTP %d).\n", termutil.Sanitize(res.Provider), res.StatusCode)
+		} else {
+			fmt.Printf("Test alert failed via %s (HTTP %d): %s\n", termutil.Sanitize(res.Provider), res.StatusCode, termutil.Sanitize(res.Error))
+		}
+		if !res.Sent {
+			if res.Error != "" {
+				fmt.Fprintf(os.Stderr, "alerts test failed: %s\n", termutil.Sanitize(res.Error))
+			}
+			return 1
+		}
+		return 0
+
+	default:
+		fmt.Fprintf(os.Stderr, "unknown alerts action: %s (use status|set|test)\n", termutil.Sanitize(action))
+		return 2
+	}
 }
 
 func runHealthCommand(ctx context.Context, cli *client.Client, subArgs []string, asJSON bool) int {
@@ -930,16 +1235,41 @@ func runProbeOrApplyCommand(ctx context.Context, cli *client.Client, isApply boo
 		fmt.Fprintf(os.Stderr, "%s failed: %s\n", cmdName, formatJobFailure(final, err))
 		return 1
 	}
-	printJSON(final.Report)
+	if asJSON {
+		printJSON(final.Report)
+	}
 	if isApply {
 		if raw, merr := json.Marshal(final.Report); merr == nil {
 			var out client.ApplyOutcome
 			if uerr := json.Unmarshal(raw, &out); uerr == nil {
+				if !asJSON && out.HostsCommitted {
+					fmt.Printf("Applied %d hosts entries (DNS flush=%s).\n", out.EntryCount, termutil.Sanitize(out.Flush.Status))
+				}
 				return reportApplyOutcomeExitCode("apply", out)
 			}
 		}
 		fmt.Fprintln(os.Stderr, "apply failed: invalid or missing apply outcome report")
 		return 1
+	}
+	if !asJSON {
+		raw, _ := json.Marshal(final.Report)
+		var results []client.RuleProbeResult
+		if json.Unmarshal(raw, &results) == nil && len(results) > 0 {
+			for _, r := range results {
+				speedPart := ""
+				if r.SpeedKBps > 0 {
+					speedPart = fmt.Sprintf("  %8.1f KB/s", r.SpeedKBps)
+				}
+				fmt.Printf("  %-24s %-12s %-18s %6.1fms%s\n",
+					termutil.Sanitize(r.RuleName),
+					termutil.Sanitize(r.Status),
+					termutil.Sanitize(r.SelectedIP),
+					r.BestLatencyMs,
+					speedPart)
+			}
+		} else {
+			fmt.Println("Probe completed.")
+		}
 	}
 	return 0
 }
@@ -1037,8 +1367,19 @@ func runPreviewCommand(ctx context.Context, cli *client.Client, subArgs []string
 var supportedConfigSetKeys = []string{
 	"proxyListen",
 	"proxyHttpListen",
+	"forwardListen",
+	"extraPorts",
+	"blockQuic",
 	"loopbackIP",
+	"dualStackLoopback",
 	"preferFamily",
+	"probeTimeoutMs",
+	"probeConcurrency",
+	"probeSamples",
+	"probeRounds",
+	"scoreLatencyWeight",
+	"scoreSpeedWeight",
+	"proxyAllowAll",
 	"refreshOnStartup",
 	"logMaxFileMB",
 	"logMaxBackups",
@@ -1077,12 +1418,50 @@ func extractSafeCoreConfigValues(snap client.Snapshot) map[string]any {
 		}
 		return fallback
 	}
+	nestedFloat := func(section, key string, fallback float64) float64 {
+		if sec, ok := snap.Config[section].(map[string]any); ok {
+			switch v := sec[key].(type) {
+			case float64:
+				return v
+			case int:
+				return float64(v)
+			case int64:
+				return float64(v)
+			}
+		}
+		return fallback
+	}
+	extraPorts := append([]int(nil), snap.Proxy.ExtraPorts...)
+	if sec, ok := snap.Config["proxy"].(map[string]any); ok {
+		if arr, ok := sec["extraPorts"].([]any); ok {
+			extraPorts = make([]int, 0, len(arr))
+			for _, item := range arr {
+				if f, ok := item.(float64); ok {
+					extraPorts = append(extraPorts, int(f))
+				}
+			}
+		}
+	}
+	if extraPorts == nil {
+		extraPorts = []int{}
+	}
 
 	return map[string]any{
 		"proxyListen":                   nestedString("proxy", "listen", snap.Proxy.Listen),
 		"proxyHttpListen":               nestedString("proxy", "httpListen", snap.Proxy.HTTPListen),
+		"forwardListen":                 nestedString("proxy", "forwardListen", snap.Proxy.ForwardListen),
+		"extraPorts":                    extraPorts,
+		"blockQuic":                     nestedBool("proxy", "blockQuic", snap.Proxy.BlockQUIC),
 		"loopbackIP":                    nestedString("hosts", "loopbackIP", snap.Hosts.LoopbackIP),
+		"dualStackLoopback":             nestedBool("hosts", "dualStackLoopback", false),
 		"preferFamily":                  nestedString("probe", "preferFamily", "dual"),
+		"probeTimeoutMs":                nestedInt("probe", "timeoutMs", 2000),
+		"probeConcurrency":              nestedInt("probe", "concurrency", 16),
+		"probeSamples":                  nestedInt("probe", "samples", 3),
+		"probeRounds":                   nestedInt("probe", "rounds", 2),
+		"scoreLatencyWeight":            nestedFloat("score", "latencyWeight", 0.7),
+		"scoreSpeedWeight":              nestedFloat("score", "speedWeight", 0.3),
+		"proxyAllowAll":                 nestedBool("proxy", "allowAll", snap.Proxy.AllowAll),
 		"refreshOnStartup":              nestedBool("scheduler", "refreshOnStartup", snap.Scheduler.RefreshOnStartup),
 		"logMaxFileMB":                  nestedInt("logging", "maxFileMB", snap.Logging.MaxFileMB),
 		"logMaxBackups":                 nestedInt("logging", "maxBackups", snap.Logging.MaxBackups),
@@ -1090,6 +1469,32 @@ func extractSafeCoreConfigValues(snap client.Snapshot) map[string]any {
 		"dnsServerEnabled":              nestedBool("dnsServer", "enabled", snap.DNSServer.Enabled),
 		"dnsServerListen":               nestedString("dnsServer", "listen", snap.DNSServer.Listen),
 	}
+}
+
+func parseExtraPortsList(raw string) ([]int, error) {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToLower(trimmed) {
+	case "", "off", "none", "clear", "-":
+		return []int{}, nil
+	}
+	parts := splitCSV(trimmed)
+	if len(parts) > 8 {
+		return nil, fmt.Errorf("extraPorts supports at most 8 ports (got %d)", len(parts))
+	}
+	seen := make(map[int]bool, len(parts))
+	out := make([]int, 0, len(parts))
+	for _, pStr := range parts {
+		p, err := strconv.Atoi(pStr)
+		if err != nil || p < 1 || p > 65535 {
+			return nil, fmt.Errorf("invalid extraPorts entry %q (must be 1-65535)", pStr)
+		}
+		if seen[p] {
+			return nil, fmt.Errorf("duplicate port %d in extraPorts", p)
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return out, nil
 }
 
 func buildConfigSetPatch(rawKey, rawVal string) (canonicalKey string, parsedVal any, patchFields map[string]any, err error) {
@@ -1112,6 +1517,30 @@ func buildConfigSetPatch(rawKey, rawVal string) (canonicalKey string, parsedVal 
 		}
 		return "proxyHttpListen", val, map[string]any{"proxyHttpListen": val}, nil
 
+	case "forwardlisten", "proxyforwardlisten":
+		switch strings.ToLower(val) {
+		case "", "off", "none", "no", "disable", "disabled", "-":
+			return "forwardListen", "", map[string]any{"proxyForwardListen": ""}, nil
+		}
+		if verr := coremgr.ValidateLoopbackListen(val); verr != nil {
+			return "", nil, nil, fmt.Errorf("invalid forwardListen %q: use off or a valid loopback host:port (127.0.0.1, ::1, or localhost)", rawVal)
+		}
+		return "forwardListen", val, map[string]any{"proxyForwardListen": val}, nil
+
+	case "extraports", "proxyextraports":
+		ports, perr := parseExtraPortsList(val)
+		if perr != nil {
+			return "", nil, nil, perr
+		}
+		return "extraPorts", ports, map[string]any{"proxyExtraPorts": ports}, nil
+
+	case "blockquic", "proxyblockquic":
+		b, berr := parseBoolStrict("blockQuic", val)
+		if berr != nil {
+			return "", nil, nil, berr
+		}
+		return "blockQuic", b, map[string]any{"proxyBlockQuic": b}, nil
+
 	case "loopbackip":
 		addr, perr := netip.ParseAddr(val)
 		if perr != nil || !addr.IsLoopback() {
@@ -1119,6 +1548,13 @@ func buildConfigSetPatch(rawKey, rawVal string) (canonicalKey string, parsedVal 
 		}
 		norm := addr.String()
 		return "loopbackIP", norm, map[string]any{"loopbackIP": norm}, nil
+
+	case "dualstackloopback":
+		b, berr := parseBoolStrict("dualStackLoopback", val)
+		if berr != nil {
+			return "", nil, nil, berr
+		}
+		return "dualStackLoopback", b, map[string]any{"hosts": map[string]any{"dualStackLoopback": b}}, nil
 
 	case "preferfamily":
 		fam := strings.ToLower(val)
@@ -1128,6 +1564,55 @@ func buildConfigSetPatch(rawKey, rawVal string) (canonicalKey string, parsedVal 
 			return "", nil, nil, fmt.Errorf("invalid preferFamily %q (use dual|ipv4|ipv6|ipv4_only|ipv6_only)", rawVal)
 		}
 		return "preferFamily", fam, map[string]any{"preferFamily": fam}, nil
+
+	case "probetimeoutms":
+		n, perr := strconv.Atoi(val)
+		if perr != nil || n < 100 || n > 30000 {
+			return "", nil, nil, fmt.Errorf("invalid probeTimeoutMs %q (use 100-30000)", rawVal)
+		}
+		return "probeTimeoutMs", n, map[string]any{"probe": map[string]any{"timeoutMs": n}}, nil
+
+	case "probeconcurrency":
+		n, perr := strconv.Atoi(val)
+		if perr != nil || n < 1 || n > 128 {
+			return "", nil, nil, fmt.Errorf("invalid probeConcurrency %q (use 1-128)", rawVal)
+		}
+		return "probeConcurrency", n, map[string]any{"probe": map[string]any{"concurrency": n}}, nil
+
+	case "probesamples":
+		n, perr := strconv.Atoi(val)
+		if perr != nil || n < 1 || n > 16 {
+			return "", nil, nil, fmt.Errorf("invalid probeSamples %q (use 1-16)", rawVal)
+		}
+		return "probeSamples", n, map[string]any{"probe": map[string]any{"samples": n}}, nil
+
+	case "proberounds":
+		n, perr := strconv.Atoi(val)
+		if perr != nil || n < 1 || n > 10 {
+			return "", nil, nil, fmt.Errorf("invalid probeRounds %q (use 1-10)", rawVal)
+		}
+		return "probeRounds", n, map[string]any{"probe": map[string]any{"rounds": n}}, nil
+
+	case "scorelatencyweight":
+		f, perr := strconv.ParseFloat(val, 64)
+		if perr != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 1000 {
+			return "", nil, nil, fmt.Errorf("invalid scoreLatencyWeight %q (use finite number 0-1000)", rawVal)
+		}
+		return "scoreLatencyWeight", f, map[string]any{"score": map[string]any{"latencyWeight": f}}, nil
+
+	case "scorespeedweight":
+		f, perr := strconv.ParseFloat(val, 64)
+		if perr != nil || math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || f > 1000 {
+			return "", nil, nil, fmt.Errorf("invalid scoreSpeedWeight %q (use finite number 0-1000)", rawVal)
+		}
+		return "scoreSpeedWeight", f, map[string]any{"score": map[string]any{"speedWeight": f}}, nil
+
+	case "proxyallowall":
+		b, berr := parseBoolStrict("proxyAllowAll", val)
+		if berr != nil {
+			return "", nil, nil, berr
+		}
+		return "proxyAllowAll", b, map[string]any{"proxyAllowAll": b}, nil
 
 	case "refreshonstartup":
 		b, berr := parseBoolStrict("refreshOnStartup", val)
@@ -1260,7 +1745,7 @@ func runConfigCommand(ctx context.Context, cli *client.Client, args []string, as
 	}
 }
 
-func runRestoreCommand(ctx context.Context, cli *client.Client, subArgs []string) int {
+func runRestoreCommand(ctx context.Context, cli *client.Client, subArgs []string, asJSON bool) int {
 	rfs := flag.NewFlagSet("restore", flag.ContinueOnError)
 	fromBackupFlag := rfs.Bool("from-backup", false, "Restore hosts file from original backup")
 	initialFlag := rfs.Bool("initial", false, "Restore initial pre-NetworkHelper hosts snapshot")
@@ -1290,7 +1775,11 @@ func runRestoreCommand(ctx context.Context, cli *client.Client, subArgs []string
 		fmt.Fprintf(os.Stderr, "restore error: %s\n", termutil.Sanitize(err.Error()))
 		return 1
 	}
-	printJSON(out)
+	if asJSON {
+		printJSON(out)
+	} else if out.HostsCommitted {
+		fmt.Printf("Restored hosts (entries=%d, DNS flush=%s).\n", out.EntryCount, termutil.Sanitize(out.Flush.Status))
+	}
 	return reportApplyOutcomeExitCode("restore", out)
 }
 
@@ -1474,7 +1963,7 @@ func runHostsCommand(ctx context.Context, cli *client.Client, args []string, asJ
 		return runProbeOrApplyCommand(ctx, cli, true, rest, asJSON)
 
 	case "restore":
-		return runRestoreCommand(ctx, cli, rest)
+		return runRestoreCommand(ctx, cli, rest, asJSON)
 
 	case "backup", "backups":
 		return runBackupsCommand(ctx, cli, rest, asJSON)
@@ -1562,7 +2051,11 @@ func runBackupsCommand(ctx context.Context, cli *client.Client, args []string, a
 			fmt.Fprintf(os.Stderr, "backups restore error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(out)
+		if asJSON {
+			printJSON(out)
+		} else if out.HostsCommitted {
+			fmt.Printf("Restored backup %s (entries=%d, DNS flush=%s).\n", termutil.Sanitize(rest[0]), out.EntryCount, termutil.Sanitize(out.Flush.Status))
+		}
 		return reportApplyOutcomeExitCode("backups restore", out)
 	default:
 		fmt.Fprintf(os.Stderr, "unknown backups action: %s (use list|show|restore)\n", termutil.Sanitize(action))
@@ -1629,7 +2122,11 @@ func runJobsCommand(ctx context.Context, cli *client.Client, subArgs []string, a
 			fmt.Fprintf(os.Stderr, "jobs cancel error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(snap)
+		if asJSON {
+			printJSON(snap)
+		} else {
+			fmt.Printf("Job %s -> status=%s (%s)\n", termutil.Sanitize(snap.JobID), termutil.Sanitize(snap.Status), termutil.Sanitize(snap.Message))
+		}
 		return 0
 	}
 	if id := strings.TrimSpace(*jobID); id != "" {
@@ -1638,7 +2135,13 @@ func runJobsCommand(ctx context.Context, cli *client.Client, subArgs []string, a
 			fmt.Fprintf(os.Stderr, "jobs get error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(snap)
+		if asJSON {
+			printJSON(snap)
+		} else {
+			fmt.Printf("Job %s [%s] kind=%s progress=%d/%d %s\n",
+				termutil.Sanitize(snap.JobID), termutil.Sanitize(snap.Status), termutil.Sanitize(snap.Kind),
+				snap.Done, snap.Total, termutil.Sanitize(snap.Message))
+		}
 		return 0
 	}
 	jobs, err := cli.ListJobs(ctx)

@@ -879,8 +879,26 @@ func (c *Client) ProxySNICache(ctx context.Context) (ProxySNICacheResponse, erro
 	return out, c.do(ctx, http.MethodGet, "/api/v1/proxy/sni-cache", nil, &out)
 }
 
+func (c *Client) ProxyStats(ctx context.Context, limit int) (ProxyDomainStatsResponse, error) {
+	p := "/api/v1/proxy/stats"
+	if limit > 0 {
+		p += "?limit=" + strconv.Itoa(limit)
+	}
+	var out ProxyDomainStatsResponse
+	return out, c.do(ctx, http.MethodGet, p, nil, &out)
+}
+
+func (c *Client) ResetProxyStats(ctx context.Context) error {
+	return c.do(ctx, http.MethodDelete, "/api/v1/proxy/stats", nil, nil)
+}
+
 func (c *Client) DownloadCACert(ctx context.Context) ([]byte, error) {
 	return c.doRaw(ctx, c.requestTimeout(), http.MethodGet, "/api/v1/ca/cert", "application/x-pem-file", maxCACertBytes)
+}
+
+func (c *Client) CAFirefoxPolicy(ctx context.Context) (FirefoxPolicyResponse, error) {
+	var out FirefoxPolicyResponse
+	return out, c.do(ctx, http.MethodGet, "/api/v1/ca/firefox-policy", nil, &out)
 }
 
 func (c *Client) ResolveDNS(ctx context.Context, domain string, fresh bool) (DNSResolveResponse, error) {
@@ -1058,6 +1076,20 @@ func (c *Client) Doctor(ctx context.Context) (DoctorReport, error) {
 func (c *Client) DiagnoseDomain(ctx context.Context, req DomainDiagnoseRequest) (DomainDiagnoseReport, error) {
 	var out DomainDiagnoseReport
 	return out, c.doWithTimeout(ctx, c.longRequestTimeout(), http.MethodPost, "/api/v1/diagnostics/domain", req, &out)
+}
+
+func (c *Client) DiagnosticsHistory(ctx context.Context, limit int) (DiagnosticsHistoryResponse, error) {
+	p := "/api/v1/diagnostics/history"
+	if limit > 0 {
+		p += "?limit=" + strconv.Itoa(limit)
+	}
+	var out DiagnosticsHistoryResponse
+	return out, c.do(ctx, http.MethodGet, p, nil, &out)
+}
+
+func (c *Client) TestAlerts(ctx context.Context) (AlertTestResponse, error) {
+	var out AlertTestResponse
+	return out, c.doWithTimeout(ctx, c.longRequestTimeout(), http.MethodPost, "/api/v1/alerts/test", map[string]any{}, &out)
 }
 
 func (c *Client) Logs(ctx context.Context, level string, limit int) ([]LogEntry, error) {

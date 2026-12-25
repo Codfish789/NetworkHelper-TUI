@@ -81,8 +81,11 @@ func parseBoolStrict(label, raw string) (bool, error) {
 func isWebUIOrTUICommand(cmd string, subArgs []string) bool {
 	switch cmd {
 	case "webui", "ui":
-		if len(subArgs) > 0 && strings.EqualFold(strings.TrimSpace(subArgs[0]), "service") {
-			return false
+		if len(subArgs) > 0 {
+			switch strings.ToLower(strings.TrimSpace(subArgs[0])) {
+			case "service", "config", "tls-init":
+				return false
+			}
 		}
 		return true
 	case "tui", "i":
@@ -257,12 +260,18 @@ func run(args []string) int {
 		return 0
 
 	case "webui", "ui":
-		if len(subArgs) > 0 && strings.EqualFold(strings.TrimSpace(subArgs[0]), "service") {
-			return runWebUIServiceCommand(ctx, g, seen, subArgs[1:])
-		}
 		if len(subArgs) > 0 {
-			fmt.Fprintf(os.Stderr, "unexpected webui arguments: %v\n", subArgs)
-			return 2
+			switch strings.ToLower(strings.TrimSpace(subArgs[0])) {
+			case "service":
+				return runWebUIServiceCommand(ctx, g, seen, subArgs[1:])
+			case "config":
+				return runWebUIConfigCommand(g, subArgs[1:])
+			case "tls-init":
+				return runWebUITLSInitCommand(g, subArgs[1:])
+			default:
+				fmt.Fprintf(os.Stderr, "unexpected webui arguments: %v\n", subArgs)
+				return 2
+			}
 		}
 		sess, hooks, onPersistChange, persistStatusFn := initCoreSession(ctx, prov, g, seen["core-url"], persistedWebCfg.PersistCore)
 		defer sess.OnSessionExit(context.Background(), hooks)
@@ -279,6 +288,12 @@ func run(args []string) int {
 
 	case "diagnose", "diag":
 		return runDiagnoseCommand(ctx, cli, subArgs, g.asJSON)
+
+	case "history":
+		return runHistoryCommand(ctx, cli, subArgs, g.asJSON)
+
+	case "alerts", "alert":
+		return runAlertsCommand(ctx, cli, subArgs, g.asJSON)
 
 	case "health":
 		return runHealthCommand(ctx, cli, subArgs, g.asJSON)
@@ -302,7 +317,7 @@ func run(args []string) int {
 		return runConfigCommand(ctx, cli, subArgs, g.asJSON)
 
 	case "restore":
-		return runRestoreCommand(ctx, cli, subArgs)
+		return runRestoreCommand(ctx, cli, subArgs, g.asJSON)
 
 	case "hosts", "host":
 		return runHostsCommand(ctx, cli, subArgs, g.asJSON)

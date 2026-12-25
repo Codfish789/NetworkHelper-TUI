@@ -5,12 +5,22 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/Codfish789/NetworkHelper-TUI/internal/client"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/safefs"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/termutil"
 )
+
+var customRuleCDNProviderRe = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,31}$`)
+
+func extractLeadingIDAndFlags(rest []string) (id string, flagArgs []string) {
+	if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+		return strings.TrimSpace(rest[0]), rest[1:]
+	}
+	return "", rest
+}
 
 func splitCSV(raw string) []string {
 	var out []string
@@ -177,6 +187,220 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 		}
 		return 0
 
+	case "patch", "edit":
+		leadID, flagArgs := extractLeadingIDAndFlags(rest)
+		fs := flag.NewFlagSet("rules patch", flag.ContinueOnError)
+		name := fs.String("name", "", "Display name")
+		group := fs.String("group", "", "Rule group")
+		domains := fs.String("domains", "", "Comma-separated domains")
+		resolveDomains := fs.String("resolve-domains", "", "Comma-separated resolve domains ('-' to clear)")
+		staticIPs := fs.String("static-ips", "", "Comma-separated static IPs ('-' to clear)")
+		port := fs.Int("port", -1, "Probe port (0-65535)")
+		probeURL := fs.String("probe-url", "", "Probe URL ('-' to clear)")
+		note := fs.String("note", "", "Note ('-' to clear)")
+		enabledStr := fs.String("enabled", "", "Enable/disable rule (true|false)")
+		forceCFStr := fs.String("force-cloudflare", "", "Force Cloudflare pool (true|false)")
+		sniMode := fs.String("sni-mode", "", "SNI mode override (auto|real|random|empty|fragment|passthrough, '-' to clear)")
+		mode := fs.String("mode", "", "Mode override (hosts_optimize|sni_guard|combined, '-' to clear)")
+		preferFamily := fs.String("prefer-family", "", "IP family override (dual|ipv4|ipv6|ipv4_only|ipv6_only, '-' to clear)")
+		cdnProvider := fs.String("cdn-provider", "", "CDN provider override ('-' to clear)")
+		customSNI := fs.String("custom-sni", "", "Custom SNI hostname ('-' to clear)")
+		exclude := fs.String("exclude", "", "Comma-separated excluded domains ('-' to clear)")
+		tlsCheckStr := fs.String("tls-check", "", "Override TLS check (true|false)")
+		if err := fs.Parse(flagArgs); err != nil {
+			return 2
+		}
+		id := leadID
+		if id == "" && fs.NArg() == 1 {
+			id = strings.TrimSpace(fs.Arg(0))
+		} else if (id != "" && fs.NArg() > 0) || (id == "" && fs.NArg() != 1) {
+			fmt.Fprintln(os.Stderr, "usage: nhctl rules patch <id> [--sni-mode M] [--mode M] [--prefer-family F] [--cdn-provider P] [--custom-sni S] [--exclude DOMAINS] [--tls-check true|false] [--port N]")
+			return 2
+		}
+		visited := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+		var patch client.RulePatch
+		changed := false
+		if visited["name"] {
+			v := strings.TrimSpace(*name)
+			patch.Name = &v
+			changed = true
+		}
+		if visited["group"] {
+			v := strings.TrimSpace(*group)
+			patch.Group = &v
+			changed = true
+		}
+		if visited["domains"] {
+			d := splitCSV(*domains)
+			if len(d) == 0 {
+				fmt.Fprintln(os.Stderr, "rules patch error: --domains must contain at least one domain")
+				return 2
+			}
+			patch.Domains = &d
+			changed = true
+		}
+		if visited["resolve-domains"] {
+			var list []string
+			if strings.TrimSpace(*resolveDomains) != "-" {
+				list = splitCSV(*resolveDomains)
+			}
+			if list == nil {
+				list = []string{}
+			}
+			patch.ResolveDomains = &list
+			changed = true
+		}
+		if visited["static-ips"] {
+			var list []string
+			if strings.TrimSpace(*staticIPs) != "-" {
+				list = splitCSV(*staticIPs)
+			}
+			if list == nil {
+				list = []string{}
+			}
+			patch.StaticIPs = &list
+			changed = true
+		}
+		if visited["port"] {
+			if *port < 0 || *port > 65535 {
+				fmt.Fprintf(os.Stderr, "rules patch error: --port must be between 0 and 65535 (got %d)\n", *port)
+				return 2
+			}
+			v := *port
+			patch.Port = &v
+			changed = true
+		}
+		if visited["probe-url"] {
+			v := strings.TrimSpace(*probeURL)
+			if v == "-" {
+				v = ""
+			}
+			patch.ProbeURL = &v
+			changed = true
+		}
+		if visited["note"] {
+			v := strings.TrimSpace(*note)
+			if v == "-" {
+				v = ""
+			}
+			patch.Note = &v
+			changed = true
+		}
+		if visited["enabled"] {
+			b, berr := parseBoolStrict("enabled", *enabledStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "rules patch error: %v\n", berr)
+				return 2
+			}
+			patch.Enabled = &b
+			changed = true
+		}
+		if visited["force-cloudflare"] {
+			b, berr := parseBoolStrict("force-cloudflare", *forceCFStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "rules patch error: %v\n", berr)
+				return 2
+			}
+			patch.ForceCloudflare = &b
+			changed = true
+		}
+		if visited["sni-mode"] {
+			v := strings.ToLower(strings.TrimSpace(*sniMode))
+			if v == "-" {
+				v = ""
+			}
+			if v != "" && !isValidProxySNIMode(v) {
+				fmt.Fprintf(os.Stderr, "rules patch error: invalid --sni-mode %q (use auto|real|random|empty|fragment|passthrough or '-')\n", *sniMode)
+				return 2
+			}
+			patch.SNIMode = &v
+			changed = true
+		}
+		if visited["mode"] {
+			v := strings.ToLower(strings.TrimSpace(*mode))
+			if v == "-" {
+				v = ""
+			}
+			switch v {
+			case "", "hosts_optimize", "sni_guard", "combined":
+			default:
+				fmt.Fprintf(os.Stderr, "rules patch error: invalid --mode %q (use hosts_optimize|sni_guard|combined or '-')\n", *mode)
+				return 2
+			}
+			patch.Mode = &v
+			changed = true
+		}
+		if visited["prefer-family"] {
+			v := strings.ToLower(strings.TrimSpace(*preferFamily))
+			if v == "-" {
+				v = ""
+			}
+			switch v {
+			case "", "dual", "ipv4", "ipv6", "ipv4_only", "ipv6_only":
+			default:
+				fmt.Fprintf(os.Stderr, "rules patch error: invalid --prefer-family %q (use dual|ipv4|ipv6|ipv4_only|ipv6_only or '-')\n", *preferFamily)
+				return 2
+			}
+			patch.PreferFamily = &v
+			changed = true
+		}
+		if visited["cdn-provider"] {
+			v := strings.ToLower(strings.TrimSpace(*cdnProvider))
+			if v == "-" {
+				v = ""
+			}
+			if v != "" && !customRuleCDNProviderRe.MatchString(v) {
+				fmt.Fprintf(os.Stderr, "rules patch error: invalid --cdn-provider %q\n", *cdnProvider)
+				return 2
+			}
+			patch.CDNProvider = &v
+			changed = true
+		}
+		if visited["custom-sni"] {
+			v := strings.TrimSpace(*customSNI)
+			if v == "-" {
+				v = ""
+			}
+			patch.CustomSNI = &v
+			changed = true
+		}
+		if visited["exclude"] {
+			var list []string
+			if strings.TrimSpace(*exclude) != "-" {
+				list = splitCSV(*exclude)
+			}
+			if list == nil {
+				list = []string{}
+			}
+			patch.ExcludeDomains = &list
+			changed = true
+		}
+		if visited["tls-check"] {
+			b, berr := parseBoolStrict("tls-check", *tlsCheckStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "rules patch error: %v\n", berr)
+				return 2
+			}
+			patch.TLSCheck = &b
+			changed = true
+		}
+		if !changed {
+			fmt.Fprintln(os.Stderr, "rules patch error: specify at least one field flag to update")
+			return 2
+		}
+		resp, err := cli.PatchRule(ctx, id, patch)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "rules patch error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(resp)
+		} else {
+			fmt.Printf("Updated rule %s (v%d).\n", termutil.Sanitize(id), resp.Version)
+		}
+		return 0
+
 	case "reset":
 		fs := flag.NewFlagSet("rules reset", flag.ContinueOnError)
 		resetAll := fs.Bool("all", false, "Reset all built-in rules to defaults")
@@ -295,7 +519,7 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 		return 0
 
 	default:
-		fmt.Fprintf(os.Stderr, "unknown rules action: %s (use list|toggle|group|add|rm|reset|import|export)\n", termutil.Sanitize(action))
+		fmt.Fprintf(os.Stderr, "unknown rules action: %s (use list|toggle|group|add|patch|rm|reset|import|export)\n", termutil.Sanitize(action))
 		return 2
 	}
 }
@@ -386,6 +610,121 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 		}
 		return 0
 
+	case "edit", "patch":
+		leadID, flagArgs := extractLeadingIDAndFlags(rest)
+		fs := flag.NewFlagSet("sub edit", flag.ContinueOnError)
+		name := fs.String("name", "", "Display name")
+		rawURL := fs.String("url", "", "Remote cloud pack URL")
+		interval := fs.Int("interval", -1, "Update interval in seconds (0 = manual, or 60-2592000)")
+		autoApplyStr := fs.String("auto-apply", "", "Auto-apply pulled rules (true|false)")
+		enabledStr := fs.String("enabled", "", "Enable/disable subscription (true|false)")
+		prefix := fs.String("group-prefix", "", "Group prefix ('-' to clear)")
+		sha := fs.String("sha256", "", "Expected SHA-256 ('-' to clear)")
+		pubKey := fs.String("ed25519-pubkey", "", "Ed25519 public key ('-' to clear)")
+		sig := fs.String("signature", "", "Ed25519 signature ('-' to clear)")
+		if err := fs.Parse(flagArgs); err != nil {
+			return 2
+		}
+		id := leadID
+		if id == "" && fs.NArg() == 1 {
+			id = strings.TrimSpace(fs.Arg(0))
+		} else if (id != "" && fs.NArg() > 0) || (id == "" && fs.NArg() != 1) {
+			fmt.Fprintln(os.Stderr, "usage: nhctl sub edit <id> [--name NAME] [--url URL] [--interval SEC] [--auto-apply true|false] [--group-prefix PFX]")
+			return 2
+		}
+		visited := map[string]bool{}
+		fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
+		var patch client.SubscriptionPatch
+		changed := false
+		if visited["name"] {
+			v := strings.TrimSpace(*name)
+			patch.Name = &v
+			changed = true
+		}
+		if visited["url"] {
+			v := strings.TrimSpace(*rawURL)
+			if v == "" {
+				fmt.Fprintln(os.Stderr, "sub edit error: --url must not be empty")
+				return 2
+			}
+			patch.URL = &v
+			changed = true
+		}
+		if visited["interval"] {
+			if *interval != 0 && (*interval < 60 || *interval > 2592000) {
+				fmt.Fprintln(os.Stderr, "sub edit error: --interval must be 0 or between 60 and 2592000 seconds")
+				return 2
+			}
+			v := *interval
+			patch.UpdateIntervalSec = &v
+			changed = true
+		}
+		if visited["auto-apply"] {
+			b, berr := parseBoolStrict("auto-apply", *autoApplyStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "sub edit error: %v\n", berr)
+				return 2
+			}
+			patch.AutoApply = &b
+			changed = true
+		}
+		if visited["enabled"] {
+			b, berr := parseBoolStrict("enabled", *enabledStr)
+			if berr != nil {
+				fmt.Fprintf(os.Stderr, "sub edit error: %v\n", berr)
+				return 2
+			}
+			patch.Enabled = &b
+			changed = true
+		}
+		if visited["group-prefix"] {
+			v := strings.TrimSpace(*prefix)
+			if v == "-" {
+				v = ""
+			}
+			patch.GroupPrefix = &v
+			changed = true
+		}
+		if visited["sha256"] {
+			v := strings.TrimSpace(*sha)
+			if v == "-" {
+				v = ""
+			}
+			patch.ExpectedSHA256 = &v
+			changed = true
+		}
+		if visited["ed25519-pubkey"] {
+			v := strings.TrimSpace(*pubKey)
+			if v == "-" {
+				v = ""
+			}
+			patch.Ed25519PublicKey = &v
+			changed = true
+		}
+		if visited["signature"] {
+			v := strings.TrimSpace(*sig)
+			if v == "-" {
+				v = ""
+			}
+			patch.Signature = &v
+			changed = true
+		}
+		if !changed {
+			fmt.Fprintln(os.Stderr, "sub edit error: specify at least one flag to update")
+			return 2
+		}
+		resp, err := cli.PatchSubscription(ctx, id, patch)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "sub edit error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(resp)
+		} else {
+			fmt.Printf("Updated subscription %s (v%d).\n", termutil.Sanitize(id), resp.Version)
+		}
+		return 0
+
 	case "preview":
 		if len(rest) != 1 {
 			fmt.Fprintln(os.Stderr, "usage: nhctl sub preview <id>")
@@ -396,7 +735,22 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 			fmt.Fprintf(os.Stderr, "sub preview error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(res)
+		if asJSON {
+			printJSON(res)
+		} else {
+			sigStr := ""
+			if res.SignatureValid != nil {
+				if *res.SignatureValid {
+					sigStr = ", signature=valid"
+				} else {
+					sigStr = ", signature=INVALID"
+				}
+			}
+			fmt.Printf("Subscription %s preview: incoming=%d (+%d ~%d -%d), customIPs=%d, sha256=%s%s\n",
+				termutil.Sanitize(res.SubscriptionID), res.IncomingRules,
+				len(res.AddedIDs), len(res.UpdatedIDs), len(res.RemovedIDs),
+				res.CustomIPsCount, termutil.Sanitize(res.SHA256), sigStr)
+		}
 		return 0
 
 	case "rm", "del", "delete":
@@ -487,7 +841,12 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 			fmt.Fprintf(os.Stderr, "sub sync error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(res)
+		if asJSON {
+			printJSON(res)
+		} else {
+			fmt.Printf("Subscription %s synced: changed=%v notModified=%v rules=%d applied=%v\n",
+				termutil.Sanitize(res.SubscriptionID), res.Changed, res.NotModified, res.RuleCount, res.Applied)
+		}
 		if reason := subscriptionSyncFailureReason(res); reason != "" {
 			id := strings.TrimSpace(res.SubscriptionID)
 			if id == "" {
@@ -514,7 +873,16 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 			fmt.Fprintf(os.Stderr, "sub sync-all error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printJSON(res)
+		if asJSON {
+			printJSON(res)
+		} else if len(res) == 0 {
+			fmt.Println("No enabled subscriptions to sync.")
+		} else {
+			for _, item := range res {
+				fmt.Printf("  %-20s changed=%-5v notModified=%-5v rules=%-3d applied=%-5v\n",
+					termutil.Sanitize(item.SubscriptionID), item.Changed, item.NotModified, item.RuleCount, item.Applied)
+			}
+		}
 		failed := false
 		for _, item := range res {
 			if reason := subscriptionSyncFailureReason(item); reason != "" {
@@ -528,7 +896,7 @@ func runSubCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 		return 0
 
 	default:
-		fmt.Fprintf(os.Stderr, "unknown sub action: %s (use list|add|toggle|preview|rm|sync|sync-all)\n", termutil.Sanitize(action))
+		fmt.Fprintf(os.Stderr, "unknown sub action: %s (use list|add|edit|toggle|preview|rm|sync|sync-all)\n", termutil.Sanitize(action))
 		return 2
 	}
 }

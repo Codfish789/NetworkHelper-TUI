@@ -91,12 +91,13 @@ type DNSServerPatch struct {
 }
 
 type DNSServerStatus struct {
-	Running   bool   `json:"running"`
-	Enabled   bool   `json:"enabled"`
-	Listen    string `json:"listen"`
-	Queries   int64  `json:"queries"`
-	RuleHits  int64  `json:"ruleHits"`
-	LastError string `json:"lastError,omitempty"`
+	Running         bool   `json:"running"`
+	Enabled         bool   `json:"enabled"`
+	Listen          string `json:"listen"`
+	Queries         int64  `json:"queries"`
+	RuleHits        int64  `json:"ruleHits"`
+	HTTPSSuppressed int64  `json:"httpsSuppressed,omitempty"`
+	LastError       string `json:"lastError,omitempty"`
 }
 
 type ProbePatch struct {
@@ -133,18 +134,125 @@ type ScorePatch struct {
 	SpeedWeight   *float64 `json:"speedWeight,omitempty"`
 }
 
+type HostsConfig struct {
+	Mode              string `yaml:"mode" json:"mode"`
+	LoopbackIP        string `yaml:"loopbackIP" json:"loopbackIP"`
+	DualStackLoopback bool   `yaml:"dualStackLoopback,omitempty" json:"dualStackLoopback,omitempty"`
+	Tag               string `yaml:"tag" json:"tag"`
+	FlushDNS          bool   `yaml:"flushDns" json:"flushDns"`
+	FlushTimes        int    `yaml:"flushTimes" json:"flushTimes"`
+	Backup            bool   `yaml:"backup" json:"backup"`
+}
+
 type HostsPatch struct {
-	LoopbackIP *string `json:"loopbackIP,omitempty"`
-	Tag        *string `json:"tag,omitempty"`
-	FlushDNS   *bool   `json:"flushDns,omitempty"`
-	FlushTimes *int    `json:"flushTimes,omitempty"`
-	Backup     *bool   `json:"backup,omitempty"`
+	LoopbackIP        *string `json:"loopbackIP,omitempty"`
+	DualStackLoopback *bool   `json:"dualStackLoopback,omitempty"`
+	Tag               *string `json:"tag,omitempty"`
+	FlushDNS          *bool   `json:"flushDns,omitempty"`
+	FlushTimes        *int    `json:"flushTimes,omitempty"`
+	Backup            *bool   `json:"backup,omitempty"`
+}
+
+type AlertsConfig struct {
+	Enabled         bool     `yaml:"enabled" json:"enabled"`
+	Provider        string   `yaml:"provider,omitempty" json:"provider,omitempty"`
+	URL             string   `yaml:"url,omitempty" json:"url,omitempty"`
+	Token           string   `yaml:"token,omitempty" json:"-"`
+	TokenConfigured bool     `yaml:"-" json:"tokenConfigured,omitempty"`
+	ChatID          string   `yaml:"chatId,omitempty" json:"chatId,omitempty"`
+	Events          []string `yaml:"events,omitempty" json:"events,omitempty"`
+	CooldownSec     int      `yaml:"cooldownSec,omitempty" json:"cooldownSec,omitempty"`
+}
+
+type AlertsPatch struct {
+	Enabled     *bool     `json:"enabled,omitempty"`
+	Provider    *string   `json:"provider,omitempty"`
+	URL         *string   `json:"url,omitempty"`
+	Token       *string   `json:"token,omitempty"`
+	ChatID      *string   `json:"chatId,omitempty"`
+	Events      *[]string `json:"events,omitempty"`
+	CooldownSec *int      `json:"cooldownSec,omitempty"`
+}
+
+type AlertsStatus struct {
+	Enabled         bool      `json:"enabled"`
+	Provider        string    `json:"provider,omitempty"`
+	URLConfigured   bool      `json:"urlConfigured"`
+	TokenConfigured bool      `json:"tokenConfigured"`
+	SentCount       int64     `json:"sentCount"`
+	FailedCount     int64     `json:"failedCount"`
+	LastSentAt      time.Time `json:"lastSentAt,omitzero"`
+	LastError       string    `json:"lastError,omitempty"`
+}
+
+type AlertTestResponse struct {
+	Sent       bool   `json:"sent"`
+	Provider   string `json:"provider,omitempty"`
+	StatusCode int    `json:"statusCode,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+type ControlConfig struct {
+	Listen           string   `yaml:"listen" json:"listen"`
+	IPCPath          string   `yaml:"ipcPath,omitempty" json:"ipcPath,omitempty"`
+	Secret           string   `yaml:"secret,omitempty" json:"-"`
+	SecretConfigured bool     `yaml:"-" json:"secretConfigured,omitempty"`
+	AllowExternal    bool     `yaml:"allowExternal,omitempty" json:"allowExternal,omitempty"`
+	AllowedOrigins   []string `yaml:"allowedOrigins,omitempty" json:"allowedOrigins,omitempty"`
+}
+
+type SpeedConfig struct {
+	Enabled  bool   `yaml:"enabled" json:"enabled"`
+	Seconds  int    `yaml:"seconds" json:"seconds"`
+	MaxBytes int64  `yaml:"maxBytes" json:"maxBytes"`
+	ProbeURL string `yaml:"probeUrl" json:"probeUrl"`
+}
+
+type ScoreConfig struct {
+	LatencyWeight float64 `yaml:"latencyWeight" json:"latencyWeight"`
+	SpeedWeight   float64 `yaml:"speedWeight" json:"speedWeight"`
+}
+
+type SchedulerConfig struct {
+	RefreshIntervalSec int  `yaml:"refreshIntervalSec" json:"refreshIntervalSec"`
+	HealthCheckSec     int  `yaml:"healthCheckSec" json:"healthCheckSec"`
+	RefreshOnStartup   bool `yaml:"refreshOnStartup" json:"refreshOnStartup"`
+	AutoStart          bool `yaml:"autoStart" json:"autoStart"`
+}
+
+type ModeConfig struct {
+	HostsOptimize bool `yaml:"hostsOptimize" json:"hostsOptimize"`
+	SNIGuard      bool `yaml:"sniGuard" json:"sniGuard"`
+}
+
+// CoreConfig mirrors NetworkHelper-Core's top-level api/v1.Config schema.
+type CoreConfig struct {
+	SchemaVersion     int                     `yaml:"schemaVersion,omitempty" json:"schemaVersion,omitempty"`
+	Language          string                  `yaml:"language" json:"language"`
+	Modes             ModeConfig              `yaml:"modes" json:"modes"`
+	Control           ControlConfig           `yaml:"control" json:"control"`
+	Logging           LoggingConfig           `yaml:"logging" json:"logging"`
+	Probe             ProbeConfig             `yaml:"probe" json:"probe"`
+	Speed             SpeedConfig             `yaml:"speed" json:"speed"`
+	Score             ScoreConfig             `yaml:"score" json:"score"`
+	Hosts             HostsConfig             `yaml:"hosts" json:"hosts"`
+	Proxy             ProxyConfig             `yaml:"proxy" json:"proxy"`
+	DNSServer         DNSServerConfig         `yaml:"dnsServer,omitempty" json:"dnsServer"`
+	Alerts            AlertsConfig            `yaml:"alerts,omitempty" json:"alerts"`
+	Scheduler         SchedulerConfig         `yaml:"scheduler" json:"scheduler"`
+	IPAutoUpdate      IPAutoUpdateConfig      `yaml:"ipAutoUpdate" json:"ipAutoUpdate"`
+	SpeedTestSchedule SpeedTestScheduleConfig `yaml:"speedTestSchedule,omitempty" json:"speedTestSchedule,omitempty"`
+	Resolvers         []ResolverConfig        `yaml:"resolvers" json:"resolvers"`
+	FallbackToSystem  bool                    `yaml:"fallbackToSystem" json:"fallbackToSystem"`
 }
 
 type ProxyConfig struct {
 	Enabled                  bool     `yaml:"enabled" json:"enabled"`
 	Listen                   string   `yaml:"listen" json:"listen"`
 	HTTPListen               string   `yaml:"httpListen" json:"httpListen"`
+	ForwardListen            string   `yaml:"forwardListen,omitempty" json:"forwardListen,omitempty"`
+	ExtraPorts               []int    `yaml:"extraPorts,omitempty" json:"extraPorts,omitempty"`
+	BlockQUIC                bool     `yaml:"blockQuic,omitempty" json:"blockQuic,omitempty"`
 	SNIMode                  string   `yaml:"sniMode" json:"sniMode"` // auto | real | random | empty | fragment | passthrough
 	CADir                    string   `yaml:"caDir,omitempty" json:"caDir,omitempty"`
 	NSSUser                  string   `yaml:"nssUser,omitempty" json:"nssUser,omitempty"`
@@ -242,6 +350,9 @@ type ConfigPatchRequest struct {
 	ProxyEnabled                  *bool                   `json:"proxyEnabled,omitempty"`
 	ProxyListen                   *string                 `json:"proxyListen,omitempty"`
 	ProxyHTTPListen               *string                 `json:"proxyHttpListen,omitempty"`
+	ProxyForwardListen            *string                 `json:"proxyForwardListen,omitempty"`
+	ProxyExtraPorts               *[]int                  `json:"proxyExtraPorts,omitempty"`
+	ProxyBlockQUIC                *bool                   `json:"proxyBlockQuic,omitempty"`
 	ProxySNIMode                  *string                 `json:"proxySniMode,omitempty"`
 	ProxyAllowAll                 *bool                   `json:"proxyAllowAll,omitempty"`
 	ProxyAllowed                  *[]string               `json:"proxyAllowedDomains,omitempty"`
@@ -268,6 +379,7 @@ type ConfigPatchRequest struct {
 	ProxyMaxConnections           *int                    `json:"proxyMaxConnections,omitempty"`
 	ProxyResponseHeaderTimeoutSec *int                    `json:"proxyResponseHeaderTimeoutSec,omitempty"`
 	DNSServer                     *DNSServerPatch         `json:"dnsServer,omitempty"`
+	Alerts                        *AlertsPatch            `json:"alerts,omitempty"`
 }
 
 type Rule struct {
@@ -607,22 +719,75 @@ type HealthReport struct {
 }
 
 type ProxyStatus struct {
-	Running         bool      `json:"running"`
-	Listen          string    `json:"listen"`
-	HTTPListen      string    `json:"httpListen"`
-	HTTPListenError string    `json:"httpListenError,omitempty"`
-	SNIMode         string    `json:"sniMode"`
-	AllowAll        bool      `json:"allowAll"`
-	AllowedCount    int       `json:"allowedCount"`
-	RestartRequired bool      `json:"restartRequired"`
-	ActiveConns     int64     `json:"activeConns"`
-	HTTPSRequests   int64     `json:"httpsRequests"`
-	HTTPRequests    int64     `json:"httpRequests"`
-	TunneledConns   int64     `json:"tunneledConns"`
-	CertCacheSize   int       `json:"certCacheSize"`
-	StartedAt       time.Time `json:"startedAt,omitzero"`
-	LastUpstreamIP  string    `json:"lastUpstreamIp,omitempty"`
-	LastError       string    `json:"lastError,omitempty"`
+	Running            bool      `json:"running"`
+	Listen             string    `json:"listen"`
+	HTTPListen         string    `json:"httpListen"`
+	HTTPListenError    string    `json:"httpListenError,omitempty"`
+	ForwardListen      string    `json:"forwardListen,omitempty"`
+	ForwardListenError string    `json:"forwardListenError,omitempty"`
+	ForwardConns       int64     `json:"forwardConns"`
+	ExtraPorts         []int     `json:"extraPorts,omitempty"`
+	BlockQUIC          bool      `json:"blockQuic,omitempty"`
+	QUICBlockedCount   int64     `json:"quicBlockedCount,omitempty"`
+	SNIMode            string    `json:"sniMode"`
+	AllowAll           bool      `json:"allowAll"`
+	AllowedCount       int       `json:"allowedCount"`
+	RestartRequired    bool      `json:"restartRequired"`
+	ActiveConns        int64     `json:"activeConns"`
+	HTTPSRequests      int64     `json:"httpsRequests"`
+	HTTPRequests       int64     `json:"httpRequests"`
+	TunneledConns      int64     `json:"tunneledConns"`
+	BytesIn            int64     `json:"bytesIn,omitempty"`
+	BytesOut           int64     `json:"bytesOut,omitempty"`
+	CertCacheSize      int       `json:"certCacheSize"`
+	StartedAt          time.Time `json:"startedAt,omitzero"`
+	LastUpstreamIP     string    `json:"lastUpstreamIp,omitempty"`
+	LastError          string    `json:"lastError,omitempty"`
+}
+
+type DomainTrafficStat struct {
+	Host           string    `json:"host"`
+	Requests       int64     `json:"requests"`
+	Successes      int64     `json:"successes"`
+	Errors         int64     `json:"errors"`
+	CATrustErrors  int64     `json:"caTrustErrors"`
+	BytesIn        int64     `json:"bytesIn"`
+	BytesOut       int64     `json:"bytesOut"`
+	AvgLatencyMs   float64   `json:"avgLatencyMs"`
+	LastLatencyMs  float64   `json:"lastLatencyMs"`
+	LastSNIMode    string    `json:"lastSniMode,omitempty"`
+	LastUpstreamIP string    `json:"lastUpstreamIp,omitempty"`
+	LastStatus     int       `json:"lastStatus,omitempty"`
+	LastError      string    `json:"lastError,omitempty"`
+	LastSeenAt     time.Time `json:"lastSeenAt,omitzero"`
+}
+
+type ProxyDomainStatsResponse struct {
+	Items         []DomainTrafficStat `json:"items"`
+	TotalBytesIn  int64               `json:"totalBytesIn"`
+	TotalBytesOut int64               `json:"totalBytesOut"`
+	SNIHits       map[string]int64    `json:"sniHits"`
+}
+
+type FirefoxPolicyResponse struct {
+	PolicyJSON string            `json:"policyJson"`
+	Paths      map[string]string `json:"paths"`
+	CertPath   string            `json:"certPath"`
+}
+
+type ProbeHistoryPoint struct {
+	Timestamp    time.Time `json:"timestamp"`
+	Kind         string    `json:"kind"` // probe | apply | speedtest | health
+	TotalRules   int       `json:"totalRules"`
+	OKRules      int       `json:"okRules"`
+	NoCandidate  int       `json:"noCandidate"`
+	AvgLatencyMs float64   `json:"avgLatencyMs"`
+	AvgSpeedKBps float64   `json:"avgSpeedKBps,omitempty"`
+	EntryCount   int       `json:"entryCount,omitempty"`
+}
+
+type DiagnosticsHistoryResponse struct {
+	Points []ProbeHistoryPoint `json:"points"`
 }
 
 type CAStatus struct {
@@ -756,6 +921,7 @@ type DomainDiagnoseReport struct {
 	TCPLatencyMs      float64               `json:"tcpLatencyMs,omitempty"`
 	Strategies        []DomainStrategyCheck `json:"strategies"`
 	HTTPStatus        int                   `json:"httpStatus,omitempty"`
+	ECHSupported      bool                  `json:"echSupported,omitempty"`
 	Verdict           string                `json:"verdict"`
 	RecommendedAction string                `json:"recommendedAction,omitempty"`
 	Summary           string                `json:"summary"`
@@ -852,26 +1018,27 @@ type IPAutoUpdateStatus struct {
 }
 
 type Subscription struct {
-	ID                string    `json:"id"`
-	Name              string    `json:"name"`
-	URL               string    `json:"url"`
-	Enabled           bool      `json:"enabled"`
-	UpdateIntervalSec int       `json:"updateIntervalSec"`
-	AutoApply         bool      `json:"autoApply"`
-	GroupPrefix       string    `json:"groupPrefix,omitempty"`
-	ExpectedSHA256    string    `json:"expectedSha256,omitempty"`
-	Ed25519PublicKey  string    `json:"ed25519PublicKey,omitempty"`
-	Signature         string    `json:"signature,omitempty"`
-	LastSyncAt        time.Time `json:"lastSyncAt,omitzero"`
-	LastSuccessAt     time.Time `json:"lastSuccessAt,omitzero"`
-	NextSyncAt        time.Time `json:"nextSyncAt,omitzero"`
-	LastAppliedAt     time.Time `json:"lastAppliedAt,omitzero"`
-	LastETag          string    `json:"lastEtag,omitempty"`
-	LastHash          string    `json:"lastHash,omitempty"`
-	RuleCount         int       `json:"ruleCount,omitempty"`
-	CachedCustomIPs   []string  `json:"cachedCustomIps,omitempty"`
-	CachedIPFeeds     []string  `json:"cachedIpFeeds,omitempty"`
-	LastError         string    `json:"lastError,omitempty"`
+	ID                 string              `json:"id"`
+	Name               string              `json:"name"`
+	URL                string              `json:"url"`
+	Enabled            bool                `json:"enabled"`
+	UpdateIntervalSec  int                 `json:"updateIntervalSec"`
+	AutoApply          bool                `json:"autoApply"`
+	GroupPrefix        string              `json:"groupPrefix,omitempty"`
+	ExpectedSHA256     string              `json:"expectedSha256,omitempty"`
+	Ed25519PublicKey   string              `json:"ed25519PublicKey,omitempty"`
+	Signature          string              `json:"signature,omitempty"`
+	LastSyncAt         time.Time           `json:"lastSyncAt,omitzero"`
+	LastSuccessAt      time.Time           `json:"lastSuccessAt,omitzero"`
+	NextSyncAt         time.Time           `json:"nextSyncAt,omitzero"`
+	LastAppliedAt      time.Time           `json:"lastAppliedAt,omitzero"`
+	LastETag           string              `json:"lastEtag,omitempty"`
+	LastHash           string              `json:"lastHash,omitempty"`
+	RuleCount          int                 `json:"ruleCount,omitempty"`
+	CachedCustomIPs    []string            `json:"cachedCustomIps,omitempty"`
+	CachedCDNCustomIPs map[string][]string `json:"cachedCDNCustomIPs,omitempty"`
+	CachedIPFeeds      []string            `json:"cachedIpFeeds,omitempty"`
+	LastError          string              `json:"lastError,omitempty"`
 }
 
 type SubscriptionPatch struct {
@@ -1009,6 +1176,7 @@ type Snapshot struct {
 	Hosts             HostsStatus             `json:"hosts"`
 	Proxy             ProxyStatus             `json:"proxy"`
 	DNSServer         DNSServerStatus         `json:"dnsServer"`
+	Alerts            AlertsStatus            `json:"alerts"`
 	CA                CAStatus                `json:"ca"`
 	Redirect          RedirectStatus          `json:"redirect"`
 	Scheduler         SchedulerStatus         `json:"scheduler"`

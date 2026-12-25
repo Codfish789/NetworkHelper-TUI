@@ -1545,3 +1545,281 @@ test("Phase-2 Parity: passthrough strategy, disabled rule probe, RuleEditor over
   const applyCall = calls.find((c) => c.method === "POST" && c.url === "/webui/update/apply");
   assert.ok(applyCall && applyCall.body.target === "tui");
 });
+
+// ---------------------------------------------------------------------------
+// 12. Phase-3 Parity: Live Domain Traffic, SVG Trend Chart, Expandable Probe Details,
+//     Rules Filter/Sort/Datalist/Multi-format Import, Proxy Forward/ExtraPorts/BlockQUIC/8+CDN/Firefox Policy,
+//     Settings Resolvers/Probe Tuning/Alerts/Test Alert/Restart WebUI
+// ---------------------------------------------------------------------------
+test("Phase-3 Parity: Live Domain Traffic, SVG Trend Chart, expandable probe candidates, Rules filter/sort, Proxy Phase-3 & Settings Resolvers/Probe/Alerts/Restart", async () => {
+  const calls = [];
+  const { window, elements } = createMockEnv({
+    fetchImpl: async (url, init = {}) => {
+      calls.push({ method: init.method || "GET", url, body: init.body ? JSON.parse(init.body) : undefined });
+      if (url === "/api/v1/snapshot") return { ok: true, status: 200, text: async () => JSON.stringify(window.NH_WEBUI.state.snapshot) };
+      if (url.startsWith("/api/v1/proxy/stats") && (init.method || "GET") === "GET") {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            totalBytesIn: 16384,
+            totalBytesOut: 4096,
+            sniHits: { passthrough: 12, fragment: 3 },
+            items: [
+              { host: "github.com", requests: 12, errors: 1, caTrustErrors: 2, bytesIn: 12000, bytesOut: 3000, avgLatencyMs: 19.5, lastSniMode: "passthrough", lastUpstreamIp: "140.82.121.4" },
+              { host: "api.openai.com", requests: 3, errors: 0, caTrustErrors: 0, bytesIn: 4384, bytesOut: 1096, avgLatencyMs: 32.1, lastSniMode: "fragment", lastUpstreamIp: "104.18.7.192" },
+            ],
+          }),
+        };
+      }
+      if (url === "/api/v1/proxy/stats" && init.method === "DELETE") {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ reset: true }) };
+      }
+      if (url.startsWith("/api/v1/diagnostics/history")) {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            points: [
+              { timestamp: "2026-12-25T10:00:00Z", kind: "probe", totalRules: 8, okRules: 8, avgLatencyMs: 28.0, avgSpeedKBps: 1024 },
+              { timestamp: "2026-12-25T10:30:00Z", kind: "speedtest", totalRules: 8, okRules: 8, avgLatencyMs: 18.5, avgSpeedKBps: 2048 },
+            ],
+          }),
+        };
+      }
+      if (url === "/api/v1/ca/firefox-policy") {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            policyJson: '{"policies":{"Certificates":{"ImportEnterpriseRoots":true}}}',
+            paths: { linux: "/etc/firefox/policies/policies.json", windows: "C:\\Program Files\\Mozilla Firefox\\distribution\\policies.json" },
+            certPath: "/var/lib/networkhelper/ca/root.pem",
+          }),
+        };
+      }
+      if (url === "/api/v1/alerts/test" && init.method === "POST") {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ sent: true, provider: "telegram", statusCode: 200 }) };
+      }
+      if (url === "/webui/restart" && init.method === "POST") {
+        return { ok: true, status: 202, text: async () => JSON.stringify({ restarting: true, mode: "in-process" }) };
+      }
+      if (url === "/api/v1/diagnostics/domain" && init.method === "POST") {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            domain: "cloudflare.com",
+            verdict: "healthy",
+            echSupported: true,
+            durationMs: 42,
+            resolvedIps: ["104.16.132.229"],
+            strategies: [{ strategy: "passthrough", ok: true, latencyMs: 14.2 }],
+          }),
+        };
+      }
+      return { ok: true, status: 200, text: async () => "{}" };
+    },
+  });
+
+  const W = window.NH_WEBUI;
+  const root = elements.get("viewContainer");
+  const snap = makeBaseSnapshot();
+  snap.rules = [
+    { id: "r-slow", name: "Zeta Service", group: "Dev", enabled: true, domains: ["zeta.example.com"] },
+    { id: "r-fast", name: "Alpha Service", group: "Dev", enabled: true, domains: ["alpha.example.com"] },
+    { id: "r-fail", name: "Beta Missing", group: "Dev", enabled: true, domains: ["beta.example.com"] },
+    { id: "r-off", name: "Gamma Off", group: "Dev", enabled: false, domains: ["gamma.example.com"] },
+  ];
+  snap.lastResults = [
+    {
+      ruleId: "r-slow",
+      ruleName: "Zeta Service",
+      status: "ok",
+      selectedIp: "104.16.0.2",
+      bestLatencyMs: 65.0,
+      selections: [{ domain: "zeta.example.com", ipv4: "104.16.0.2", latencyMs: 65.0, tlsVerified: true, source: "cloudflare" }],
+      candidates: [
+        { ip: "104.16.0.2", family: "ipv4", source: "cloudflare", tcpReachable: true, tcpLatencyMs: 65.0, packetLoss: 0.1, tlsChecked: true, tlsValid: false, tlsErrorKind: "reset", httpStatus: 503, score: 42.1 },
+      ],
+    },
+    { ruleId: "r-fast", ruleName: "Alpha Service", status: "ok", selectedIp: "104.16.0.1", bestLatencyMs: 12.0 },
+    { ruleId: "r-fail", ruleName: "Beta Missing", status: "no_candidate", reason: "all timed out" },
+  ];
+  snap.cloudflare.providers = [];
+  snap.config.resolvers = [{ name: "Cloudflare DoH", type: "doh", address: "https://1.1.1.1/dns-query", enabled: true }];
+  snap.config.fallbackToSystem = true;
+  snap.config.probe = { ...(snap.config.probe || {}), timeoutMs: 2500, concurrency: 16, samples: 3, rounds: 1 };
+  snap.config.score = { latencyWeight: 0.7, speedWeight: 0.3 };
+  snap.config.hosts = { dualStackLoopback: false };
+  snap.config.alerts = { enabled: false, provider: "webhook", url: "", events: ["health_fail"], cooldownSec: 300 };
+  snap.alerts = { enabled: false, provider: "webhook", urlConfigured: false, tokenConfigured: false, sentCount: 0, failedCount: 0 };
+  W.state.snapshot = snap;
+  W.state.webuiCfg = { ...W.DEFAULT_WEBUI_CFG, authActive: true, requireAuth: true };
+
+  // 1. Rules page: status filter chips, sort dropdown, RuleEditor <datalist> + 8 CDN providers, Import multi-format hint
+  W.state.activeView = "rules";
+  W.state.rulesTab = "rules";
+  W.state.rulesOpenGroups = new Set(["Dev"]);
+  W.renderView = () => W.renderRulesPageView(root);
+  W.renderRulesPageView(root);
+
+  // Filter: disabled
+  root.querySelectorAll("[data-rules-status]").find((b) => b.dataset.rulesStatus === "disabled").onclick();
+  assert.ok(elements.get("rulesDrawersHost").innerHTML.includes("Gamma Off"));
+  assert.ok(!elements.get("rulesDrawersHost").innerHTML.includes("Alpha Service"));
+
+  // Filter: no_candidate
+  root.querySelectorAll("[data-rules-status]").find((b) => b.dataset.rulesStatus === "no_candidate").onclick();
+  assert.ok(elements.get("rulesDrawersHost").innerHTML.includes("Beta Missing"));
+  assert.ok(!elements.get("rulesDrawersHost").innerHTML.includes("Gamma Off"));
+
+  // Filter: all + sort by fastest latency puts Alpha (12ms) before Zeta (65ms)
+  root.querySelectorAll("[data-rules-status]").find((b) => b.dataset.rulesStatus === "all").onclick();
+  elements.get("rulesSortSelect").value = "latency";
+  elements.get("rulesSortSelect").onchange();
+  const sortedHtml = elements.get("rulesDrawersHost").innerHTML;
+  assert.ok(sortedHtml.indexOf("Alpha Service") < sortedHtml.indexOf("Zeta Service"), "expected latency sort to place 12ms before 65ms");
+
+  // RuleEditorModal has <datalist id="rmGroupList"> & 8 built-in CDN providers
+  W.openRuleEditorModal(null);
+  assert.ok(elements.get("modalBody").innerHTML.includes('id="rmGroupList"'), "expected group datalist in RuleEditorModal");
+  assert.ok(elements.get("modalBody").innerHTML.includes('value="google-gfe"'), "expected google-gfe provider option");
+  assert.ok(elements.get("modalBody").innerHTML.includes('value="azure-frontdoor"'), "expected azure-frontdoor provider option");
+
+  // ImportRulesModal shows multi-format import hint (YAML/JSON/Hosts/Clash/geosite)
+  W.openImportRulesModal();
+  const impHtml = elements.get("modalBody").innerHTML;
+  assert.ok(impHtml.includes("YAML") && impHtml.includes("Clash") && impHtml.includes("geosite"), "expected multi-format import hint");
+
+  // 2. Proxy page: forwardListen validation + save, extraPorts, blockQuic, 8 built-in + custom CDN provider, Firefox Enterprise Policy
+  W.state.activeView = "proxy";
+  W.renderView = () => W.renderProxyView(root);
+  W.renderProxyView(root);
+  const tabIds = root.querySelectorAll("[data-cdn-tab]").map((b) => b.dataset.cdnTab);
+  assert.equal(tabIds.length, 8, "expected 8 built-in CDN providers when Core providers list is empty");
+  assert.ok(tabIds.includes("google-gfe") && tabIds.includes("azure-frontdoor"));
+
+  // Add custom provider
+  elements.get("proxyCustomProviderInput").value = "my-custom-cdn";
+  elements.get("btnAddCustomProvider").onclick();
+  assert.equal(W.state.cdnProviderTab, "my-custom-cdn");
+  assert.ok(root.querySelectorAll("[data-cdn-tab]").some((b) => b.dataset.cdnTab === "my-custom-cdn"));
+
+  // Reject non-loopback forwardListen
+  calls.length = 0;
+  elements.get("proxyForwardListen").value = "0.0.0.0:10808";
+  await elements.get("btnProxyNetSave").onclick();
+  assert.equal(calls.filter((c) => c.method === "PATCH").length, 0, "non-loopback forwardListen must be rejected");
+
+  // Save valid loopback forwardListen, extraPorts, blockQuic
+  elements.get("proxyForwardListen").value = "127.0.0.1:10808";
+  elements.get("proxyExtraPorts").value = "8443, 9443";
+  elements.get("proxyBlockQuic").onclick();
+  await elements.get("btnProxyNetSave").onclick();
+  const pxPatch = calls.find((c) => c.method === "PATCH" && c.url === "/api/v1/config");
+  assert.ok(pxPatch, "expected PATCH /api/v1/config for proxy listeners");
+  assert.equal(pxPatch.body.proxyForwardListen, "127.0.0.1:10808");
+  assert.deepEqual(pxPatch.body.proxyExtraPorts, [8443, 9443]);
+  assert.equal(pxPatch.body.proxyBlockQuic, true);
+
+  // Firefox Enterprise Policy snippet
+  await elements.get("btnLoadFirefoxPolicy").onclick();
+  assert.ok(root.innerHTML.includes("ImportEnterpriseRoots"), "expected Firefox policyJson rendered");
+  assert.ok(root.innerHTML.includes("/etc/firefox/policies/policies.json"), "expected Firefox policy paths rendered");
+
+  // 3. Activity -> Diagnostics: Live Domain Traffic, SVG Trend Chart, Expandable Probe Details, ECH badge
+  W.state.activeView = "activity";
+  W.state.activityTab = "diagnostics";
+  W.renderView = () => W.renderActivityPageView(root);
+  W.renderActivityPageView(root);
+
+  // Expand probe candidates row
+  const expandBtn = root.querySelectorAll("[data-expand-probe-rule]").find((b) => b.dataset.expandProbeRule === "r-slow");
+  assert.ok(expandBtn, "expected expand toggle button on probe result with candidates");
+  expandBtn.onclick();
+  assert.ok(root.innerHTML.includes("zeta.example.com"), "expected expanded DomainSelection");
+  assert.ok(root.innerHTML.includes("reset") && root.innerHTML.includes("HTTP 503") && root.innerHTML.includes("10%"), "expected expanded CandidateMetric tlsErrorKind/httpStatus/packetLoss");
+
+  // SVG Trend Chart
+  await elements.get("btnDiagHistoryRefresh").onclick();
+  assert.ok(root.innerHTML.includes('class="nh-trend-svg"') && root.innerHTML.includes("<polyline"), "expected inline SVG latency & speed trend chart");
+
+  // Live Domain Traffic: refresh, search, reset
+  await elements.get("btnDiagTrafficRefresh").onclick();
+  assert.ok(root.innerHTML.includes("github.com"));
+  assert.ok(root.innerHTML.includes("api.openai.com"));
+  elements.get("proxyStatsSearch").value = "openai";
+  elements.get("proxyStatsSearch").oninput();
+  assert.ok(elements.get("diagTrafficTableHost").innerHTML.includes("api.openai.com"));
+  assert.ok(!elements.get("diagTrafficTableHost").innerHTML.includes("github.com"));
+  await elements.get("btnDiagTrafficReset").onclick();
+  assert.ok(calls.some((c) => c.method === "DELETE" && c.url === "/api/v1/proxy/stats"));
+
+  // Domain diagnose ECH badge
+  elements.get("diagDomainInput").value = "cloudflare.com";
+  elements.get("diagDomainInput").dispatchEvent("input");
+  await elements.get("btnDiagDomainRun").onclick();
+  assert.ok(root.innerHTML.includes('id="diagDomainEchBadge"'), "expected ECH badge when echSupported=true");
+
+  // 4. Settings: Upstream Resolvers editor, Probe & Scoring Tuning, Webhook/Push Alerts + Send Test Alert, Restart WebUI
+  W.state.activeView = "settings";
+  W.renderView = () => W.renderSettingsView(root);
+  W.renderSettingsView(root);
+
+  // Resolvers: add one, fill address, save
+  calls.length = 0;
+  elements.get("btnAddResolver").onclick();
+  const addrInputs = root.querySelectorAll('[data-res-field="address"]');
+  addrInputs[1].value = "https://dns.google/dns-query";
+  addrInputs[1].dispatchEvent("input");
+  await elements.get("resSave").onclick();
+  const resPatch = calls.find((c) => c.method === "PATCH" && c.url === "/api/v1/config");
+  assert.ok(resPatch && Array.isArray(resPatch.body.resolvers) && resPatch.body.resolvers.length === 2);
+
+  // Probe & Scoring Tuning: edit timeout, weights, dualStackLoopback -> save
+  calls.length = 0;
+  elements.get("ptTimeoutMs").value = "3500";
+  elements.get("ptTimeoutMs").dispatchEvent("input");
+  elements.get("ptLatencyWeight").value = "0.8";
+  elements.get("ptLatencyWeight").dispatchEvent("input");
+  elements.get("ptSpeedWeight").value = "0.2";
+  elements.get("ptSpeedWeight").dispatchEvent("input");
+  elements.get("ptDualStackLoopback").onclick();
+  await elements.get("ptSave").onclick();
+  const ptPatch = calls.find((c) => c.method === "PATCH" && c.url === "/api/v1/config");
+  assert.ok(ptPatch, "expected PATCH /api/v1/config for probe tuning");
+  assert.equal(ptPatch.body.probe.timeoutMs, 3500);
+  assert.equal(ptPatch.body.score.latencyWeight, 0.8);
+  assert.equal(ptPatch.body.hosts.dualStackLoopback, true);
+
+  // Alerts: enable, set provider/url/token/chatId/events -> save + Send Test Alert
+  calls.length = 0;
+  elements.get("alEnabled").onclick();
+  elements.get("alProvider").value = "telegram";
+  elements.get("alProvider").dispatchEvent("change");
+  elements.get("alUrl").value = "https://api.telegram.org/bot";
+  elements.get("alUrl").dispatchEvent("input");
+  elements.get("alToken").value = "secret-bot-tok";
+  elements.get("alToken").dispatchEvent("input");
+  elements.get("alChatId").value = "-100123";
+  elements.get("alChatId").dispatchEvent("input");
+  await elements.get("alSave").onclick();
+  const alPatch = calls.find((c) => c.method === "PATCH" && c.url === "/api/v1/config");
+  assert.ok(alPatch && alPatch.body.alerts.provider === "telegram" && alPatch.body.alerts.enabled === true && alPatch.body.alerts.token === "secret-bot-tok");
+
+  await elements.get("btnAlertsTest").onclick();
+  assert.ok(calls.some((c) => c.method === "POST" && c.url === "/api/v1/alerts/test"));
+  assert.ok(root.innerHTML.includes("HTTP 200"), "expected test alert success banner");
+
+  // Restart WebUI button (authenticated)
+  calls.length = 0;
+  elements.get("btnRestartWebUI").onclick();
+  await elements.get("btnConfirmOk").onclick();
+  assert.ok(calls.some((c) => c.method === "POST" && c.url === "/webui/restart"));
+
+  // Unauthenticated disables Restart WebUI button
+  W.state.webuiCfg = { ...W.DEFAULT_WEBUI_CFG, authActive: false, requireAuth: false };
+  W.renderSettingsView(root);
+  assert.equal(elements.get("btnRestartWebUI").disabled, true, "Restart WebUI button must be disabled when unauthenticated");
+});

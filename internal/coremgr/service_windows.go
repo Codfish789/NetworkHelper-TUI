@@ -553,3 +553,20 @@ func platformUninstallWebUIService(ctx context.Context) error {
 	}
 	return nil
 }
+
+func platformRestartWebUIService(ctx context.Context) error {
+	schtasksBin, err := ResolveSystemBinary("schtasks")
+	if err != nil {
+		return err
+	}
+	_, _ = runHidden(ctx, schtasksBin, "/End", "/TN", windowsWebUITaskName)
+	if err := waitWindowsTaskNotRunningByName(ctx, windowsWebUITaskName, 10*time.Second, func(c context.Context) (string, bool) {
+		return queryWindowsTaskStateByName(c, windowsWebUITaskName)
+	}); err != nil {
+		return err
+	}
+	if out, rerr := runHidden(ctx, schtasksBin, "/Run", "/TN", windowsWebUITaskName); rerr != nil {
+		return fmt.Errorf("schtasks run failed: %w (%s)", rerr, strings.TrimSpace(out))
+	}
+	return nil
+}

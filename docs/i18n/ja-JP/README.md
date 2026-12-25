@@ -8,10 +8,10 @@
 
 ## 動作原理
 
-- **厳格なコントロールプレーン分離**：`nhctl` は DNS、hosts、プロキシ、CA の実装を一切内蔵せず、`NetworkHelper-Core` の Go パッケージもインポートしません。すべての状態と特権ネットワーク操作は `NetworkHelper-Core` 側に集約されており、**Control API v1** のみを介してアクセスします（Linux/macOS では `SO_PEERCRED` / `LOCAL_PEERCRED` によるピア UID 検証付き Unix ドメインソケット、Windows ではサーバー所有者 SID 検証付き Windows 名前付きパイプを優先使用し、利用できない場合のみループバック HTTP+SSE へフォールバックします）。
-- **内蔵 WebUI リバースプロキシ**：埋め込み SPA ダッシュボードを提供し、Core 資格情報をサーバー側に保持したまま Control API v1 リクエストを Core へリバースプロキシします。
-  - デフォルトでは `127.0.0.1:35567` にのみバインドし、Bearer トークン認証を有効化します（192 ビットの一時セッショントークンを自動生成し、起動 URL の `#token=...` 経由で渡します；ループバック上で無効化するには明示的に `--webui-auth=false` を指定してください）。
-  - リッスンアドレスのカスタマイズ（`--webui-listen`）、任意の非ループバック LAN バインド（`--allow-lan`、`--webui-auth` の併用が必須）、Bearer トークン認証（`--webui-auth`：16 文字以上の静的トークンまたは一時セッショントークン＋短命の使い捨て SSE チケット）、および TLS（`--webui-tls-cert` / `--webui-tls-key`）に対応しています。
+- **厳格なコントロールプレーン分離と単一マシン・データプレーン**：`nhctl` は DNS、hosts、プロキシ、CA の実装を一切内蔵せず、`NetworkHelper-Core` の Go パッケージもインポートしません。すべての状態と特権ネットワーク操作は `NetworkHelper-Core` 側に集約され、**Control API v1** のみを介してアクセスします（Unix ドメインソケット / Windows 名前付きパイプ優先、ループバック HTTP+SSE フォールバック）。Core のデータプレーンリスナー（`proxyListen`、`proxyHttpListen`、`forwardListen` HTTP CONNECT/SOCKS5、`extraPorts`、`loopbackIP`、`dnsServer.listen`）は厳格にループバック限定で、`passthrough`（ゼロ MITM ClientHello フラグメント）・`fragment`・`auto`・`random`・`empty`・`real` の各 SNI モードに対応します。
+- **内蔵 WebUI リバースプロキシ**：5 ページ構成の埋め込み SPA ダッシュボードを提供し、Core 資格情報をサーバー側に保持したまま Control API v1 リクエストを中継します。
+  - デフォルトでは `127.0.0.1:35567` にのみバインドし、Bearer トークン認証を有効化します（`requireAuth: true`、192 ビット一時トークンを `#token=...` 経由で引き渡し；ループバック上で無効化するには明示的に `--webui-auth=false` を指定）。
+  - `--webui-listen`、`--allow-lan`（`--webui-auth` 併用必須）、`--webui-trust-proxy`、HTTPS TLS（`--webui-tls-cert`/`--webui-tls-key` または `nhctl webui tls-init` 自己署名 ECDSA P-256 証明書生成）、永続設定（`nhctl webui config`）、OS サービス管理（`nhctl webui service`）、認証済み再起動（`POST /webui/restart`）に対応しています。
   - 厳格な `Content-Security-Policy`（`script-src 'self'`）、`Host` ヘッダーによる DNS リバインディング検証、厳密なホスト一致による `Origin` 検証、`Sec-Fetch-Site` Fetch Metadata 検証、および状態変更リクエストに対する `X-NH-Control: 1` ヘッダー検証を常時強制します。
 - **Core ライフサイクル管理と検証済みセルフアップデート**：`core-endpoint.json` を通じて稼働中の `NetworkHelper-Core` インスタンスを検出し、バックグラウンド Core デーモンの起動・停止や OS サービス（`systemd`、`launchd`、`SYSTEM` 権限で動作する Windows タスクスケジューラ）を強化されたバイナリ／ディレクトリ所有権および ACL チェック付きで管理します。さらに、許可リストに登録された GitHub リリースホストに対して、フェイルクローズ方式の SHA-256（`SHA256SUMS.txt`）検証付き HTTPS セルフアップデート（`nhctl update`）を実行します。
 
@@ -35,13 +35,13 @@
 
 | グループ | コマンド |
 | :--- | :--- |
-| **ステータスとモード** | `status`, `mode`, `version` |
-| **最適化と Hosts** | `test`, `apply`, `hosts`, `restore`, `backups` |
-| **ルールと購読** | `rules`, `sub` |
-| **プロキシ・CA・CDN プール** | `proxy`, `redirect`, `ca`, `cf` |
-| **自動化とスケジュール** | `scheduler`, `ip-update`, `speed-test` |
-| **診断とテレメトリ** | `resolvers`, `health`, `doctor`, `logs`, `support-bundle`, `audit` |
-| **ランタイム・WebUI・更新** | `core`, `service`, `webui`, `update` |
+| **ステータス・モード・設定** | `status`, `mode`, `config`, `version` |
+| **最適化と Hosts** | `test`, `preview`, `apply`, `hosts`, `restore`, `backups`, `state` |
+| **ルールと購読** | `rules`（`list`/`toggle`/`group`/`add`/`patch`/`rm`/`reset`/`import`/`export`）, `sub`（`list`/`add`/`edit`/`toggle`/`preview`/`rm`/`sync`/`sync-all`） |
+| **プロキシ・CA・CDN プール** | `proxy`（`status`/`start`/`stop`/`restart`/`sni-mode`/`upstreams`/`sni-cache`/`stats`）, `redirect`, `ca`, `cf`（8 社の組み込み CDN＋カスタム） |
+| **自動化とアラート** | `scheduler`, `ip-update`, `speed-test`, `alerts`（`status`/`set`/`test`） |
+| **診断とテレメトリ** | `diagnose`, `history`, `dns`, `resolvers`, `health`, `doctor`, `logs`, `jobs`, `metrics`, `support-bundle`, `audit` |
+| **ランタイム・WebUI・更新** | `core`, `service`, `webui`（`service`/`config`/`tls-init`）, `update`, `completion` |
 
 主な実行例：
 

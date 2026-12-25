@@ -99,6 +99,8 @@ func canonicalCommandName(raw string) string {
 		return "jobs"
 	case "diag":
 		return "diagnose"
+	case "alert":
+		return "alerts"
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}
@@ -112,6 +114,21 @@ var subcommandValueFlagsByScope = map[[2]string]map[string]bool{
 		"proxy-sni-mode": true,
 	},
 	{"audit", ""}: {
+		"limit": true,
+	},
+	{"history", ""}: {
+		"limit": true,
+	},
+	{"alerts", "set"}: {
+		"enabled":    true,
+		"provider":   true,
+		"url":        true,
+		"token-file": true,
+		"chat-id":    true,
+		"events":     true,
+		"cooldown":   true,
+	},
+	{"proxy", "stats"}: {
 		"limit": true,
 	},
 	{"logs", ""}: {
@@ -152,6 +169,28 @@ var subcommandValueFlagsByScope = map[[2]string]map[string]bool{
 		"ed25519-pubkey": true,
 		"signature":      true,
 	},
+	{"sub", "edit"}: {
+		"name":           true,
+		"url":            true,
+		"interval":       true,
+		"auto-apply":     true,
+		"group-prefix":   true,
+		"enabled":        true,
+		"sha256":         true,
+		"ed25519-pubkey": true,
+		"signature":      true,
+	},
+	{"sub", "patch"}: {
+		"name":           true,
+		"url":            true,
+		"interval":       true,
+		"auto-apply":     true,
+		"group-prefix":   true,
+		"enabled":        true,
+		"sha256":         true,
+		"ed25519-pubkey": true,
+		"signature":      true,
+	},
 	{"ip-update", "config"}: {
 		"interval":      true,
 		"attempts":      true,
@@ -179,6 +218,44 @@ var subcommandValueFlagsByScope = map[[2]string]map[string]bool{
 		"port":            true,
 		"probe-url":       true,
 		"note":            true,
+	},
+	{"rules", "patch"}: {
+		"name":             true,
+		"group":            true,
+		"domains":          true,
+		"resolve-domains":  true,
+		"static-ips":       true,
+		"port":             true,
+		"probe-url":        true,
+		"note":             true,
+		"enabled":          true,
+		"force-cloudflare": true,
+		"sni-mode":         true,
+		"mode":             true,
+		"prefer-family":    true,
+		"cdn-provider":     true,
+		"custom-sni":       true,
+		"exclude":          true,
+		"tls-check":        true,
+	},
+	{"rules", "edit"}: {
+		"name":             true,
+		"group":            true,
+		"domains":          true,
+		"resolve-domains":  true,
+		"static-ips":       true,
+		"port":             true,
+		"probe-url":        true,
+		"note":             true,
+		"enabled":          true,
+		"force-cloudflare": true,
+		"sni-mode":         true,
+		"mode":             true,
+		"prefer-family":    true,
+		"cdn-provider":     true,
+		"custom-sni":       true,
+		"exclude":          true,
+		"tls-check":        true,
 	},
 	{"rules", "import"}: {
 		"file":           true,
@@ -240,6 +317,20 @@ var subcommandValueFlagsByScope = map[[2]string]map[string]bool{
 	},
 	{"webui", "service"}: {
 		"listen": true,
+	},
+	{"webui", "config"}: {
+		"listen":             true,
+		"allow-lan":          true,
+		"auth":               true,
+		"trust-proxy":        true,
+		"persist-core":       true,
+		"auto-check-updates": true,
+		"tls-cert":           true,
+		"tls-key":            true,
+	},
+	{"webui", "tls-init"}: {
+		"out-dir": true,
+		"hosts":   true,
 	},
 }
 
@@ -338,7 +429,7 @@ func parseCLIArgs(args []string) (parsedCLI, error) {
 				out.versionRequested = true
 				continue
 			}
-			if globalBoolFlags[name] {
+			if globalBoolFlags[name] && !subcommandExpectsValue(positional, name) {
 				globalArgs = append(globalArgs, arg)
 				continue
 			}

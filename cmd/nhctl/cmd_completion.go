@@ -8,11 +8,11 @@ import (
 	"github.com/Codfish789/NetworkHelper-TUI/internal/termutil"
 )
 
-const completionCommands = "tui webui status mode doctor diagnose health logs support-bundle test probe preview apply restore hosts backups audit rules sub config proxy redirect resolvers dns scheduler cf ip-update speed-test ca jobs metrics state service core update completion version help"
+const completionCommands = "tui webui status mode doctor diagnose history alerts health logs support-bundle test probe preview apply restore hosts backups audit rules sub config proxy redirect resolvers dns scheduler cf ip-update speed-test ca jobs metrics state service core update completion version help"
 
 const completionGlobalFlags = "--core-url --allow-insecure-core-url --core-ipc --secret-file --data-dir --core-bin --lang --timeout --json --webui-listen --allow-lan --webui-trust-proxy --webui-auth --webui-token-file --webui-tls-cert --webui-tls-key --help --version"
 
-const completionConfigKeys = "proxyListen proxyHttpListen loopbackIP preferFamily refreshOnStartup logMaxFileMB logMaxBackups proxyResponseHeaderTimeoutSec dnsServerEnabled dnsServerListen"
+const completionConfigKeys = "proxyListen proxyHttpListen forwardListen extraPorts blockQuic loopbackIP dualStackLoopback preferFamily probeTimeoutMs probeConcurrency probeSamples probeRounds scoreLatencyWeight scoreSpeedWeight proxyAllowAll refreshOnStartup logMaxFileMB logMaxBackups proxyResponseHeaderTimeoutSec dnsServerEnabled dnsServerListen"
 
 func runCompletionCommand(args []string) int {
 	if len(args) != 1 {
@@ -55,7 +55,7 @@ _nhctl_completions() {
     local global_flags="` + completionGlobalFlags + `"
 
     if [[ ${cur} == -* ]]; then
-        COMPREPLY=( $(compgen -W "${global_flags} --fresh --speed --commit --force --from-backup --initial --all --yes --file -o --out --id --cancel --listen --pubkey --show" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "${global_flags} --fresh --speed --commit --force --from-backup --initial --all --yes --file -o --out --id --cancel --listen --pubkey --show --limit --clear --enabled --provider --url --token-file --chat-id --events --cooldown --out-dir --hosts --sni-mode --mode --prefer-family --cdn-provider --custom-sni --exclude --tls-check --port" -- "${cur}") )
         return 0
     fi
 
@@ -97,7 +97,7 @@ _nhctl_completions() {
             fi
             ;;
         rules|rule)
-            COMPREPLY=( $(compgen -W "list toggle group add rm reset import export" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "list toggle group add patch edit rm reset import export" -- "${cur}") )
             ;;
         hosts|host)
             COMPREPLY=( $(compgen -W "status raw set-raw add flush apply restore backups backup" -- "${cur}") )
@@ -109,8 +109,11 @@ _nhctl_completions() {
             if [[ "${sub}" == "sni-mode" ]]; then
                 COMPREPLY=( $(compgen -W "auto real random empty fragment passthrough" -- "${cur}") )
             else
-                COMPREPLY=( $(compgen -W "status start stop restart sni-mode upstreams sni-cache" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "status start stop restart sni-mode upstreams sni-cache stats" -- "${cur}") )
             fi
+            ;;
+        alerts|alert)
+            COMPREPLY=( $(compgen -W "status set test" -- "${cur}") )
             ;;
         ca)
             COMPREPLY=( $(compgen -W "status init install remove rotate export" -- "${cur}") )
@@ -126,7 +129,7 @@ _nhctl_completions() {
             COMPREPLY=( $(compgen -W "reset" -- "${cur}") )
             ;;
         sub|subs|subscription|subscriptions)
-            COMPREPLY=( $(compgen -W "list add rm toggle preview sync sync-all" -- "${cur}") )
+            COMPREPLY=( $(compgen -W "list add edit rm toggle preview sync sync-all" -- "${cur}") )
             ;;
         scheduler|sched)
             COMPREPLY=( $(compgen -W "status start stop" -- "${cur}") )
@@ -142,9 +145,11 @@ _nhctl_completions() {
             ;;
         webui|ui)
             if [[ "${sub}" == "service" ]]; then
-                COMPREPLY=( $(compgen -W "status install uninstall" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "status install uninstall restart" -- "${cur}") )
+            elif [[ "${sub}" == "config" ]]; then
+                COMPREPLY=( $(compgen -W "show set" -- "${cur}") )
             else
-                COMPREPLY=( $(compgen -W "service" -- "${cur}") )
+                COMPREPLY=( $(compgen -W "service config tls-init" -- "${cur}") )
             fi
             ;;
         core)
@@ -187,6 +192,8 @@ _nhctl() {
     'mode:View or update acceleration modes'
     'doctor:Run diagnostics'
     'diagnose:Diagnose connectivity and TLS SNI strategies for a domain'
+    'history:Show historical probe latency and speed trend'
+    'alerts:Inspect, configure, or test headless webhook/push alerts'
     'health:Run active hosts health check'
     'logs:View, stream, configure, or download Core logs'
     'support-bundle:Print redacted diagnostic bundle'
@@ -250,19 +257,20 @@ _nhctl() {
       case "$words[1]" in
         logs|log) _values 'action' status level file clear download ;;
         config) _values 'action' show set ;;
-        rules|rule) _values 'action' list toggle group add rm reset import export ;;
+        rules|rule) _values 'action' list toggle group add patch edit rm reset import export ;;
         hosts|host) _values 'action' status raw set-raw add flush apply restore backups backup ;;
         backups|backup) _values 'action' list show restore ;;
-        proxy) _values 'action' status start stop restart sni-mode upstreams sni-cache ;;
+        proxy) _values 'action' status start stop restart sni-mode upstreams sni-cache stats ;;
+        alerts|alert) _values 'action' status set test ;;
         ca) _values 'action' status init install remove rotate export ;;
         dns) _values 'action' resolve cache ;;
         state) _values 'action' reset ;;
-        sub|subs|subscription|subscriptions) _values 'action' list add rm toggle preview sync sync-all ;;
+        sub|subs|subscription|subscriptions) _values 'action' list add edit rm toggle preview sync sync-all ;;
         scheduler|sched) _values 'action' status start stop ;;
         ip-update|ipupdate) _values 'action' status start stop run config cf-ips ;;
         speed-test|speedtest) _values 'action' status start stop run set config ;;
         service) _values 'action' status install uninstall ;;
-        webui|ui) _values 'action' service ;;
+        webui|ui) _values 'action' service config tls-init ;;
         core) _values 'action' status start stop restart persist path update ;;
         update|updates) _values 'action' check apply ;;
         completion) _values 'shell' bash zsh fish powershell ;;
@@ -280,7 +288,8 @@ _nhctl() {
         dns:cache) _values 'action' clear ;;
         core:update) _values 'action' check apply ;;
         core:persist) _values 'action' status on off ;;
-        webui:service|ui:service) _values 'action' status install uninstall ;;
+        webui:service|ui:service) _values 'action' status install uninstall restart ;;
+        webui:config|ui:config) _values 'action' show set ;;
       esac
       ;;
   esac
@@ -297,22 +306,24 @@ complete -c nhctl -n '__fish_seen_subcommand_from logs log; and __fish_seen_subc
 complete -c nhctl -n '__fish_seen_subcommand_from logs log; and __fish_seen_subcommand_from file' -a 'on off'
 complete -c nhctl -n '__fish_seen_subcommand_from config' -a 'show set'
 complete -c nhctl -n '__fish_seen_subcommand_from config; and __fish_seen_subcommand_from set' -a '` + completionConfigKeys + `'
-complete -c nhctl -n '__fish_seen_subcommand_from rules' -a 'list toggle group add rm reset import export'
+complete -c nhctl -n '__fish_seen_subcommand_from rules' -a 'list toggle group add patch edit rm reset import export'
 complete -c nhctl -n '__fish_seen_subcommand_from hosts' -a 'status raw set-raw add flush apply restore backups backup'
 complete -c nhctl -n '__fish_seen_subcommand_from backups backup' -a 'list show restore'
-complete -c nhctl -n '__fish_seen_subcommand_from proxy' -a 'status start stop restart sni-mode upstreams sni-cache'
+complete -c nhctl -n '__fish_seen_subcommand_from proxy' -a 'status start stop restart sni-mode upstreams sni-cache stats'
 complete -c nhctl -n '__fish_seen_subcommand_from proxy; and __fish_seen_subcommand_from sni-mode' -a 'auto real random empty fragment passthrough'
+complete -c nhctl -n '__fish_seen_subcommand_from alerts alert' -a 'status set test'
 complete -c nhctl -n '__fish_seen_subcommand_from ca' -a 'status init install remove rotate export'
 complete -c nhctl -n '__fish_seen_subcommand_from dns' -a 'resolve cache'
 complete -c nhctl -n '__fish_seen_subcommand_from dns; and __fish_seen_subcommand_from cache' -a 'clear'
 complete -c nhctl -n '__fish_seen_subcommand_from state' -a 'reset'
-complete -c nhctl -n '__fish_seen_subcommand_from sub' -a 'list add rm toggle preview sync sync-all'
+complete -c nhctl -n '__fish_seen_subcommand_from sub' -a 'list add edit rm toggle preview sync sync-all'
 complete -c nhctl -n '__fish_seen_subcommand_from scheduler' -a 'status start stop'
 complete -c nhctl -n '__fish_seen_subcommand_from ip-update' -a 'status start stop run config cf-ips'
 complete -c nhctl -n '__fish_seen_subcommand_from speed-test' -a 'status start stop run set config'
 complete -c nhctl -n '__fish_seen_subcommand_from service' -a 'status install uninstall'
-complete -c nhctl -n '__fish_seen_subcommand_from webui' -a 'service'
-complete -c nhctl -n '__fish_seen_subcommand_from webui; and __fish_seen_subcommand_from service' -a 'status install uninstall'
+complete -c nhctl -n '__fish_seen_subcommand_from webui' -a 'service config tls-init'
+complete -c nhctl -n '__fish_seen_subcommand_from webui; and __fish_seen_subcommand_from service' -a 'status install uninstall restart'
+complete -c nhctl -n '__fish_seen_subcommand_from webui; and __fish_seen_subcommand_from config' -a 'show set'
 complete -c nhctl -n '__fish_seen_subcommand_from core' -a 'status start stop restart persist path update'
 complete -c nhctl -n '__fish_seen_subcommand_from core; and __fish_seen_subcommand_from persist' -a 'status on off'
 complete -c nhctl -n '__fish_seen_subcommand_from core; and __fish_seen_subcommand_from update' -a 'check apply'
@@ -343,8 +354,8 @@ complete -c nhctl -l version -d 'Print version'
 const powershellCompletionScript = `# PowerShell completion for nhctl
 Register-ArgumentCompleter -Native -CommandName nhctl -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
-    $commands = @('tui','webui','status','mode','doctor','diagnose','health','logs','support-bundle','test','probe','preview','apply','restore','hosts','backups','audit','rules','sub','config','proxy','redirect','resolvers','dns','scheduler','cf','ip-update','speed-test','ca','jobs','metrics','state','service','core','update','completion','version','help')
-    $globalFlags = @('--core-url','--allow-insecure-core-url','--core-ipc','--secret-file','--data-dir','--core-bin','--lang','--timeout','--json','--webui-listen','--allow-lan','--webui-trust-proxy','--webui-auth','--webui-token-file','--webui-tls-cert','--webui-tls-key','--help','--version','--fresh','--speed','--commit','--force','--from-backup','--initial','--all','--yes','--file','-o','--out','--id','--cancel','--listen','--pubkey','--show')
+    $commands = @('tui','webui','status','mode','doctor','diagnose','history','alerts','health','logs','support-bundle','test','probe','preview','apply','restore','hosts','backups','audit','rules','sub','config','proxy','redirect','resolvers','dns','scheduler','cf','ip-update','speed-test','ca','jobs','metrics','state','service','core','update','completion','version','help')
+    $globalFlags = @('--core-url','--allow-insecure-core-url','--core-ipc','--secret-file','--data-dir','--core-bin','--lang','--timeout','--json','--webui-listen','--allow-lan','--webui-trust-proxy','--webui-auth','--webui-token-file','--webui-tls-cert','--webui-tls-key','--help','--version','--fresh','--speed','--commit','--force','--from-backup','--initial','--all','--yes','--file','-o','--out','--id','--cancel','--listen','--pubkey','--show','--limit','--clear','--enabled','--provider','--url','--token-file','--chat-id','--events','--cooldown','--out-dir','--hosts','--sni-mode','--mode','--prefer-family','--cdn-provider','--custom-sni','--exclude','--tls-check','--port')
     $tokens = @($commandAst.CommandElements | Select-Object -Skip 1 | ForEach-Object { $_.Extent.Text } | Where-Object { $_ -and $_ -notlike '-*' })
     if ($wordToComplete -and $tokens.Count -gt 0 -and $tokens[-1] -eq $wordToComplete) {
         if ($tokens.Count -eq 1) { $tokens = @() } else { $tokens = $tokens[0..($tokens.Count - 2)] }
@@ -360,21 +371,23 @@ Register-ArgumentCompleter -Native -CommandName nhctl -ScriptBlock {
         switch ($cmd) {
             'logs'       { $candidates = if ($sub -eq 'level') { @('debug','info','warn','error') } elseif ($sub -eq 'file') { @('on','off') } else { @('status','level','file','clear','download') } }
             'log'        { $candidates = if ($sub -eq 'level') { @('debug','info','warn','error') } elseif ($sub -eq 'file') { @('on','off') } else { @('status','level','file','clear','download') } }
-            'config'     { $candidates = if ($sub -eq 'set') { @('proxyListen','proxyHttpListen','loopbackIP','preferFamily','refreshOnStartup','logMaxFileMB','logMaxBackups','proxyResponseHeaderTimeoutSec','dnsServerEnabled','dnsServerListen') } else { @('show','set') } }
-            'rules'      { $candidates = @('list','toggle','group','add','rm','reset','import','export') }
+            'config'     { $candidates = if ($sub -eq 'set') { @('proxyListen','proxyHttpListen','forwardListen','extraPorts','blockQuic','loopbackIP','dualStackLoopback','preferFamily','probeTimeoutMs','probeConcurrency','probeSamples','probeRounds','scoreLatencyWeight','scoreSpeedWeight','proxyAllowAll','refreshOnStartup','logMaxFileMB','logMaxBackups','proxyResponseHeaderTimeoutSec','dnsServerEnabled','dnsServerListen') } else { @('show','set') } }
+            'rules'      { $candidates = @('list','toggle','group','add','patch','edit','rm','reset','import','export') }
             'hosts'      { $candidates = @('status','raw','set-raw','add','flush','apply','restore','backups','backup') }
             'backups'    { $candidates = @('list','show','restore') }
             'backup'     { $candidates = @('list','show','restore') }
-            'proxy'      { $candidates = if ($sub -eq 'sni-mode') { @('auto','real','random','empty','fragment','passthrough') } else { @('status','start','stop','restart','sni-mode','upstreams','sni-cache') } }
+            'proxy'      { $candidates = if ($sub -eq 'sni-mode') { @('auto','real','random','empty','fragment','passthrough') } else { @('status','start','stop','restart','sni-mode','upstreams','sni-cache','stats') } }
+            'alerts'     { $candidates = @('status','set','test') }
+            'alert'      { $candidates = @('status','set','test') }
             'ca'         { $candidates = @('status','init','install','remove','rotate','export') }
             'dns'        { $candidates = if ($sub -eq 'cache') { @('clear') } else { @('resolve','cache') } }
             'state'      { $candidates = @('reset') }
-            'sub'        { $candidates = @('list','add','rm','toggle','preview','sync','sync-all') }
+            'sub'        { $candidates = @('list','add','edit','rm','toggle','preview','sync','sync-all') }
             'scheduler'  { $candidates = @('status','start','stop') }
             'ip-update'  { $candidates = @('status','start','stop','run','config','cf-ips') }
             'speed-test' { $candidates = @('status','start','stop','run','set','config') }
             'service'    { $candidates = @('status','install','uninstall') }
-            'webui'      { $candidates = if ($sub -eq 'service') { @('status','install','uninstall') } else { @('service') } }
+            'webui'      { $candidates = if ($sub -eq 'service') { @('status','install','uninstall','restart') } elseif ($sub -eq 'config') { @('show','set') } else { @('service','config','tls-init') } }
             'core'       { $candidates = if ($sub -eq 'update') { @('check','apply') } elseif ($sub -eq 'persist') { @('status','on','off') } else { @('status','start','stop','restart','persist','path','update') } }
             'update'     { $candidates = @('check','apply') }
             'completion' { $candidates = @('bash','zsh','fish','powershell') }
