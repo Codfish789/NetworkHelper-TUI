@@ -200,7 +200,7 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 		note := fs.String("note", "", "Note ('-' to clear)")
 		enabledStr := fs.String("enabled", "", "Enable/disable rule (true|false)")
 		forceCFStr := fs.String("force-cloudflare", "", "Force Cloudflare pool (true|false)")
-		sniMode := fs.String("sni-mode", "", "SNI mode override (auto|real|random|empty|fragment|passthrough, '-' to clear)")
+		sniMode := fs.String("sni-mode", "", "SNI mode override (auto|real|random|empty|fragment|passthrough|ech, '-' to clear)")
 		mode := fs.String("mode", "", "Mode override (hosts_optimize|sni_guard|combined, '-' to clear)")
 		preferFamily := fs.String("prefer-family", "", "IP family override (dual|ipv4|ipv6|ipv4_only|ipv6_only, '-' to clear)")
 		cdnProvider := fs.String("cdn-provider", "", "CDN provider override ('-' to clear)")
@@ -311,7 +311,7 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 				v = ""
 			}
 			if v != "" && !isValidProxySNIMode(v) {
-				fmt.Fprintf(os.Stderr, "rules patch error: invalid --sni-mode %q (use auto|real|random|empty|fragment|passthrough or '-')\n", *sniMode)
+				fmt.Fprintf(os.Stderr, "rules patch error: invalid --sni-mode %q (use auto|real|random|empty|fragment|passthrough|ech or '-')\n", *sniMode)
 				return 2
 			}
 			patch.SNIMode = &v

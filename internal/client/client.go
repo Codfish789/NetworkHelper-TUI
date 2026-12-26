@@ -28,6 +28,7 @@ const (
 	maxLogDownloadBytes       = 16 << 20
 	maxMetricsBytes           = 4 << 20
 	maxCACertBytes            = 1 << 20
+	maxCABundleBytes          = 8 << 20
 	maxSSEEventBytes          = 4 << 20
 	logBackfillLimit          = 2000
 	defaultRequestTimeout     = 30 * time.Second
@@ -896,9 +897,23 @@ func (c *Client) DownloadCACert(ctx context.Context) ([]byte, error) {
 	return c.doRaw(ctx, c.requestTimeout(), http.MethodGet, "/api/v1/ca/cert", "application/x-pem-file", maxCACertBytes)
 }
 
+func (c *Client) DownloadCABundle(ctx context.Context) ([]byte, error) {
+	return c.doRaw(ctx, c.requestTimeout(), http.MethodGet, "/api/v1/ca/bundle", "application/x-pem-file", maxCABundleBytes)
+}
+
 func (c *Client) CAFirefoxPolicy(ctx context.Context) (FirefoxPolicyResponse, error) {
 	var out FirefoxPolicyResponse
 	return out, c.do(ctx, http.MethodGet, "/api/v1/ca/firefox-policy", nil, &out)
+}
+
+func (c *Client) ApplyFirefoxPolicy(ctx context.Context) (FirefoxPolicyApplyResponse, error) {
+	var out FirefoxPolicyApplyResponse
+	return out, c.do(ctx, http.MethodPost, "/api/v1/ca/firefox-policy/apply", map[string]any{}, &out)
+}
+
+func (c *Client) RemoveFirefoxPolicy(ctx context.Context) (FirefoxPolicyApplyResponse, error) {
+	var out FirefoxPolicyApplyResponse
+	return out, c.do(ctx, http.MethodPost, "/api/v1/ca/firefox-policy/remove", map[string]any{}, &out)
 }
 
 func (c *Client) ResolveDNS(ctx context.Context, domain string, fresh bool) (DNSResolveResponse, error) {
@@ -913,6 +928,16 @@ func (c *Client) ResolveDNS(ctx context.Context, domain string, fresh bool) (DNS
 
 func (c *Client) ClearDNSCache(ctx context.Context) error {
 	return c.do(ctx, http.MethodPost, "/api/v1/dns/cache/clear", map[string]any{}, nil)
+}
+
+func (c *Client) ApplySystemDNS(ctx context.Context) (SystemDNSResult, error) {
+	var out SystemDNSResult
+	return out, c.do(ctx, http.MethodPost, "/api/v1/dns/system/apply", map[string]any{}, &out)
+}
+
+func (c *Client) RestoreSystemDNS(ctx context.Context) (SystemDNSResult, error) {
+	var out SystemDNSResult
+	return out, c.do(ctx, http.MethodPost, "/api/v1/dns/system/restore", map[string]any{}, &out)
 }
 
 func (c *Client) CAInit(ctx context.Context) (CAStatus, error) {
@@ -1168,6 +1193,82 @@ func IsValidHostsHostname(h string) bool {
 		}
 	}
 	return true
+}
+
+// MaxPrivateDomains mirrors NetworkHelper-Core's maximum private/LAN DNS suffix limit.
+const MaxPrivateDomains = 64
+
+// DefaultPrivateDomains mirrors NetworkHelper-Core's default LAN/private DNS suffixes.
+func DefaultPrivateDomains() []string {
+	return []string{"local", "lan", "internal", "home.arpa", "localdomain", "corp", "intranet"}
+}
+
+// ValidatePrivateDomainSuffix validates and normalizes a single lowercase DNS label/suffix
+// matching NetworkHelper-Core's dnsServer.privateDomains rules (no wildcards, max 253 chars, labels 1..63).
+func ValidatePrivateDomainSuffix(raw string) (string, error) {
+	s := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+	if s == "" || len(s) > 253 {
+		return "", fmt.Errorf("invalid privateDomains entry %q: empty or exceeds 253 characters", raw)
+	}
+	labels := strings.Split(s, ".")
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return "", fmt.Errorf("invalid privateDomains entry %q: DNS label length out of bounds", raw)
+		}
+		if lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return "", fmt.Errorf("invalid privateDomains entry %q: must be a lowercase DNS label/suffix", raw)
+		}
+		for i := 0; i < len(lbl); i++ {
+			c := lbl[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return "", fmt.Errorf("invalid privateDomains entry %q: must be a lowercase DNS label/suffix", raw)
+			}
+		}
+	}
+	return s, nil
+}
+
+// ParsePrivateDomains parses a comma-separated list of private DNS suffixes (or "none"/"-"/"clear" to clear).
+func ParsePrivateDomains(raw string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	switch strings.ToLower(trimmed) {
+	case "", "none", "-", "clear":
+		return []string{}, nil
+	}
+	parts := strings.Split(trimmed, ",")
+	seen := make(map[string]bool, len(parts))
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		norm, err := ValidatePrivateDomainSuffix(p)
+		if err != nil {
+			return nil, err
+		}
+		if !seen[norm] {
+			seen[norm] = true
+			out = append(out, norm)
+		}
+	}
+	if len(out) > MaxPrivateDomains {
+		return nil, fmt.Errorf("privateDomains supports at most %d entries (got %d)", MaxPrivateDomains, len(out))
+	}
+	return out, nil
+}
+
+// IsLoopbackPort53 reports whether addr is a valid loopback host:port targeting port 53 (e.g. 127.0.0.1:53 or [::1]:53).
+func IsLoopbackPort53(addr string) bool {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil || portStr != "53" {
+		return false
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // StreamLogsOptions configures live SSE log streaming behavior.

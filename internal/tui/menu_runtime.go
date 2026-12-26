@@ -9,6 +9,7 @@ import (
 
 	"github.com/Codfish789/NetworkHelper-TUI/internal/client"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/coremgr"
+	"github.com/Codfish789/NetworkHelper-TUI/internal/gitca"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/i18n"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/webui"
 )
@@ -18,6 +19,7 @@ var (
 	tuiWebUIInstallServiceFn   = coremgr.InstallWebUIService
 	tuiWebUIUninstallServiceFn = coremgr.UninstallWebUIService
 	tuiWebUIRestartServiceFn   = coremgr.RestartWebUIService
+	tuiGitCAManager            = gitca.DefaultManager()
 )
 
 func (a *App) menuScheduler(ctx context.Context) {
@@ -215,6 +217,15 @@ func (a *App) menuProxyAndCA(ctx context.Context) {
 		fmt.Fprintln(a.out, "  [!] "+i18n.T(a.lang, "proxy_stop_locked_notice"))
 	}
 	fmt.Fprintln(a.out, i18n.T(a.lang, "ca_header", snap.CA.Exists, snap.CA.SystemTrusted, sanitizeTerminalText(snap.CA.CertPath)))
+	ffPath := snap.CA.FirefoxPolicyPath
+	if ffPath == "" {
+		ffPath = "-"
+	}
+	bundlePath := snap.CA.BundlePath
+	if bundlePath == "" {
+		bundlePath = "-"
+	}
+	fmt.Fprintln(a.out, i18n.T(a.lang, "ca_phase4_line", snap.CA.FirefoxPolicyInstalled, sanitizeTerminalText(ffPath), sanitizeTerminalText(bundlePath)))
 	if snap.Redirect.Supported {
 		fmt.Fprintln(a.out, i18n.T(a.lang, "redirect_header", snap.Redirect.Installed, snap.Redirect.Needed, sanitizeTerminalText(snap.Redirect.LoopbackIP), snap.Redirect.TargetPort))
 	} else {
@@ -233,6 +244,7 @@ func (a *App) menuProxyAndCA(ctx context.Context) {
 	}
 	fmt.Fprintln(a.out, i18n.T(a.lang, "proxy_menu_4"))
 	fmt.Fprintln(a.out, i18n.T(a.lang, "proxy_menu_5"))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "proxy_menu_6"))
 	c, ok := a.prompt(ctx, "proxy> ")
 	if !ok {
 		return
@@ -240,6 +252,25 @@ func (a *App) menuProxyAndCA(ctx context.Context) {
 	switch strings.ToLower(c) {
 	case "t":
 		a.menuProxyStats(ctx)
+		return
+	case "f":
+		res, ferr := a.currentClient().ApplyFirefoxPolicy(ctx)
+		if ferr != nil {
+			a.printOpFailed(ferr)
+		} else {
+			fmt.Fprintln(a.out, i18n.T(a.lang, "ca_firefox_applied", sanitizeTerminalText(res.Path), res.RestartRequired))
+		}
+		return
+	case "x":
+		res, rerr := a.currentClient().RemoveFirefoxPolicy(ctx)
+		if rerr != nil {
+			a.printOpFailed(rerr)
+		} else {
+			fmt.Fprintln(a.out, i18n.T(a.lang, "ca_firefox_removed", sanitizeTerminalText(res.Path)))
+		}
+		return
+	case "g":
+		a.menuGitCATrust(ctx)
 		return
 	case "1":
 		_, err = a.currentClient().ProxyStart(ctx)
@@ -278,9 +309,9 @@ func (a *App) menuProxyAndCA(ctx context.Context) {
 		}
 		mode := strings.ToLower(strings.TrimSpace(modeRaw))
 		switch mode {
-		case "auto", "real", "random", "empty", "fragment", "passthrough":
+		case "auto", "real", "random", "empty", "fragment", "passthrough", "ech":
 		default:
-			fmt.Fprintf(a.out, "Invalid proxy SNI mode: %q (use auto|real|random|empty|fragment|passthrough)\n", sanitizeTerminalText(modeRaw))
+			fmt.Fprintf(a.out, "Invalid proxy SNI mode: %q (use auto|real|random|empty|fragment|passthrough|ech)\n", sanitizeTerminalText(modeRaw))
 			return
 		}
 		if _, perr := a.currentClient().PatchConfig(ctx, map[string]any{
@@ -438,6 +469,65 @@ func (a *App) menuCoreAndService(ctx context.Context) {
 	}
 }
 
+func (a *App) menuGitCATrust(ctx context.Context) {
+	mgr := tuiGitCAManager
+	if mgr == nil {
+		mgr = gitca.DefaultManager()
+	}
+	for {
+		st := mgr.Status(ctx)
+		ver := st.GitVersion
+		if ver == "" {
+			ver = "-"
+		}
+		backend := st.SSLBackend
+		if backend == "" {
+			backend = "(unset)"
+		}
+		caInfo := st.SSLCAInfo
+		if caInfo == "" {
+			caInfo = "(unset)"
+		}
+		fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "gitca_header", st.GitAvailable, sanitizeTerminalText(ver)))
+		fmt.Fprintf(a.out, "  sslBackend : %s | sslCAInfo : %s\n", sanitizeTerminalText(backend), sanitizeTerminalText(caInfo))
+		fmt.Fprintf(a.out, "  Managed    : %v (%s) | Bundle : %s (exists=%v)\n",
+			st.Managed, sanitizeTerminalText(st.ManagedMode), sanitizeTerminalText(st.BundlePath), st.BundleExists)
+		if st.Error != "" {
+			fmt.Fprintf(a.out, "  Error      : %s\n", sanitizeTerminalText(st.Error))
+		}
+		fmt.Fprintln(a.out, i18n.T(a.lang, "gitca_menu"))
+		c, ok := a.prompt(ctx, "git-ca> ")
+		if !ok || strings.EqualFold(c, "b") || c == "" {
+			return
+		}
+		switch strings.ToLower(strings.TrimSpace(c)) {
+		case "1":
+			res, err := mgr.Apply(ctx, a.currentClient().DownloadCABundle, gitca.ApplyOptions{})
+			if err != nil {
+				a.printOpFailed(err)
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "gitca_applied", sanitizeTerminalText(res.Mode), sanitizeTerminalText(res.Message)))
+			}
+		case "2":
+			res, err := mgr.Apply(ctx, a.currentClient().DownloadCABundle, gitca.ApplyOptions{UseBundle: true})
+			if err != nil {
+				a.printOpFailed(err)
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "gitca_applied", sanitizeTerminalText(res.Mode), sanitizeTerminalText(res.Message)))
+			}
+		case "3":
+			res, err := mgr.Remove(ctx)
+			if err != nil {
+				a.printOpFailed(err)
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "gitca_removed", sanitizeTerminalText(res.Message)))
+			}
+		case "r":
+			continue
+		}
+	}
+}
+
 func (a *App) menuLocalDNS(ctx context.Context) {
 	for {
 		snap, err := a.currentClient().Snapshot(ctx)
@@ -457,12 +547,48 @@ func (a *App) menuLocalDNS(ctx context.Context) {
 		if listen == "" {
 			listen = "127.0.0.1:5353"
 		}
+		ifacesStr := "(none)"
+		if len(ds.SystemDNSInterfaces) > 0 {
+			clean := make([]string, 0, len(ds.SystemDNSInterfaces))
+			for _, it := range ds.SystemDNSInterfaces {
+				clean = append(clean, sanitizeTerminalText(it))
+			}
+			ifacesStr = strings.Join(clean, ", ")
+		}
+		privDoms := ds.PrivateDomains
+		if len(privDoms) == 0 {
+			if cfgMap, ok := snap.Config["dnsServer"].(map[string]any); ok {
+				if arr, ok := cfgMap["privateDomains"].([]any); ok {
+					for _, item := range arr {
+						if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+							privDoms = append(privDoms, strings.TrimSpace(s))
+						}
+					}
+				}
+			}
+		}
+		domsStr := "(none)"
+		if len(privDoms) > 0 {
+			clean := make([]string, 0, len(privDoms))
+			for _, d := range privDoms {
+				clean = append(clean, sanitizeTerminalText(d))
+			}
+			domsStr = strings.Join(clean, ", ")
+		}
+
 		fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "dns_header", ds.Running, ds.Enabled, sanitizeTerminalText(listen)))
 		fmt.Fprintln(a.out, i18n.T(a.lang, "dns_stats_line", ds.Queries, ds.RuleHits, ds.HTTPSSuppressed))
+		fmt.Fprintln(a.out, i18n.T(a.lang, "dns_sysdns_line", a.onOffLabel(ds.AutoConfigureSystemDNS), a.onOffLabel(ds.SystemDNSActive), ifacesStr))
+		if ds.SystemDNSError != "" {
+			fmt.Fprintf(a.out, "  System DNS Error : %s\n", sanitizeTerminalText(ds.SystemDNSError))
+		}
+		fmt.Fprintln(a.out, i18n.T(a.lang, "dns_private_line", a.onOffLabel(ds.AllowPrivateForward), ds.PrivateForwarded, domsStr))
 		if ds.LastError != "" {
 			fmt.Fprintf(a.out, "  Last Error : %s\n", sanitizeTerminalText(ds.LastError))
 		}
 		fmt.Fprintln(a.out, i18n.T(a.lang, "dns_menu", a.onOffLabel(!ds.Enabled)))
+		fmt.Fprintln(a.out, i18n.T(a.lang, "dns_menu_2", a.onOffLabel(!ds.AutoConfigureSystemDNS)))
+		fmt.Fprintln(a.out, i18n.T(a.lang, "dns_menu_3", a.onOffLabel(!ds.AllowPrivateForward)))
 		c, ok := a.prompt(ctx, "dns> ")
 		if !ok || strings.EqualFold(c, "b") || c == "" {
 			return
@@ -498,6 +624,70 @@ func (a *App) menuLocalDNS(ctx context.Context) {
 				a.printOpFailed(perr)
 			} else {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "dns_listen_saved", sanitizeTerminalText(addr)))
+			}
+		case "3":
+			next := !ds.AutoConfigureSystemDNS
+			if next && !client.IsLoopbackPort53(listen) {
+				fmt.Fprintln(a.out, "  [!] "+i18n.T(a.lang, "dns_sysdns_port53_required"))
+				continue
+			}
+			if _, perr := a.currentClient().PatchConfig(ctx, map[string]any{
+				"expectedVersion": snap.ConfigVersion,
+				"dnsServer":       map[string]any{"autoConfigureSystemDns": next},
+			}); perr != nil {
+				a.printOpFailed(perr)
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "dns_sysdns_toggled", a.onOffLabel(next)))
+			}
+		case "4":
+			res, aerr := a.currentClient().ApplySystemDNS(ctx)
+			if aerr != nil {
+				a.printOpFailed(aerr)
+			} else if res.Error != "" {
+				a.printOpFailed(fmt.Errorf("%s", res.Error))
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "dns_sysdns_applied", sanitizeTerminalText(strings.Join(res.Interfaces, ", "))))
+			}
+		case "5":
+			res, rerr := a.currentClient().RestoreSystemDNS(ctx)
+			if rerr != nil {
+				a.printOpFailed(rerr)
+			} else if res.Error != "" {
+				a.printOpFailed(fmt.Errorf("%s", res.Error))
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "dns_sysdns_restored"))
+			}
+		case "6":
+			next := !ds.AllowPrivateForward
+			if _, perr := a.currentClient().PatchConfig(ctx, map[string]any{
+				"expectedVersion": snap.ConfigVersion,
+				"dnsServer":       map[string]any{"allowPrivateForward": next},
+			}); perr != nil {
+				a.printOpFailed(perr)
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "dns_private_toggled", a.onOffLabel(next)))
+			}
+		case "7":
+			rawDoms, ok := a.prompt(ctx, i18n.T(a.lang, "dns_private_domains_prompt", domsStr))
+			if !ok {
+				return
+			}
+			trimmed := strings.TrimSpace(rawDoms)
+			if trimmed == "" {
+				continue
+			}
+			doms, derr := client.ParsePrivateDomains(trimmed)
+			if derr != nil {
+				a.printOpFailed(derr)
+				continue
+			}
+			if _, perr := a.currentClient().PatchConfig(ctx, map[string]any{
+				"expectedVersion": snap.ConfigVersion,
+				"dnsServer":       map[string]any{"privateDomains": doms},
+			}); perr != nil {
+				a.printOpFailed(perr)
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "dns_private_domains_saved", len(doms)))
 			}
 		case "r":
 			continue

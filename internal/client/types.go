@@ -81,23 +81,47 @@ type ResolverConfig struct {
 }
 
 type DNSServerConfig struct {
-	Enabled bool   `yaml:"enabled" json:"enabled"`
-	Listen  string `yaml:"listen" json:"listen"`
+	Enabled                bool     `yaml:"enabled" json:"enabled"`
+	Listen                 string   `yaml:"listen" json:"listen"`
+	AutoConfigureSystemDNS bool     `yaml:"autoConfigureSystemDns" json:"autoConfigureSystemDns"`
+	AllowPrivateForward    bool     `yaml:"allowPrivateForward" json:"allowPrivateForward"`
+	PrivateDomains         []string `yaml:"privateDomains,omitempty" json:"privateDomains,omitempty"`
 }
 
 type DNSServerPatch struct {
-	Enabled *bool   `json:"enabled,omitempty"`
-	Listen  *string `json:"listen,omitempty"`
+	Enabled                *bool     `json:"enabled,omitempty"`
+	Listen                 *string   `json:"listen,omitempty"`
+	AutoConfigureSystemDNS *bool     `json:"autoConfigureSystemDns,omitempty"`
+	AllowPrivateForward    *bool     `json:"allowPrivateForward,omitempty"`
+	PrivateDomains         *[]string `json:"privateDomains,omitempty"`
 }
 
 type DNSServerStatus struct {
-	Running         bool   `json:"running"`
-	Enabled         bool   `json:"enabled"`
-	Listen          string `json:"listen"`
-	Queries         int64  `json:"queries"`
-	RuleHits        int64  `json:"ruleHits"`
-	HTTPSSuppressed int64  `json:"httpsSuppressed,omitempty"`
-	LastError       string `json:"lastError,omitempty"`
+	Running                bool     `json:"running"`
+	Enabled                bool     `json:"enabled"`
+	Listen                 string   `json:"listen"`
+	AutoConfigureSystemDNS bool     `json:"autoConfigureSystemDns"`
+	AllowPrivateForward    bool     `json:"allowPrivateForward"`
+	PrivateDomains         []string `json:"privateDomains,omitempty"`
+	SystemDNSActive        bool     `json:"systemDnsActive"`
+	SystemDNSInterfaces    []string `json:"systemDnsInterfaces,omitempty"`
+	SystemDNSError         string   `json:"systemDnsError,omitempty"`
+	Queries                int64    `json:"queries"`
+	RuleHits               int64    `json:"ruleHits"`
+	HTTPSSuppressed        int64    `json:"httpsSuppressed,omitempty"`
+	PrivateForwarded       int64    `json:"privateForwarded"`
+	LastError              string   `json:"lastError,omitempty"`
+}
+
+type SystemDNSResult struct {
+	Applied         bool     `json:"applied"`
+	Restored        bool     `json:"restored"`
+	Active          bool     `json:"active"`
+	Interfaces      []string `json:"interfaces,omitempty"`
+	OriginalServers []string `json:"originalServers,omitempty"`
+	BackupPath      string   `json:"backupPath,omitempty"`
+	Message         string   `json:"message,omitempty"`
+	Error           string   `json:"error,omitempty"`
 }
 
 type ProbePatch struct {
@@ -253,7 +277,7 @@ type ProxyConfig struct {
 	ForwardListen            string   `yaml:"forwardListen,omitempty" json:"forwardListen,omitempty"`
 	ExtraPorts               []int    `yaml:"extraPorts,omitempty" json:"extraPorts,omitempty"`
 	BlockQUIC                bool     `yaml:"blockQuic,omitempty" json:"blockQuic,omitempty"`
-	SNIMode                  string   `yaml:"sniMode" json:"sniMode"` // auto | real | random | empty | fragment | passthrough
+	SNIMode                  string   `yaml:"sniMode" json:"sniMode"` // auto | real | random | empty | fragment | passthrough | ech
 	CADir                    string   `yaml:"caDir,omitempty" json:"caDir,omitempty"`
 	NSSUser                  string   `yaml:"nssUser,omitempty" json:"nssUser,omitempty"`
 	NSSDataHome              string   `yaml:"nssDataHome,omitempty" json:"nssDataHome,omitempty"`
@@ -775,6 +799,16 @@ type FirefoxPolicyResponse struct {
 	CertPath   string            `json:"certPath"`
 }
 
+type FirefoxPolicyApplyResponse struct {
+	Applied         bool   `json:"applied"`
+	Removed         bool   `json:"removed"`
+	Installed       bool   `json:"installed"`
+	Path            string `json:"path,omitempty"`
+	CertPath        string `json:"certPath,omitempty"`
+	Message         string `json:"message,omitempty"`
+	RestartRequired bool   `json:"restartRequired"`
+}
+
 type ProbeHistoryPoint struct {
 	Timestamp    time.Time `json:"timestamp"`
 	Kind         string    `json:"kind"` // probe | apply | speedtest | health
@@ -791,22 +825,25 @@ type DiagnosticsHistoryResponse struct {
 }
 
 type CAStatus struct {
-	CADir             string    `json:"caDir"`
-	CertPath          string    `json:"certPath"`
-	KeyPath           string    `json:"keyPath"`
-	Exists            bool      `json:"exists"`
-	Valid             bool      `json:"valid"`
-	PermissionsSafe   bool      `json:"permissionsSafe"`
-	Subject           string    `json:"subject,omitempty"`
-	NotBefore         time.Time `json:"notBefore,omitzero"`
-	NotAfter          time.Time `json:"notAfter,omitzero"`
-	FingerprintSHA256 string    `json:"fingerprintSha256,omitempty"`
-	SystemTrusted     bool      `json:"systemTrusted"`
-	SystemUntrusted   bool      `json:"systemUntrusted,omitempty"`
-	SystemTrustDetail string    `json:"systemTrustDetail,omitempty"`
-	NSSTrusted        bool      `json:"nssTrusted"`
-	NSSDetail         string    `json:"nssDetail,omitempty"`
-	Error             string    `json:"error,omitempty"`
+	CADir                  string    `json:"caDir"`
+	CertPath               string    `json:"certPath"`
+	KeyPath                string    `json:"keyPath"`
+	BundlePath             string    `json:"bundlePath,omitempty"`
+	Exists                 bool      `json:"exists"`
+	Valid                  bool      `json:"valid"`
+	PermissionsSafe        bool      `json:"permissionsSafe"`
+	Subject                string    `json:"subject,omitempty"`
+	NotBefore              time.Time `json:"notBefore,omitzero"`
+	NotAfter               time.Time `json:"notAfter,omitzero"`
+	FingerprintSHA256      string    `json:"fingerprintSha256,omitempty"`
+	SystemTrusted          bool      `json:"systemTrusted"`
+	SystemUntrusted        bool      `json:"systemUntrusted,omitempty"`
+	SystemTrustDetail      string    `json:"systemTrustDetail,omitempty"`
+	NSSTrusted             bool      `json:"nssTrusted"`
+	NSSDetail              string    `json:"nssDetail,omitempty"`
+	FirefoxPolicyInstalled bool      `json:"firefoxPolicyInstalled"`
+	FirefoxPolicyPath      string    `json:"firefoxPolicyPath,omitempty"`
+	Error                  string    `json:"error,omitempty"`
 }
 
 type RedirectStatus struct {

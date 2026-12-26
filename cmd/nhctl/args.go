@@ -112,6 +112,7 @@ func canonicalCommandName(raw string) string {
 var subcommandValueFlagsByScope = map[[2]string]map[string]bool{
 	{"mode", ""}: {
 		"proxy-sni-mode": true,
+		"sni-mode":       true,
 	},
 	{"audit", ""}: {
 		"limit": true,
@@ -298,6 +299,11 @@ var subcommandValueFlagsByScope = map[[2]string]map[string]bool{
 		"cancel": true,
 	},
 	{"ca", "export"}: {
+		"o":   true,
+		"out": true,
+	},
+	{"ca", "bundle"}: {
+		"o":   true,
 		"out": true,
 	},
 	{"backups", ""}: {

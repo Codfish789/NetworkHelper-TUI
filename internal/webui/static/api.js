@@ -571,6 +571,24 @@
     return Number.isInteger(port) && port >= 1 && port <= 65535;
   }
 
+  function isLoopbackPort53(raw) {
+    const trimmed = String(raw ?? "").trim();
+    if (!isValidLoopbackListen(trimmed)) return false;
+    const colonIdx = trimmed.lastIndexOf(":");
+    return Number(trimmed.slice(colonIdx + 1)) === 53;
+  }
+
+  function isValidPrivateDomainSuffix(raw) {
+    const s = String(raw ?? "").trim().toLowerCase().replace(/\.+$/, "");
+    if (!s || s.length > 253 || s.includes("*") || /\s/.test(s)) return false;
+    const labels = s.split(".");
+    for (const label of labels) {
+      if (!label || label.length > 63) return false;
+      if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) return false;
+    }
+    return true;
+  }
+
   function extractLogFieldEntries(fields) {
     if (!fields || typeof fields !== "object" || Array.isArray(fields)) return [];
     const keys = Object.keys(fields).sort();
@@ -1073,8 +1091,26 @@
     return api("GET", `/api/v1/diagnostics/history${q}`, undefined, { signal });
   }
 
+  const caBundleUrl = "/api/v1/ca/bundle";
+
   async function caFirefoxPolicy(signal) {
     return api("GET", "/api/v1/ca/firefox-policy", undefined, { signal });
+  }
+
+  async function applyFirefoxPolicy() {
+    return api("POST", "/api/v1/ca/firefox-policy/apply", {});
+  }
+
+  async function removeFirefoxPolicy() {
+    return api("POST", "/api/v1/ca/firefox-policy/remove", {});
+  }
+
+  async function applySystemDNS() {
+    return api("POST", "/api/v1/dns/system/apply", {});
+  }
+
+  async function restoreSystemDNS() {
+    return api("POST", "/api/v1/dns/system/restore", {});
   }
 
   async function testAlerts() {
@@ -1499,8 +1535,29 @@
       systemTrusted: false,
       nssTrusted: false,
       certPath: "",
+      bundlePath: "",
+      firefoxPolicyInstalled: false,
+      firefoxPolicyPath: "",
       ...(next.ca || {}),
     };
+    if (next.dnsServer) {
+      next.dnsServer = {
+        running: false,
+        enabled: false,
+        listen: "",
+        queries: 0,
+        ruleHits: 0,
+        httpsSuppressed: 0,
+        autoConfigureSystemDns: false,
+        allowPrivateForward: true,
+        systemDnsActive: false,
+        systemDnsError: "",
+        privateForwarded: 0,
+        ...(next.dnsServer || {}),
+        privateDomains: asArray(next.dnsServer?.privateDomains),
+        systemDnsInterfaces: asArray(next.dnsServer?.systemDnsInterfaces),
+      };
+    }
     next.redirect = {
       supported: false,
       needed: false,
@@ -1816,6 +1873,7 @@
       "job.started", "job.progress", "job.canceling", "job.completed", "job.failed", "job.canceled",
       "rule.probed", "rules.updated", "config.updated", "hosts.applied", "hosts.restored",
       "proxy.started", "proxy.stopped", "ca.updated", "redirect.updated", "cloudflare.updated",
+      "dns.updated",
       "scheduler.started", "scheduler.stopped", "scheduler.event",
       "speedtest.event",
       "subscriptions.updated", "subscription.synced",
@@ -1860,6 +1918,8 @@
     isPassthroughMode,
     redactSecretsDeep,
     isValidLoopbackListen,
+    isLoopbackPort53,
+    isValidPrivateDomainSuffix,
     extractLogFieldEntries,
     formatLogFields,
     mergeLogsEntries,
@@ -1884,7 +1944,12 @@
     proxyStats,
     resetProxyStats,
     diagnosticsHistory,
+    caBundleUrl,
     caFirefoxPolicy,
+    applyFirefoxPolicy,
+    removeFirefoxPolicy,
+    applySystemDNS,
+    restoreSystemDNS,
     testAlerts,
     restartWebUI,
     loadWebUIConfig,

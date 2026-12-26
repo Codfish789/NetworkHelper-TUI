@@ -38,9 +38,9 @@
 | **狀態、模式與設定** | `status`, `mode`, `config`, `version` |
 | **最佳化與 Hosts** | `test`, `preview`, `apply`, `hosts`, `restore`, `backups`, `state` |
 | **規則與訂閱** | `rules`（`list`/`toggle`/`group`/`add`/`patch`/`rm`/`reset`/`import`/`export`）, `sub`（`list`/`add`/`edit`/`toggle`/`preview`/`rm`/`sync`/`sync-all`） |
-| **代理、CA 與 CDN 節點池** | `proxy`（`status`/`start`/`stop`/`restart`/`sni-mode`/`upstreams`/`sni-cache`/`stats`）, `redirect`, `ca`, `cf`（8 家內建 CDN + 自訂） |
+| **代理、CA 與 CDN 節點池** | `proxy`（`status`/`start`/`stop`/`restart`/`sni-mode`/`upstreams`/`sni-cache`/`stats`）, `redirect`, `ca`（`status`/`install`/`remove`/`rotate`/`bundle`/`firefox`/`git`）, `cf`（8 家內建 CDN + 自訂） |
 | **自動化與告警** | `scheduler`, `ip-update`, `speed-test`, `alerts`（`status`/`set`/`test`） |
-| **診斷與遙測** | `diagnose`, `history`, `dns`, `resolvers`, `health`, `doctor`, `logs`, `jobs`, `metrics`, `support-bundle`, `audit` |
+| **診斷與遙測** | `diagnose`, `history`, `dns`（`resolve`/`cache`/`server`/`system`）, `resolvers`, `health`, `doctor`, `logs`, `jobs`, `metrics`, `support-bundle`, `audit` |
 | **執行期、WebUI 與更新** | `core`, `service`, `webui`（`service`/`config`/`tls-init`）, `update`, `completion` |
 
 常用範例：

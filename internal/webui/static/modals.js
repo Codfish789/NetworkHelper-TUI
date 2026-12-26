@@ -427,6 +427,7 @@
                   <option value="empty" ${initSniMode === "empty" ? "selected" : ""}>${esc(t("proxy.strategyEmpty"))}</option>
                   <option value="fragment" ${initSniMode === "fragment" ? "selected" : ""}>${esc(t("proxy.strategyFragment"))}</option>
                   <option value="passthrough" ${initSniMode === "passthrough" ? "selected" : ""}>${esc(t("proxy.strategyPassthrough"))}</option>
+                  <option value="ech" ${initSniMode === "ech" ? "selected" : ""}>${esc(t("proxy.strategyEch"))}</option>
                 </select>
               </label>
             </div>

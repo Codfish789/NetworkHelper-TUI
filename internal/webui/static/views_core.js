@@ -23,7 +23,10 @@
     copyText,
     toast,
     api,
+    caBundleUrl,
     caFirefoxPolicy,
+    applyFirefoxPolicy,
+    removeFirefoxPolicy,
     hasAnyDirtyForm,
     updateDirtyIndicators,
     loadBackups,
@@ -1487,7 +1490,7 @@
     const raw = (typeof snap.config?.proxy?.sniMode === "string" && snap.config.proxy.sniMode)
       ? snap.config.proxy.sniMode
       : snap.proxy?.sniMode;
-    return ["auto", "real", "random", "empty", "fragment", "passthrough"].includes(raw) ? raw : "auto";
+    return ["auto", "real", "random", "empty", "fragment", "passthrough", "ech"].includes(raw) ? raw : "auto";
   }
 
   function renderProxyView(root) {
@@ -1503,6 +1506,8 @@
     const certTone = !ca.exists ? "neutral" : (ca.systemTrusted ? "success" : "warn");
     const certLabel = !ca.exists ? t("proxy.certMissing") : (ca.systemTrusted ? t("proxy.certTrusted") : t("proxy.certUntrusted"));
     const caCertPath = ca.certPath || "networkhelper-root-ca.pem";
+    const caBundlePath = ca.bundlePath || "";
+    const runtimeCaPath = caBundlePath || caCertPath;
     const caExpiryStr = formatShortTime(ca.notAfter);
 
     const allowedDomains = asArray(snap.config?.proxy?.allowedDomains)
@@ -1525,9 +1530,9 @@
     const ffPolicy = state.firefoxPolicy;
 
     const caHints = [
-      { label: "Python (requests / pip)", cmd: `REQUESTS_CA_BUNDLE="${caCertPath}"` },
-      { label: "Node.js", cmd: `NODE_EXTRA_CA_CERTS="${caCertPath}"` },
-      { label: "Git", cmd: `git config --global http.sslCAInfo "${caCertPath}"` },
+      { label: "Python (requests / pip)", cmd: `REQUESTS_CA_BUNDLE="${runtimeCaPath}"` },
+      { label: "Node.js", cmd: `NODE_EXTRA_CA_CERTS="${runtimeCaPath}"` },
+      { label: "Git", cmd: `git config --global http.sslCAInfo "${runtimeCaPath}"` },
       { label: "Firefox (policies.json)", cmd: '{"policies":{"Certificates":{"ImportEnterpriseRoots":true}}}' },
     ];
 
@@ -1650,6 +1655,7 @@
                   { id: "empty", label: t("proxy.strategyEmpty") },
                   { id: "fragment", label: t("proxy.strategyFragment") },
                   { id: "passthrough", label: t("proxy.strategyPassthrough"), title: t("proxy.strategyPassthroughHint") },
+                  { id: "ech", label: t("proxy.strategyEch"), title: t("proxy.strategyEchHint") },
                 ].map((opt) => `
                   <button type="button" class="nh-seg-btn" role="tab" data-sni-strategy="${esc(opt.id)}" aria-selected="${strategy === opt.id ? "true" : "false"}" ${opt.disabled ? "disabled" : ""} ${opt.title ? `title="${esc(opt.title)}"` : ""}>${esc(opt.label)}</button>
                 `).join("")}
@@ -1675,6 +1681,7 @@
               <span class="nh-badge nh-badge-${certTone}"><span class="nh-dot"></span>${esc(certLabel)}</span>
               ${!ca.exists ? `<button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="caInit">${icon("key", "", 13)}<span>${esc(t("proxy.certInit"))}</span></button>` : ""}
               ${ca.exists ? `<button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="caDownload">${icon("download", "", 13)}<span>${esc(t("proxy.certDownloadPem"))}</span></button>` : ""}
+              ${ca.exists ? `<button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="caDownloadBundle">${icon("download", "", 13)}<span>${esc(t("proxy.certDownloadBundle"))}</span></button>` : ""}
               ${!ca.systemTrusted
                 ? `<button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="caInstall">${icon("shieldCheck", "", 13)}<span>${esc(t("proxy.certInstall"))}</span></button>`
                 : `
@@ -1719,14 +1726,30 @@
                   </div>
                 ` : ""}
               </div>
+              ${caBundlePath ? `
+                <div class="nh-flex-between" id="caBundlePathRow">
+                  <span class="mono truncate" title="${esc(caBundlePath)}" style="font-size:11px"><strong style="color:var(--text);font-weight:500">${esc(t("proxy.certBundlePath"))}:</strong> ${esc(caBundlePath)}</span>
+                  <button type="button" class="nh-btn nh-btn-ghost nh-btn-xs" id="btnCopyCaBundlePath">${icon("copy", "", 12)}<span>${esc(t("common.copy"))}</span></button>
+                </div>
+              ` : ""}
               <div class="nh-stack-sm" style="padding-top:4px;border-top:1px solid var(--divider)">
                 <div class="nh-flex-between">
-                  <span style="font-size:11.5px;font-weight:500;color:var(--text)">${esc(t("proxy.firefoxPolicyTitle"))}</span>
+                  <div class="nh-flex-row" style="gap:8px;min-width:0">
+                    <span style="font-size:11.5px;font-weight:500;color:var(--text)">${esc(t("proxy.firefoxPolicyTitle"))}</span>
+                    <span id="firefoxPolicyBadge" class="nh-badge ${ca.firefoxPolicyInstalled ? "nh-badge-success" : "nh-badge-neutral"}"><span class="nh-dot"></span>${esc(ca.firefoxPolicyInstalled ? t("proxy.firefoxPolicyInstalled") : t("proxy.firefoxPolicyNotInstalled"))}</span>
+                  </div>
                   <div class="nh-flex-row" style="gap:6px">
+                    <button type="button" class="nh-btn ${ca.firefoxPolicyInstalled ? "nh-btn-secondary" : "nh-btn-primary"} nh-btn-xs" id="btnApplyFirefoxPolicy">${icon("shieldCheck", "", 12)}<span>${esc(ca.firefoxPolicyInstalled ? t("proxy.firefoxPolicyReinstall") : t("proxy.firefoxPolicyApply"))}</span></button>
+                    ${ca.firefoxPolicyInstalled ? `<button type="button" class="nh-btn nh-btn-ghost nh-btn-xs" id="btnRemoveFirefoxPolicy">${icon("trash", "", 12)}<span>${esc(t("proxy.firefoxPolicyRemove"))}</span></button>` : ""}
                     <button type="button" class="nh-btn nh-btn-secondary nh-btn-xs" id="btnLoadFirefoxPolicy">${icon("code", "", 12)}<span>${esc(t("proxy.firefoxPolicyLoad"))}</span></button>
                     ${ffPolicy?.policyJson ? `<button type="button" class="nh-btn nh-btn-ghost nh-btn-xs" id="btnCopyFirefoxPolicy">${icon("copy", "", 12)}<span>${esc(t("common.copy"))}</span></button>` : ""}
                   </div>
                 </div>
+                ${ca.firefoxPolicyPath ? `
+                  <div id="firefoxPolicyPathRow" class="mono truncate" title="${esc(ca.firefoxPolicyPath)}" style="font-size:11px;color:var(--text-secondary)">
+                    <strong style="color:var(--text);font-weight:500">${esc(t("proxy.firefoxPolicyPathLabel"))}:</strong> ${esc(ca.firefoxPolicyPath)}
+                  </div>
+                ` : ""}
                 ${ffPolicy?.policyJson ? `
                   <div id="firefoxPolicyBox" class="nh-stack-sm" style="gap:6px">
                     <pre class="nh-pre-box" style="max-height:140px;padding:8px 10px;font-size:11px">${esc(ffPolicy.policyJson)}</pre>
@@ -1911,7 +1934,37 @@
       };
     }
 
-    // Firefox Enterprise Policy snippet
+    // Firefox Enterprise Policy snippet & one-click apply/remove
+    if ($("btnApplyFirefoxPolicy")) {
+      $("btnApplyFirefoxPolicy").onclick = async () => {
+        const btn = $("btnApplyFirefoxPolicy");
+        btn.disabled = true;
+        try {
+          const res = await applyFirefoxPolicy();
+          toast(res?.restartRequired ? t("toast.firefoxPolicyAppliedRestart") : t("toast.firefoxPolicyApplied"));
+          await loadSnapshot();
+        } catch (e) {
+          toast(t("toast.actionFailed", { error: e.message }), true);
+        } finally {
+          btn.disabled = false;
+        }
+      };
+    }
+    if ($("btnRemoveFirefoxPolicy")) {
+      $("btnRemoveFirefoxPolicy").onclick = async () => {
+        const btn = $("btnRemoveFirefoxPolicy");
+        btn.disabled = true;
+        try {
+          await removeFirefoxPolicy();
+          toast(t("toast.firefoxPolicyRemoved"));
+          await loadSnapshot();
+        } catch (e) {
+          toast(t("toast.actionFailed", { error: e.message }), true);
+        } finally {
+          btn.disabled = false;
+        }
+      };
+    }
     if ($("btnLoadFirefoxPolicy")) {
       $("btnLoadFirefoxPolicy").onclick = async () => {
         try {
@@ -1998,6 +2051,19 @@
           toast(t("toast.actionFailed", { error: e.message }), true);
         }
       };
+    }
+    if ($("caDownloadBundle")) {
+      $("caDownloadBundle").onclick = async () => {
+        try {
+          const pem = await api("GET", caBundleUrl, undefined, { rawText: true });
+          downloadFile("networkhelper-ca-bundle.pem", pem, "application/x-pem-file");
+        } catch (e) {
+          toast(t("toast.actionFailed", { error: e.message }), true);
+        }
+      };
+    }
+    if ($("btnCopyCaBundlePath")) {
+      $("btnCopyCaBundlePath").onclick = () => copyText(caBundlePath, t("common.copied"));
     }
     if ($("caRotate")) {
       $("caRotate").onclick = () => {

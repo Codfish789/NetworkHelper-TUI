@@ -1823,3 +1823,291 @@ test("Phase-3 Parity: Live Domain Traffic, SVG Trend Chart, expandable probe can
   W.renderSettingsView(root);
   assert.equal(elements.get("btnRestartWebUI").disabled, true, "Restart WebUI button must be disabled when unauthenticated");
 });
+
+// ---------------------------------------------------------------------------
+// 13. Phase-4 Parity: ECH Strategy & Diagnose use_ech, Combined CA Bundle & One-Click Firefox Policy,
+//     System DNS Auto-Switch (loopback :53), Private/LAN DNS Forwarding & 3-Way Conflict Rebase
+// ---------------------------------------------------------------------------
+test("Phase-4 Parity: ECH strategy, Diagnostics use_ech, CA bundle & Firefox Policy apply/remove, System DNS & Private Forwarding + 3-way rebase", async () => {
+  const calls = [];
+  let configVersion = 20;
+  let ffInstalled = false;
+  let sysDnsActive = false;
+  let sysDnsInterfaces = [];
+  let conflictOnce = false;
+  const sampleBundle = "-----BEGIN CERTIFICATE-----\nMIIBUNDLETEST==\n-----END CERTIFICATE-----\n";
+
+  const { window, elements, sseListeners, appendedLog } = createMockEnv({
+    fetchImpl: async (url, init = {}) => {
+      const method = init.method || "GET";
+      const parsedBody = init.body ? JSON.parse(init.body) : undefined;
+      calls.push({ method, url, body: parsedBody });
+      if (url === "/api/v1/snapshot") {
+        const snap = window.NH_WEBUI.state.snapshot;
+        snap.configVersion = configVersion;
+        snap.ca.firefoxPolicyInstalled = ffInstalled;
+        snap.dnsServer.systemDnsActive = sysDnsActive;
+        snap.dnsServer.systemDnsInterfaces = sysDnsInterfaces;
+        return { ok: true, status: 200, text: async () => JSON.stringify(snap) };
+      }
+      if (url === "/api/v1/ca/bundle" && method === "GET") {
+        return { ok: true, status: 200, text: async () => sampleBundle };
+      }
+      if (url === "/api/v1/ca/firefox-policy/apply" && method === "POST") {
+        ffInstalled = true;
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            applied: true,
+            installed: true,
+            path: "/etc/firefox/policies/policies.json",
+            certPath: "/var/lib/networkhelper/ca.crt",
+            restartRequired: true,
+          }),
+        };
+      }
+      if (url === "/api/v1/ca/firefox-policy/remove" && method === "POST") {
+        ffInstalled = false;
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            removed: true,
+            installed: false,
+            path: "/etc/firefox/policies/policies.json",
+          }),
+        };
+      }
+      if (url === "/api/v1/dns/system/apply" && method === "POST") {
+        sysDnsActive = true;
+        sysDnsInterfaces = ["eth0", "wlan0"];
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ applied: true, active: true, interfaces: sysDnsInterfaces }),
+        };
+      }
+      if (url === "/api/v1/dns/system/restore" && method === "POST") {
+        sysDnsActive = false;
+        sysDnsInterfaces = [];
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({ restored: true, active: false }),
+        };
+      }
+      if (url === "/api/v1/diagnostics/domain" && method === "POST") {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            domain: "crypto.cloudflare.com",
+            verdict: "sni_blocked",
+            echSupported: true,
+            recommendedAction: "use_ech",
+            durationMs: 55,
+            resolvedIps: ["162.159.135.42"],
+            strategies: [
+              { strategy: "real", ok: false, errorKind: "reset" },
+              { strategy: "ech", ok: true, latencyMs: 21.3 },
+            ],
+          }),
+        };
+      }
+      if (url === "/api/v1/config" && method === "PATCH") {
+        if (conflictOnce) {
+          conflictOnce = false;
+          configVersion++;
+          window.NH_WEBUI.state.snapshot.configVersion = configVersion;
+          window.NH_WEBUI.state.snapshot.config.logging.maxFileMB = 33;
+          return {
+            ok: false,
+            status: 409,
+            text: async () => JSON.stringify({ error: { code: "VERSION_CONFLICT", message: "version mismatch" } }),
+          };
+        }
+        configVersion++;
+        if (parsedBody?.proxySniMode) {
+          window.NH_WEBUI.state.snapshot.config.proxy.sniMode = parsedBody.proxySniMode;
+          window.NH_WEBUI.state.snapshot.proxy.sniMode = parsedBody.proxySniMode;
+        }
+        if (parsedBody?.dnsServer) {
+          window.NH_WEBUI.state.snapshot.config.dnsServer = {
+            ...(window.NH_WEBUI.state.snapshot.config.dnsServer || {}),
+            ...parsedBody.dnsServer,
+          };
+          window.NH_WEBUI.state.snapshot.dnsServer = {
+            ...(window.NH_WEBUI.state.snapshot.dnsServer || {}),
+            ...parsedBody.dnsServer,
+          };
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ version: configVersion }) };
+      }
+      if (url === "/webui/sse-ticket") {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ ticket: "tk-p4" }) };
+      }
+      return { ok: true, status: 200, text: async () => "{}" };
+    },
+  });
+
+  const W = window.NH_WEBUI;
+  const root = elements.get("viewContainer");
+
+  // 1. api.js Phase-4 helpers & SSE dns.updated registration
+  assert.equal(W.caBundleUrl, "/api/v1/ca/bundle");
+  assert.equal(W.isLoopbackPort53("127.0.0.1:53"), true);
+  assert.equal(W.isLoopbackPort53("[::1]:53"), true);
+  assert.equal(W.isLoopbackPort53("127.0.0.1:5353"), false);
+  assert.equal(W.isLoopbackPort53("0.0.0.0:53"), false);
+  assert.equal(W.isValidPrivateDomainSuffix("home.arpa"), true);
+  assert.equal(W.isValidPrivateDomainSuffix("*.lan"), false);
+  assert.equal(W.isValidPrivateDomainSuffix("bad..label"), false);
+
+  const snap = makeBaseSnapshot();
+  snap.configVersion = configVersion;
+  snap.ca.bundlePath = "/var/lib/networkhelper/ca-bundle.pem";
+  snap.ca.firefoxPolicyInstalled = false;
+  snap.ca.firefoxPolicyPath = "/etc/firefox/policies/policies.json";
+  snap.config.logging = { ...(snap.config.logging || {}), maxFileMB: 10, maxBackups: 5 };
+  snap.config.dnsServer = {
+    enabled: true,
+    listen: "127.0.0.1:5353",
+    autoConfigureSystemDns: false,
+    allowPrivateForward: true,
+    privateDomains: ["local", "lan"],
+  };
+  snap.dnsServer = {
+    running: true,
+    enabled: true,
+    listen: "127.0.0.1:5353",
+    queries: 120,
+    ruleHits: 30,
+    httpsSuppressed: 6,
+    autoConfigureSystemDns: false,
+    allowPrivateForward: true,
+    privateDomains: ["local", "lan"],
+    systemDnsActive: false,
+    systemDnsInterfaces: [],
+    privateForwarded: 19,
+  };
+  W.state.snapshot = snap;
+  await W.connectSSE();
+  assert.ok(sseListeners.has("dns.updated"), "SSE must subscribe to dns.updated");
+
+  // 2. Proxy View: 7 SNI strategies including ECH, combined CA bundle hints + download, one-click Firefox Policy apply/remove
+  W.state.activeView = "proxy";
+  W.state.proxyCaHintsOpen = true;
+  W.renderView = () => W.renderProxyView(root);
+  W.renderProxyView(root);
+
+  const strategyBtns = root.querySelectorAll("[data-sni-strategy]").map((b) => b.dataset.sniStrategy);
+  assert.deepEqual(strategyBtns, ["auto", "real", "random", "empty", "fragment", "passthrough", "ech"]);
+  assert.ok(root.innerHTML.includes("/var/lib/networkhelper/ca-bundle.pem"), "Proxy CA hints must display combined bundlePath");
+  assert.ok(root.innerHTML.includes("REQUESTS_CA_BUNDLE=&quot;/var/lib/networkhelper/ca-bundle.pem&quot;"));
+  assert.ok(root.innerHTML.includes("NODE_EXTRA_CA_CERTS=&quot;/var/lib/networkhelper/ca-bundle.pem&quot;"));
+  assert.ok(root.innerHTML.includes("git config --global http.sslCAInfo &quot;/var/lib/networkhelper/ca-bundle.pem&quot;"));
+  assert.ok(root.innerHTML.includes("/etc/firefox/policies/policies.json"));
+
+  // Click ECH strategy
+  calls.length = 0;
+  await root.querySelectorAll('[data-sni-strategy="ech"]')[0].onclick();
+  assert.ok(calls.some((c) => c.method === "PATCH" && c.url === "/api/v1/config" && c.body.proxySniMode === "ech"));
+
+  // Download combined CA bundle
+  await elements.get("caDownloadBundle").onclick();
+  assert.ok(calls.some((c) => c.method === "GET" && c.url === "/api/v1/ca/bundle"));
+  assert.ok(appendedLog.some((a) => a.download === "networkhelper-ca-bundle.pem"));
+
+  // One-click Install & Remove Firefox Policy
+  await elements.get("btnApplyFirefoxPolicy").onclick();
+  assert.ok(calls.some((c) => c.method === "POST" && c.url === "/api/v1/ca/firefox-policy/apply"));
+  assert.ok(elements.get("btnRemoveFirefoxPolicy"), "expected Remove Policy button after install");
+  await elements.get("btnRemoveFirefoxPolicy").onclick();
+  assert.ok(calls.some((c) => c.method === "POST" && c.url === "/api/v1/ca/firefox-policy/remove"));
+
+  // 3. Rule Editor Modal: ECH option selectable and submitted
+  calls.length = 0;
+  W.openRuleEditorModal(null);
+  assert.ok(elements.get("modalBody").innerHTML.includes('value="ech"'), "Rule Editor must include ech SNI option");
+  elements.get("rmId").value = "ech-rule";
+  elements.get("rmName").value = "ECH Site";
+  elements.get("rmDomains").value = "ech.example.com";
+  elements.get("rmSniMode").value = "ech";
+  await elements.get("btnRuleModalSave").onclick();
+  const echRuleCall = calls.find((c) => c.method === "POST" && c.url === "/api/v1/rules");
+  assert.ok(echRuleCall && echRuleCall.body.sniMode === "ech");
+
+  // 4. Activity -> Diagnostics: ech strategy table & recommendedAction === "use_ech" one-click apply
+  W.state.activeView = "activity";
+  W.state.activityTab = "diagnostics";
+  W.state.snapshot.config.proxy.sniMode = "auto";
+  W.state.snapshot.proxy.sniMode = "auto";
+  W.renderView = () => W.renderActivityPageView(root);
+  W.renderActivityPageView(root);
+
+  calls.length = 0;
+  elements.get("diagDomainInput").value = "crypto.cloudflare.com";
+  elements.get("diagDomainInput").dispatchEvent("input");
+  await elements.get("btnDiagDomainRun").onclick();
+  assert.ok(root.innerHTML.includes("ech 21.3 ms"), "expected ech strategy latency in Test a Domain output");
+  assert.equal(elements.get("btnDiagRecommendedAction")?.dataset?.diagAction, "use_ech");
+  await elements.get("btnDiagRecommendedAction").onclick();
+  assert.ok(calls.some((c) => c.method === "PATCH" && c.url === "/api/v1/config" && c.body.proxySniMode === "ech"));
+
+  // 5. Settings -> Local DNS Forwarder: loopback :53 validation, Private/LAN forwarding, System DNS Apply/Restore, 3-way rebase
+  W.state.activeView = "settings";
+  W.state.settingsAdvancedOpen = true;
+  W.renderView = () => W.renderSettingsView(root);
+  W.renderSettingsView(root);
+  assert.ok(root.innerHTML.includes("19 private forwarded"), "expected privateForwarded counter rendered");
+
+  // Reject autoConfigureSystemDns when listen is :5353
+  calls.length = 0;
+  elements.get("advDnsAutoSystem").onclick();
+  await elements.get("advSave").onclick();
+  assert.equal(calls.filter((c) => c.method === "PATCH").length, 0, "autoConfigureSystemDns must reject port 5353");
+  assert.ok(!elements.get("advErrorBanner").classList.contains("hidden"));
+
+  // Reject autoConfigureSystemDns when listen is 0.0.0.0:53 (non-loopback)
+  elements.get("advDnsListen").value = "0.0.0.0:53";
+  elements.get("advDnsListen").dispatchEvent("input");
+  await elements.get("advSave").onclick();
+  assert.equal(calls.filter((c) => c.method === "PATCH").length, 0, "autoConfigureSystemDns must reject non-loopback 0.0.0.0:53");
+
+  // Reject wildcard private domain suffix *.lan
+  elements.get("advDnsListen").value = "127.0.0.1:53";
+  elements.get("advDnsListen").dispatchEvent("input");
+  elements.get("advDnsPrivateDomains").value = "*.lan, corp";
+  elements.get("advDnsPrivateDomains").dispatchEvent("input");
+  await elements.get("advSave").onclick();
+  assert.equal(calls.filter((c) => c.method === "PATCH").length, 0, "privateDomains must reject wildcard *.lan");
+
+  // Save valid loopback :53 + autoConfigureSystemDns + allowPrivateForward + privateDomains with 3-way conflict rebase!
+  conflictOnce = true;
+  elements.get("advDnsAllowPrivate").onclick();
+  elements.get("advDnsPrivateDomains").value = "corp, intranet, home.arpa";
+  elements.get("advDnsPrivateDomains").dispatchEvent("input");
+  await elements.get("advSave").onclick();
+
+  const dnsPatches = calls.filter((c) => c.method === "PATCH" && c.url === "/api/v1/config");
+  assert.equal(dnsPatches.length, 2, "expected 409 conflict followed by automatic non-conflicting 3-way rebase retry");
+  assert.deepEqual(dnsPatches[1].body.dnsServer, {
+    listen: "127.0.0.1:53",
+    autoConfigureSystemDns: true,
+    allowPrivateForward: false,
+    privateDomains: ["corp", "intranet", "home.arpa"],
+  });
+
+  // Apply & Restore System DNS buttons update live badge & interfaces
+  calls.length = 0;
+  await elements.get("btnDnsSystemApply").onclick();
+  assert.ok(calls.some((c) => c.method === "POST" && c.url === "/api/v1/dns/system/apply"));
+  assert.ok(root.innerHTML.includes("eth0, wlan0"), "expected live System DNS interfaces rendered");
+  await elements.get("btnDnsSystemRestore").onclick();
+  assert.ok(calls.some((c) => c.method === "POST" && c.url === "/api/v1/dns/system/restore"));
+
+  // 6. Hard Invariant: Home still has ZERO Preview Changes button
+  W.renderHomeView(root);
+  assert.ok(!root.innerHTML.includes("Preview Changes"), "Home must never render a Preview Changes button");
+});

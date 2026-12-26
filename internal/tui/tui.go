@@ -409,10 +409,18 @@ func (a *App) renderDashboard(snap client.Snapshot, err error) {
 			sanitizeTerminalText(snap.Hosts.Path), snap.Hosts.EntryCount, hostsPerm, sanitizeTerminalText(snap.Hosts.Mode))
 		fmt.Fprintf(a.out, "  %-16s: %d / %d (%d groups · %d subscriptions)\n", i18n.T(a.lang, "rules_status"), enabled, len(snap.Rules), len(snap.Groups), len(snap.Subscriptions))
 		fmt.Fprintf(a.out, "  %-16s: %s\n", i18n.T(a.lang, "proxy_status"), proxyState)
-		if snap.DNSServer.Enabled || snap.DNSServer.Running || snap.DNSServer.Listen != "" {
+		if snap.DNSServer.Enabled || snap.DNSServer.Running || snap.DNSServer.Listen != "" || snap.DNSServer.SystemDNSActive {
 			dnsState := i18n.T(a.lang, "stopped")
 			if snap.DNSServer.Running {
-				dnsState = fmt.Sprintf("%s (%s, queries=%d, hits=%d)", i18n.T(a.lang, "running"), sanitizeTerminalText(snap.DNSServer.Listen), snap.DNSServer.Queries, snap.DNSServer.RuleHits)
+				sysTag := ""
+				if snap.DNSServer.SystemDNSActive {
+					sysTag = ", sysDNS=ON"
+				}
+				privTag := ""
+				if snap.DNSServer.PrivateForwarded > 0 {
+					privTag = fmt.Sprintf(", privFwd=%d", snap.DNSServer.PrivateForwarded)
+				}
+				dnsState = fmt.Sprintf("%s (%s, queries=%d, hits=%d%s%s)", i18n.T(a.lang, "running"), sanitizeTerminalText(snap.DNSServer.Listen), snap.DNSServer.Queries, snap.DNSServer.RuleHits, sysTag, privTag)
 			} else if snap.DNSServer.Listen != "" {
 				dnsState = fmt.Sprintf("%s (%s)", i18n.T(a.lang, "stopped"), sanitizeTerminalText(snap.DNSServer.Listen))
 			}

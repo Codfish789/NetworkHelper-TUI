@@ -1108,9 +1108,12 @@ a:focus-visible {
 
 .nh-segmented-responsive {
   max-width: 100%;
-  overflow-x: auto;
-  -webkit-overflow-scrolling: touch;
-  scrollbar-width: thin;
+  flex-wrap: wrap;
+  overflow-x: visible;
+}
+
+.nh-segmented-responsive .nh-seg-btn {
+  padding: 5px 10px;
 }
 
 .nh-split-pane-first {

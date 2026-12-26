@@ -6,7 +6,7 @@
 
 | Version | Supported |
 | :--- | :---: |
-| `1.8.x` | Yes |
+| `1.9.x` | Yes |
 
 ## Reporting a Vulnerability
 

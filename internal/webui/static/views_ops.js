@@ -21,6 +21,8 @@
     isPassthroughMode,
     redactSecretsDeep,
     isValidLoopbackListen,
+    isLoopbackPort53,
+    isValidPrivateDomainSuffix,
     extractLogFieldEntries,
     formatLogFields,
     downloadFile,
@@ -37,6 +39,8 @@
     proxyStats,
     resetProxyStats,
     diagnosticsHistory,
+    applySystemDNS,
+    restoreSystemDNS,
     testAlerts,
     restartWebUI,
     fetchLogs,
@@ -461,6 +465,9 @@
         proxyResponseHeaderTimeoutSec: "settings.advResponseHeaderTimeout",
         dnsServerEnabled: "settings.advDnsServerTitle",
         dnsServerListen: "settings.advDnsServerListen",
+        dnsAutoConfigureSystemDns: "settings.advDnsAutoSystemTitle",
+        dnsAllowPrivateForward: "settings.advDnsAllowPrivateTitle",
+        dnsPrivateDomains: "settings.advDnsPrivateDomainsLabel",
       },
       extractFromSnapshot(snap) {
         const cfgSched = snap?.config?.scheduler || {};
@@ -468,22 +475,57 @@
         const cfgLog = snap?.config?.logging || {};
         const cfgProxy = snap?.config?.proxy || {};
         const cfgDns = snap?.config?.dnsServer || {};
+        const stDns = snap?.dnsServer || {};
         const rawFam = String(cfgProbe.preferFamily || "dual").toLowerCase();
         const preferFamily = ["dual", "ipv4", "ipv6", "ipv4_only", "ipv6_only"].includes(rawFam) ? rawFam : "dual";
+        const rawPriv = Array.isArray(cfgDns.privateDomains)
+          ? cfgDns.privateDomains
+          : (Array.isArray(stDns.privateDomains) ? stDns.privateDomains : []);
+        const dnsPrivateDomains = rawPriv
+          .map((d) => String(d || "").trim().toLowerCase().replace(/\.+$/, ""))
+          .filter(Boolean);
         return {
           refreshOnStartup: typeof cfgSched.refreshOnStartup === "boolean" ? cfgSched.refreshOnStartup : Boolean(snap?.scheduler?.refreshOnStartup),
           preferFamily,
           logMaxFileMB: typeof cfgLog.maxFileMB === "number" && cfgLog.maxFileMB >= 1 ? cfgLog.maxFileMB : (snap?.logging?.maxFileMB ?? 10),
           logMaxBackups: typeof cfgLog.maxBackups === "number" && cfgLog.maxBackups >= 1 ? cfgLog.maxBackups : (snap?.logging?.maxBackups ?? 5),
           proxyResponseHeaderTimeoutSec: typeof cfgProxy.responseHeaderTimeoutSec === "number" && cfgProxy.responseHeaderTimeoutSec >= 0 ? cfgProxy.responseHeaderTimeoutSec : 120,
-          dnsServerEnabled: typeof cfgDns.enabled === "boolean" ? cfgDns.enabled : Boolean(snap?.dnsServer?.enabled),
-          dnsServerListen: String(cfgDns.listen || snap?.dnsServer?.listen || "127.0.0.1:53").trim() || "127.0.0.1:53",
+          dnsServerEnabled: typeof cfgDns.enabled === "boolean" ? cfgDns.enabled : Boolean(stDns.enabled),
+          dnsServerListen: String(cfgDns.listen || stDns.listen || "127.0.0.1:53").trim() || "127.0.0.1:53",
+          dnsAutoConfigureSystemDns: typeof cfgDns.autoConfigureSystemDns === "boolean" ? cfgDns.autoConfigureSystemDns : Boolean(stDns.autoConfigureSystemDns),
+          dnsAllowPrivateForward: typeof cfgDns.allowPrivateForward === "boolean"
+            ? cfgDns.allowPrivateForward
+            : (typeof stDns.allowPrivateForward === "boolean" ? stDns.allowPrivateForward : true),
+          dnsPrivateDomains,
         };
       },
       isMounted() {
-        return Boolean($("advRefreshStartup") && $("advPreferFamily") && $("advLogMaxMB") && $("advLogBackups") && $("advProxyRespTimeout") && $("advDnsEnabled") && $("advDnsListen"));
+        return Boolean(
+          $("advRefreshStartup") &&
+          $("advPreferFamily") &&
+          $("advLogMaxMB") &&
+          $("advLogBackups") &&
+          $("advProxyRespTimeout") &&
+          $("advDnsEnabled") &&
+          $("advDnsListen") &&
+          $("advDnsAutoSystem") &&
+          $("advDnsAllowPrivate") &&
+          $("advDnsPrivateDomains")
+        );
       },
       readDOM() {
+        const rawPriv = String($("advDnsPrivateDomains")?.value || "").trim();
+        const dnsPrivateDomains = [];
+        const seenPriv = new Set();
+        if (rawPriv && rawPriv.toLowerCase() !== "none" && rawPriv !== "-") {
+          for (const tok of rawPriv.split(/[,\s]+/)) {
+            const clean = tok.trim().toLowerCase().replace(/\.+$/, "");
+            if (clean && !seenPriv.has(clean)) {
+              seenPriv.add(clean);
+              dnsPrivateDomains.push(clean);
+            }
+          }
+        }
         return {
           refreshOnStartup: readSwitchChecked("advRefreshStartup"),
           preferFamily: String($("advPreferFamily")?.value || "dual"),
@@ -492,6 +534,9 @@
           proxyResponseHeaderTimeoutSec: parseStrictInt($("advProxyRespTimeout")?.value ?? ""),
           dnsServerEnabled: readSwitchChecked("advDnsEnabled"),
           dnsServerListen: String($("advDnsListen")?.value || "").trim(),
+          dnsAutoConfigureSystemDns: readSwitchChecked("advDnsAutoSystem"),
+          dnsAllowPrivateForward: readSwitchChecked("advDnsAllowPrivate"),
+          dnsPrivateDomains,
         };
       },
       validate(v) {
@@ -510,6 +555,18 @@
         } else if (listen && !isValidLoopbackListen(listen)) {
           return t("settings.validationDnsServerListen");
         }
+        if (v.dnsAutoConfigureSystemDns && !isLoopbackPort53(listen)) {
+          return t("settings.validationDnsAutoSystemPort53");
+        }
+        const privList = asArray(v.dnsPrivateDomains);
+        if (privList.length > 64) {
+          return t("settings.validationDnsPrivateDomainsMax");
+        }
+        for (const dom of privList) {
+          if (!isValidPrivateDomainSuffix(dom)) {
+            return t("settings.validationDnsPrivateDomainInvalid", { domain: dom });
+          }
+        }
         return "";
       },
       applyToDOM(v) {
@@ -520,6 +577,9 @@
         if ($("advProxyRespTimeout")) $("advProxyRespTimeout").value = String(v.proxyResponseHeaderTimeoutSec ?? 120);
         writeSwitchChecked("advDnsEnabled", v.dnsServerEnabled);
         if ($("advDnsListen")) $("advDnsListen").value = v.dnsServerListen || "127.0.0.1:53";
+        writeSwitchChecked("advDnsAutoSystem", v.dnsAutoConfigureSystemDns);
+        writeSwitchChecked("advDnsAllowPrivate", v.dnsAllowPrivateForward);
+        if ($("advDnsPrivateDomains")) $("advDnsPrivateDomains").value = asArray(v.dnsPrivateDomains).join(", ");
       },
       buildPatch(changed, expectedVersion) {
         const patch = { expectedVersion };
@@ -528,10 +588,19 @@
         if (changed.logMaxFileMB !== undefined) patch.logMaxFileMB = changed.logMaxFileMB;
         if (changed.logMaxBackups !== undefined) patch.logMaxBackups = changed.logMaxBackups;
         if (changed.proxyResponseHeaderTimeoutSec !== undefined) patch.proxyResponseHeaderTimeoutSec = changed.proxyResponseHeaderTimeoutSec;
-        if (changed.dnsServerEnabled !== undefined || changed.dnsServerListen !== undefined) {
+        const hasDnsChange =
+          changed.dnsServerEnabled !== undefined ||
+          changed.dnsServerListen !== undefined ||
+          changed.dnsAutoConfigureSystemDns !== undefined ||
+          changed.dnsAllowPrivateForward !== undefined ||
+          changed.dnsPrivateDomains !== undefined;
+        if (hasDnsChange) {
           patch.dnsServer = {};
           if (changed.dnsServerEnabled !== undefined) patch.dnsServer.enabled = changed.dnsServerEnabled;
           if (changed.dnsServerListen !== undefined) patch.dnsServer.listen = changed.dnsServerListen || "127.0.0.1:53";
+          if (changed.dnsAutoConfigureSystemDns !== undefined) patch.dnsServer.autoConfigureSystemDns = changed.dnsAutoConfigureSystemDns;
+          if (changed.dnsAllowPrivateForward !== undefined) patch.dnsServer.allowPrivateForward = changed.dnsAllowPrivateForward;
+          if (changed.dnsPrivateDomains !== undefined) patch.dnsServer.privateDomains = changed.dnsPrivateDomains;
         }
         return patch;
       },
@@ -1119,6 +1188,7 @@
     switch (String(action || "").toLowerCase()) {
       case "use_passthrough": return { id: "use_passthrough", label: t("activity.domainActionUsePassthrough"), cls: "nh-btn-primary" };
       case "use_fragment": return { id: "use_fragment", label: t("activity.domainActionUseFragment"), cls: "nh-btn-primary" };
+      case "use_ech": return { id: "use_ech", label: t("activity.domainActionUseEch"), cls: "nh-btn-primary" };
       case "enable_sni_guard": return { id: "enable_sni_guard", label: t("activity.domainActionEnableSniGuard"), cls: "nh-btn-primary" };
       case "refresh_cdn_pool": return { id: "refresh_cdn_pool", label: t("activity.domainActionRefreshCdn"), cls: "nh-btn-secondary" };
       case "check_network": return { id: "check_network", label: t("activity.domainActionCheckNetwork"), cls: "nh-btn-secondary" };
@@ -2174,8 +2244,8 @@
           const btn = $("btnDiagRecommendedAction");
           btn.disabled = true;
           try {
-            if (act === "use_passthrough" || act === "use_fragment") {
-              const sniMode = act === "use_passthrough" ? "passthrough" : "fragment";
+            if (act === "use_passthrough" || act === "use_fragment" || act === "use_ech") {
+              const sniMode = act === "use_passthrough" ? "passthrough" : (act === "use_ech" ? "ech" : "fragment");
               await api("PATCH", "/api/v1/config", {
                 expectedVersion: state.snapshot?.configVersion,
                 proxySniMode: sniMode,
@@ -3067,13 +3137,40 @@
                     <input id="advDnsListen" class="nh-input nh-input-sm mono" style="width:180px" value="${esc(advForm.dnsServerListen)}" placeholder="127.0.0.1:53" />
                   </label>
                   ${dnsSt ? `
-                    <div class="nh-flex-row tabular-nums select-text" style="font-size:11.5px;color:var(--text-secondary)">
+                    <div class="nh-flex-row tabular-nums select-text" style="font-size:11.5px;color:var(--text-secondary);flex-wrap:wrap;gap:8px">
                       <span class="nh-badge ${dnsSt.running ? "nh-badge-success" : "nh-badge-neutral"}"><span class="nh-dot"></span>${esc(dnsSt.running ? t("common.running") : t("common.off"))}</span>
                       <span class="mono">${esc(dnsSt.listen || "—")}</span>
                       <span>${esc(t("settings.advDnsServerStats", { queries: dnsSt.queries || 0, hits: dnsSt.ruleHits || 0 }))}</span>
+                      <span id="advDnsSystemBadge" class="nh-badge ${dnsSt.systemDnsActive ? "nh-badge-success" : "nh-badge-neutral"}"><span class="nh-dot"></span>${esc(dnsSt.systemDnsActive ? t("settings.advDnsSystemActive") : t("settings.advDnsSystemInactive"))}</span>
+                      ${asArray(dnsSt.systemDnsInterfaces).length > 0 ? `<span id="advDnsSystemInterfaces" class="mono" style="font-size:11px;color:var(--text-secondary)">${esc(t("settings.advDnsSystemInterfaces", { interfaces: asArray(dnsSt.systemDnsInterfaces).join(", ") }))}</span>` : ""}
+                      ${(dnsSt.privateForwarded || 0) > 0 ? `<span>${esc(t("settings.advDnsPrivateForwarded", { count: dnsSt.privateForwarded || 0 }))}</span>` : ""}
                       ${dnsSt.lastError ? `<span style="color:var(--danger)" role="alert">${esc(dnsSt.lastError)}</span>` : ""}
                     </div>
+                    ${dnsSt.systemDnsError ? `<div class="nh-alert nh-alert-warn" id="advDnsSystemError" role="alert">${icon("alert", "", 14)}<span>${esc(dnsSt.systemDnsError)}</span></div>` : ""}
                   ` : ""}
+                  <div class="nh-flex-between" style="padding-top:6px;border-top:1px solid var(--divider)">
+                    <div>
+                      <div style="font-size:12.5px;font-weight:500">${esc(t("settings.advDnsAutoSystemTitle"))}</div>
+                      <div style="font-size:11.5px;color:var(--text-secondary)">${esc(t("settings.advDnsAutoSystemDesc"))}</div>
+                    </div>
+                    <div class="nh-flex-row" style="gap:6px">
+                      <button type="button" class="nh-btn nh-btn-secondary nh-btn-xs" id="btnDnsSystemApply">${esc(t("settings.advDnsSystemApply"))}</button>
+                      <button type="button" class="nh-btn nh-btn-ghost nh-btn-xs" id="btnDnsSystemRestore">${esc(t("settings.advDnsSystemRestore"))}</button>
+                      <button type="button" role="switch" id="advDnsAutoSystem" class="nh-switch" aria-checked="${advForm.dnsAutoConfigureSystemDns ? "true" : "false"}" aria-label="${esc(t("settings.advDnsAutoSystemTitle"))}"><span class="nh-switch-thumb"></span></button>
+                    </div>
+                  </div>
+                  <div class="nh-flex-between" style="padding-top:6px;border-top:1px solid var(--divider)">
+                    <div>
+                      <div style="font-size:12.5px;font-weight:500">${esc(t("settings.advDnsAllowPrivateTitle"))}</div>
+                      <div style="font-size:11.5px;color:var(--text-secondary)">${esc(t("settings.advDnsAllowPrivateDesc"))}</div>
+                    </div>
+                    <button type="button" role="switch" id="advDnsAllowPrivate" class="nh-switch" aria-checked="${advForm.dnsAllowPrivateForward ? "true" : "false"}" aria-label="${esc(t("settings.advDnsAllowPrivateTitle"))}"><span class="nh-switch-thumb"></span></button>
+                  </div>
+                  <label class="nh-field" style="padding-top:4px">
+                    <span class="nh-field-label">${esc(t("settings.advDnsPrivateDomainsLabel"))}</span>
+                    <input id="advDnsPrivateDomains" class="nh-input nh-input-sm mono" value="${esc(asArray(advForm.dnsPrivateDomains).join(", "))}" placeholder="local, lan, internal, home.arpa, localdomain, corp, intranet" />
+                    <span style="font-size:11px;color:var(--muted)">${esc(t("settings.advDnsPrivateDomainsHint"))}</span>
+                  </label>
                 </div>
                 <div class="nh-card-subtle nh-stack-sm" style="padding:12px 20px">
                   <div id="advErrorBanner" class="nh-alert nh-alert-danger hidden" role="alert"></div>
@@ -3650,9 +3747,47 @@
         };
       }
       if (state.settingsAdvancedOpen) {
-        bindSettingsFormControls("advanced", ["advPreferFamily", "advLogMaxMB", "advLogBackups", "advProxyRespTimeout", "advDnsListen"], ["advRefreshStartup", "advDnsEnabled"]);
+        bindSettingsFormControls("advanced", ["advPreferFamily", "advLogMaxMB", "advLogBackups", "advProxyRespTimeout", "advDnsListen", "advDnsPrivateDomains"], ["advRefreshStartup", "advDnsEnabled", "advDnsAutoSystem", "advDnsAllowPrivate"]);
         if ($("advDiscard")) $("advDiscard").onclick = () => discardSettingsForm("advanced");
         if ($("advSave")) $("advSave").onclick = () => saveSettingsForm("advanced");
+        if ($("btnDnsSystemApply")) {
+          $("btnDnsSystemApply").onclick = async () => {
+            const btn = $("btnDnsSystemApply");
+            btn.disabled = true;
+            try {
+              const res = await applySystemDNS();
+              if (res?.error) {
+                toast(t("toast.actionFailed", { error: res.error }), true);
+              } else {
+                toast(t("toast.systemDnsApplied"));
+              }
+              await loadSnapshot();
+            } catch (e) {
+              toast(t("toast.actionFailed", { error: e.message }), true);
+            } finally {
+              btn.disabled = false;
+            }
+          };
+        }
+        if ($("btnDnsSystemRestore")) {
+          $("btnDnsSystemRestore").onclick = async () => {
+            const btn = $("btnDnsSystemRestore");
+            btn.disabled = true;
+            try {
+              const res = await restoreSystemDNS();
+              if (res?.error) {
+                toast(t("toast.actionFailed", { error: res.error }), true);
+              } else {
+                toast(t("toast.systemDnsRestored"));
+              }
+              await loadSnapshot();
+            } catch (e) {
+              toast(t("toast.actionFailed", { error: e.message }), true);
+            } finally {
+              btn.disabled = false;
+            }
+          };
+        }
       }
 
       if ($("btnToggleAboutPaths")) {

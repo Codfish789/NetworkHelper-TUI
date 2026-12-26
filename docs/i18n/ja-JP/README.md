@@ -38,9 +38,9 @@
 | **ステータス・モード・設定** | `status`, `mode`, `config`, `version` |
 | **最適化と Hosts** | `test`, `preview`, `apply`, `hosts`, `restore`, `backups`, `state` |
 | **ルールと購読** | `rules`（`list`/`toggle`/`group`/`add`/`patch`/`rm`/`reset`/`import`/`export`）, `sub`（`list`/`add`/`edit`/`toggle`/`preview`/`rm`/`sync`/`sync-all`） |
-| **プロキシ・CA・CDN プール** | `proxy`（`status`/`start`/`stop`/`restart`/`sni-mode`/`upstreams`/`sni-cache`/`stats`）, `redirect`, `ca`, `cf`（8 社の組み込み CDN＋カスタム） |
+| **プロキシ・CA・CDN プール** | `proxy`（`status`/`start`/`stop`/`restart`/`sni-mode`/`upstreams`/`sni-cache`/`stats`）, `redirect`, `ca`（`status`/`install`/`remove`/`rotate`/`bundle`/`firefox`/`git`）, `cf`（8 社の組み込み CDN＋カスタム） |
 | **自動化とアラート** | `scheduler`, `ip-update`, `speed-test`, `alerts`（`status`/`set`/`test`） |
-| **診断とテレメトリ** | `diagnose`, `history`, `dns`, `resolvers`, `health`, `doctor`, `logs`, `jobs`, `metrics`, `support-bundle`, `audit` |
+| **診断とテレメトリ** | `diagnose`, `history`, `dns`（`resolve`/`cache`/`server`/`system`）, `resolvers`, `health`, `doctor`, `logs`, `jobs`, `metrics`, `support-bundle`, `audit` |
 | **ランタイム・WebUI・更新** | `core`, `service`, `webui`（`service`/`config`/`tls-init`）, `update`, `completion` |
 
 主な実行例：

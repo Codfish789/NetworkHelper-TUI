@@ -1,0 +1,171 @@
+package gitca
+
+import (
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+type fakeGit struct {
+	version string
+	cfg     map[string]string
+	calls   [][]string
+}
+
+func newFakeGit() *fakeGit {
+	return &fakeGit{
+		version: "git version 2.47.0",
+		cfg:     map[string]string{},
+	}
+}
+
+func (f *fakeGit) run(_ context.Context, args ...string) (string, string, int, error) {
+	cp := append([]string(nil), args...)
+	f.calls = append(f.calls, cp)
+	if len(args) == 1 && args[0] == "--version" {
+		if f.version == "" {
+			return "", "git: command not found", -1, errors.New("executable file not found")
+		}
+		return f.version + "\n", "", 0, nil
+	}
+	if len(args) >= 4 && args[0] == "config" && args[1] == "--global" {
+		switch args[2] {
+		case "--get":
+			if v, ok := f.cfg[args[3]]; ok {
+				return v + "\n", "", 0, nil
+			}
+			return "", "", 1, errors.New("exit status 1")
+		case "--unset-all":
+			if _, ok := f.cfg[args[3]]; !ok {
+				return "", "", 5, errors.New("exit status 5")
+			}
+			delete(f.cfg, args[3])
+			return "", "", 0, nil
+		default:
+			if len(args) == 4 {
+				f.cfg[args[2]] = args[3]
+				return "", "", 0, nil
+			}
+		}
+	}
+	return "", "unsupported fake git args", 2, errors.New("unsupported fake git args")
+}
+
+func TestGitCAWindowsSchannelApplyStatusRemove(t *testing.T) {
+	fg := newFakeGit()
+	cfgDir := t.TempDir()
+	mgr := &Manager{
+		RunGit:        fg.run,
+		UserConfigDir: func() (string, error) { return cfgDir, nil },
+		GOOS:          "windows",
+	}
+
+	ctx := context.Background()
+	st0 := mgr.Status(ctx)
+	if !st0.GitAvailable || st0.Managed {
+		t.Fatalf("unexpected initial status: %+v", st0)
+	}
+
+	res, err := mgr.Apply(ctx, nil, ApplyOptions{})
+	if err != nil {
+		t.Fatalf("Apply (windows schannel): %v", err)
+	}
+	if !res.Applied || res.Mode != "schannel" || fg.cfg["http.sslBackend"] != "schannel" {
+		t.Fatalf("unexpected apply result: %+v cfg=%+v", res, fg.cfg)
+	}
+
+	st1 := mgr.Status(ctx)
+	if !st1.Managed || st1.ManagedMode != "schannel" || st1.SSLBackend != "schannel" {
+		t.Fatalf("unexpected managed status: %+v", st1)
+	}
+
+	rem, err := mgr.Remove(ctx)
+	if err != nil {
+		t.Fatalf("Remove: %v", err)
+	}
+	if !rem.Removed || fg.cfg["http.sslBackend"] != "" {
+		t.Fatalf("unexpected remove result: %+v cfg=%+v", rem, fg.cfg)
+	}
+}
+
+func TestGitCALinuxBundleApplyAndPreserveCustomCAInfo(t *testing.T) {
+	fg := newFakeGit()
+	cfgDir := t.TempDir()
+	mgr := &Manager{
+		RunGit:        fg.run,
+		UserConfigDir: func() (string, error) { return cfgDir, nil },
+		GOOS:          "linux",
+	}
+
+	ctx := context.Background()
+	mockPEM := []byte("-----BEGIN CERTIFICATE-----\nTESTCERTDATA\n-----END CERTIFICATE-----\n")
+	res, err := mgr.Apply(ctx, func(context.Context) ([]byte, error) {
+		return mockPEM, nil
+	}, ApplyOptions{})
+	if err != nil {
+		t.Fatalf("Apply (linux bundle): %v", err)
+	}
+	expectedPath := filepath.Join(cfgDir, "networkhelper", "ca-bundle.pem")
+	if !res.Applied || res.Mode != "bundle" || res.BundlePath != expectedPath || fg.cfg["http.sslCAInfo"] != expectedPath {
+		t.Fatalf("unexpected bundle apply result: %+v cfg=%+v", res, fg.cfg)
+	}
+	raw, err := os.ReadFile(expectedPath)
+	if err != nil || string(raw) != string(mockPEM) {
+		t.Fatalf("bundle file mismatch: err=%v raw=%q", err, string(raw))
+	}
+	if runtime.GOOS != "windows" {
+		info, _ := os.Stat(expectedPath)
+		if info.Mode().Perm() != 0o644 {
+			t.Fatalf("expected 0644 permissions on bundle, got %o", info.Mode().Perm())
+		}
+	}
+
+	st := mgr.Status(ctx)
+	if !st.Managed || st.ManagedMode != "bundle" || !st.BundleExists {
+		t.Fatalf("expected managed bundle status, got %+v", st)
+	}
+
+	// Simulate user overwriting http.sslCAInfo with an unrelated custom CA path: Remove MUST NOT clobber it!
+	fg.cfg["http.sslCAInfo"] = "/etc/corp/custom-ca.pem"
+	rem, err := mgr.Remove(ctx)
+	if err != nil {
+		t.Fatalf("Remove with custom sslCAInfo: %v", err)
+	}
+	if !rem.PreservedCustomCAInfo || fg.cfg["http.sslCAInfo"] != "/etc/corp/custom-ca.pem" {
+		t.Fatalf("Remove clobbered unrelated custom http.sslCAInfo: rem=%+v cfg=%+v", rem, fg.cfg)
+	}
+	if _, err := os.Stat(expectedPath); !os.IsNotExist(err) {
+		t.Fatalf("expected managed bundle file removed, got err=%v", err)
+	}
+
+	// Re-apply and cleanly remove when managed
+	if _, err := mgr.Apply(ctx, func(context.Context) ([]byte, error) { return mockPEM, nil }, ApplyOptions{}); err != nil {
+		t.Fatalf("re-Apply: %v", err)
+	}
+	rem2, err := mgr.Remove(ctx)
+	if err != nil {
+		t.Fatalf("Remove managed: %v", err)
+	}
+	if !rem2.Removed || rem2.PreservedCustomCAInfo || fg.cfg["http.sslCAInfo"] != "" {
+		t.Fatalf("expected clean unset of managed http.sslCAInfo: rem=%+v cfg=%+v", rem2, fg.cfg)
+	}
+}
+
+func TestGitCARejectsPrivateKeyInBundle(t *testing.T) {
+	fg := newFakeGit()
+	mgr := &Manager{
+		RunGit:        fg.run,
+		UserConfigDir: func() (string, error) { return t.TempDir(), nil },
+		GOOS:          "linux",
+	}
+	_, err := mgr.Apply(context.Background(), func(context.Context) ([]byte, error) {
+		return []byte("-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----\n"), nil
+	}, ApplyOptions{})
+	if err == nil || !strings.Contains(err.Error(), "private key") {
+		t.Fatalf("expected private key rejection, got err=%v", err)
+	}
+}

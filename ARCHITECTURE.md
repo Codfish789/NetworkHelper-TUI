@@ -16,7 +16,7 @@ cmd/nhctl                     CLI & interactive TUI entrypoint (pre/post-subcomm
    ├─ internal/safefs         No-follow regular-file readers and bounded filesystem helpers
    ├─ internal/termutil       Terminal ANSI/VT escape-sequence sanitization and formatting helpers
    ├─ internal/i18n           Embedded 4-locale message catalog (en-US, zh-CN, zh-TW, ja-JP)
-   └─ internal/buildinfo      Build version (1.8.x), commit, date, and Control API protocol compatibility metadata
+   └─ internal/buildinfo      Build version (1.9.x), commit, date, and Control API protocol compatibility metadata
 ```
 
 ## Working Principles & Decoupling Guarantee

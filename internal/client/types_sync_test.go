@@ -3,8 +3,16 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -357,5 +365,312 @@ func TestAPIv1Phase3StructSyncAndClientMethods(t *testing.T) {
 	}
 	if !alertTestCalled || !alResp.Sent || alResp.Provider != "webhook" || alResp.StatusCode != 200 {
 		t.Fatalf("unexpected TestAlerts response: %+v", alResp)
+	}
+}
+
+func parseCoreStructJSONTags(t *testing.T, typesPath string) map[string]map[string]string {
+	t.Helper()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, typesPath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse Core types.go (%s): %v", typesPath, err)
+	}
+	out := map[string]map[string]string{}
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			ts, ok := spec.(*ast.TypeSpec)
+			if !ok {
+				continue
+			}
+			st, ok := ts.Type.(*ast.StructType)
+			if !ok {
+				continue
+			}
+			fields := map[string]string{}
+			for _, f := range st.Fields.List {
+				tagVal := ""
+				if f.Tag != nil {
+					rawTag, uerr := strconv.Unquote(f.Tag.Value)
+					if uerr == nil {
+						tagVal = reflect.StructTag(rawTag).Get("json")
+					}
+				}
+				for _, name := range f.Names {
+					if name.IsExported() {
+						fields[name.Name] = tagVal
+					}
+				}
+			}
+			out[ts.Name.Name] = fields
+		}
+	}
+	return out
+}
+
+func assertStructMatchesCoreTags(t *testing.T, coreStructs map[string]map[string]string, coreName string, tuiSample any) {
+	t.Helper()
+	coreFields, ok := coreStructs[coreName]
+	if !ok {
+		t.Fatalf("Core pkg/api/v1/types.go missing struct %s", coreName)
+	}
+	rt := reflect.TypeOf(tuiSample)
+	if rt.Kind() == reflect.Pointer {
+		rt = rt.Elem()
+	}
+	tuiFields := map[string]string{}
+	for i := 0; i < rt.NumField(); i++ {
+		sf := rt.Field(i)
+		if !sf.IsExported() {
+			continue
+		}
+		tuiFields[sf.Name] = sf.Tag.Get("json")
+	}
+	for fname, ctag := range coreFields {
+		ttag, exists := tuiFields[fname]
+		if !exists {
+			t.Errorf("TUI %s missing Core field %s (json:%q)", rt.Name(), fname, ctag)
+			continue
+		}
+		if ttag != ctag {
+			t.Errorf("TUI %s.%s json tag mismatch: got %q, Core has %q", rt.Name(), fname, ttag, ctag)
+		}
+	}
+	for fname, ttag := range tuiFields {
+		if _, exists := coreFields[fname]; !exists {
+			t.Errorf("TUI %s has extra field %s (json:%q) not in Core %s", rt.Name(), fname, ttag, coreName)
+		}
+	}
+}
+
+func TestAPIv1Phase4StructSyncAndClientMethods(t *testing.T) {
+	// 1. 100% reflection/AST field-tag match against ../NetworkHelper-Core/pkg/api/v1/types.go
+	coreTypesCandidates := []string{
+		filepath.Join("..", "..", "..", "NetworkHelper-Core", "pkg", "api", "v1", "types.go"),
+		filepath.Join("..", "NetworkHelper-Core", "pkg", "api", "v1", "types.go"),
+	}
+	coreTypesPath := ""
+	for _, cand := range coreTypesCandidates {
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			coreTypesPath = cand
+			break
+		}
+	}
+	if coreTypesPath != "" {
+		coreStructs := parseCoreStructJSONTags(t, coreTypesPath)
+		assertStructMatchesCoreTags(t, coreStructs, "DNSServerConfig", DNSServerConfig{})
+		assertStructMatchesCoreTags(t, coreStructs, "DNSServerPatch", DNSServerPatch{})
+		assertStructMatchesCoreTags(t, coreStructs, "DNSServerStatus", DNSServerStatus{})
+		assertStructMatchesCoreTags(t, coreStructs, "SystemDNSResult", SystemDNSResult{})
+		assertStructMatchesCoreTags(t, coreStructs, "CAStatus", CAStatus{})
+		assertStructMatchesCoreTags(t, coreStructs, "FirefoxPolicyResponse", FirefoxPolicyResponse{})
+		assertStructMatchesCoreTags(t, coreStructs, "FirefoxPolicyApplyResponse", FirefoxPolicyApplyResponse{})
+		assertStructMatchesCoreTags(t, coreStructs, "DomainStrategyCheck", DomainStrategyCheck{})
+		assertStructMatchesCoreTags(t, coreStructs, "DomainDiagnoseReport", DomainDiagnoseReport{})
+	} else {
+		t.Log("sibling NetworkHelper-Core/pkg/api/v1/types.go not present; running standalone reflection & JSON contract assertions")
+	}
+
+	// 2. JSON round-trip verification for Phase-4 structs (independent of sibling checkout)
+	rawCfg := `{
+		"dnsServer": {
+			"enabled": true,
+			"listen": "127.0.0.1:53",
+			"autoConfigureSystemDns": true,
+			"allowPrivateForward": true,
+			"privateDomains": ["local", "lan", "corp"]
+		},
+		"proxy": {
+			"enabled": true,
+			"listen": "127.0.0.1:443",
+			"httpListen": "127.0.0.1:80",
+			"sniMode": "ech"
+		}
+	}`
+	var cc CoreConfig
+	if err := json.Unmarshal([]byte(rawCfg), &cc); err != nil {
+		t.Fatalf("unmarshal Phase-4 CoreConfig: %v", err)
+	}
+	if !cc.DNSServer.AutoConfigureSystemDNS || !cc.DNSServer.AllowPrivateForward || len(cc.DNSServer.PrivateDomains) != 3 || cc.Proxy.SNIMode != "ech" {
+		t.Fatalf("unexpected Phase-4 CoreConfig: dns=%+v proxy=%+v", cc.DNSServer, cc.Proxy)
+	}
+
+	autoSys := true
+	allowPriv := false
+	privDoms := []string{"local", "internal"}
+	patchBytes, err := json.Marshal(ConfigPatchRequest{
+		DNSServer: &DNSServerPatch{
+			AutoConfigureSystemDNS: &autoSys,
+			AllowPrivateForward:    &allowPriv,
+			PrivateDomains:         &privDoms,
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal Phase-4 ConfigPatchRequest: %v", err)
+	}
+	var patchMap map[string]any
+	if err := json.Unmarshal(patchBytes, &patchMap); err != nil {
+		t.Fatalf("unmarshal patchMap: %v", err)
+	}
+	dnsMap, _ := patchMap["dnsServer"].(map[string]any)
+	if dnsMap == nil || dnsMap["autoConfigureSystemDns"] != true || dnsMap["allowPrivateForward"] != false {
+		t.Fatalf("unexpected DNSServerPatch JSON: %s", string(patchBytes))
+	}
+
+	rawSnap := `{
+		"dnsServer": {
+			"running": true,
+			"enabled": true,
+			"listen": "127.0.0.1:53",
+			"autoConfigureSystemDns": true,
+			"allowPrivateForward": true,
+			"privateDomains": ["local", "lan"],
+			"systemDnsActive": true,
+			"systemDnsInterfaces": ["Wi-Fi", "Ethernet"],
+			"systemDnsError": "",
+			"queries": 250,
+			"ruleHits": 80,
+			"httpsSuppressed": 14,
+			"privateForwarded": 19
+		},
+		"ca": {
+			"caDir": "/var/lib/nh/ca",
+			"certPath": "/var/lib/nh/ca/root.pem",
+			"keyPath": "/var/lib/nh/ca/root.key",
+			"bundlePath": "/var/lib/nh/ca/ca-bundle.pem",
+			"exists": true,
+			"valid": true,
+			"permissionsSafe": true,
+			"systemTrusted": true,
+			"firefoxPolicyInstalled": true,
+			"firefoxPolicyPath": "/etc/firefox/policies/policies.json"
+		}
+	}`
+	var snap Snapshot
+	if err := json.Unmarshal([]byte(rawSnap), &snap); err != nil {
+		t.Fatalf("unmarshal Phase-4 Snapshot: %v", err)
+	}
+	if !snap.DNSServer.AutoConfigureSystemDNS || !snap.DNSServer.AllowPrivateForward || !snap.DNSServer.SystemDNSActive ||
+		len(snap.DNSServer.SystemDNSInterfaces) != 2 || snap.DNSServer.PrivateForwarded != 19 || len(snap.DNSServer.PrivateDomains) != 2 {
+		t.Fatalf("unexpected Phase-4 DNSServerStatus: %+v", snap.DNSServer)
+	}
+	if snap.CA.BundlePath != "/var/lib/nh/ca/ca-bundle.pem" || !snap.CA.FirefoxPolicyInstalled || snap.CA.FirefoxPolicyPath != "/etc/firefox/policies/policies.json" {
+		t.Fatalf("unexpected Phase-4 CAStatus: %+v", snap.CA)
+	}
+
+	// 3. Exercise all 5 new Phase-4 Client methods against isolated httptest server
+	var applySysDNSCalled, restoreSysDNSCalled, bundleCalled, ffApplyCalled, ffRemoveCalled bool
+	var bundleAccept string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/dns/system/apply":
+			if r.Header.Get("X-NH-Control") != "1" {
+				t.Errorf("POST /api/v1/dns/system/apply missing X-NH-Control")
+			}
+			applySysDNSCalled = true
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(SystemDNSResult{
+				Applied:         true,
+				Active:          true,
+				Interfaces:      []string{"Wi-Fi"},
+				OriginalServers: []string{"192.168.1.1"},
+				BackupPath:      "/var/lib/nh/sysdns_backup.json",
+				Message:         "system DNS switched to 127.0.0.1",
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/dns/system/restore":
+			if r.Header.Get("X-NH-Control") != "1" {
+				t.Errorf("POST /api/v1/dns/system/restore missing X-NH-Control")
+			}
+			restoreSysDNSCalled = true
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(SystemDNSResult{
+				Restored:   true,
+				Active:     false,
+				Interfaces: []string{"Wi-Fi"},
+				Message:    "system DNS restored",
+			})
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/ca/bundle":
+			bundleCalled = true
+			bundleAccept = r.Header.Get("Accept")
+			w.Header().Set("Content-Type", "application/x-pem-file")
+			_, _ = w.Write([]byte("-----BEGIN CERTIFICATE-----\nMOCKBUNDLE\n-----END CERTIFICATE-----\n"))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/ca/firefox-policy/apply":
+			if r.Header.Get("X-NH-Control") != "1" {
+				t.Errorf("POST /api/v1/ca/firefox-policy/apply missing X-NH-Control")
+			}
+			ffApplyCalled = true
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(FirefoxPolicyApplyResponse{
+				Applied:         true,
+				Installed:       true,
+				Path:            "/etc/firefox/policies/policies.json",
+				CertPath:        "/var/lib/nh/ca/root.pem",
+				Message:         "Firefox policy installed",
+				RestartRequired: true,
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/ca/firefox-policy/remove":
+			if r.Header.Get("X-NH-Control") != "1" {
+				t.Errorf("POST /api/v1/ca/firefox-policy/remove missing X-NH-Control")
+			}
+			ffRemoveCalled = true
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(FirefoxPolicyApplyResponse{
+				Removed:         true,
+				Installed:       false,
+				Path:            "/etc/firefox/policies/policies.json",
+				Message:         "Firefox policy removed",
+				RestartRequired: true,
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli := New(Config{HTTPURL: srv.URL})
+	defer cli.Close()
+	ctx := context.Background()
+
+	applyRes, err := cli.ApplySystemDNS(ctx)
+	if err != nil {
+		t.Fatalf("ApplySystemDNS: %v", err)
+	}
+	if !applySysDNSCalled || !applyRes.Applied || !applyRes.Active || len(applyRes.Interfaces) != 1 || applyRes.BackupPath == "" {
+		t.Fatalf("unexpected ApplySystemDNS response: %+v", applyRes)
+	}
+
+	restoreRes, err := cli.RestoreSystemDNS(ctx)
+	if err != nil {
+		t.Fatalf("RestoreSystemDNS: %v", err)
+	}
+	if !restoreSysDNSCalled || !restoreRes.Restored || restoreRes.Active {
+		t.Fatalf("unexpected RestoreSystemDNS response: %+v", restoreRes)
+	}
+
+	bundlePEM, err := cli.DownloadCABundle(ctx)
+	if err != nil {
+		t.Fatalf("DownloadCABundle: %v", err)
+	}
+	if !bundleCalled || bundleAccept != "application/x-pem-file" || !strings.Contains(string(bundlePEM), "MOCKBUNDLE") {
+		t.Fatalf("unexpected DownloadCABundle result: accept=%q len=%d", bundleAccept, len(bundlePEM))
+	}
+
+	ffApply, err := cli.ApplyFirefoxPolicy(ctx)
+	if err != nil {
+		t.Fatalf("ApplyFirefoxPolicy: %v", err)
+	}
+	if !ffApplyCalled || !ffApply.Applied || !ffApply.Installed || !ffApply.RestartRequired || ffApply.Path == "" {
+		t.Fatalf("unexpected ApplyFirefoxPolicy response: %+v", ffApply)
+	}
+
+	ffRemove, err := cli.RemoveFirefoxPolicy(ctx)
+	if err != nil {
+		t.Fatalf("RemoveFirefoxPolicy: %v", err)
+	}
+	if !ffRemoveCalled || !ffRemove.Removed || ffRemove.Installed || !ffRemove.RestartRequired {
+		t.Fatalf("unexpected RemoveFirefoxPolicy response: %+v", ffRemove)
 	}
 }

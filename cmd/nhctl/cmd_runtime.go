@@ -14,13 +14,16 @@ import (
 
 	"github.com/Codfish789/NetworkHelper-TUI/internal/client"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/coremgr"
+	"github.com/Codfish789/NetworkHelper-TUI/internal/gitca"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/termutil"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/webui"
 )
 
+var cliGitCAManager = gitca.DefaultManager()
+
 func isValidProxySNIMode(mode string) bool {
 	switch mode {
-	case "auto", "real", "random", "empty", "fragment", "passthrough":
+	case "auto", "real", "random", "empty", "fragment", "passthrough", "ech":
 		return true
 	default:
 		return false
@@ -489,12 +492,12 @@ func runProxyCommand(ctx context.Context, cli *client.Client, args []string, asJ
 
 	case "sni-mode", "sni":
 		if len(rest) != 1 {
-			fmt.Fprintln(os.Stderr, "usage: nhctl proxy sni-mode <auto|real|random|empty|fragment|passthrough>")
+			fmt.Fprintln(os.Stderr, "usage: nhctl proxy sni-mode <auto|real|random|empty|fragment|passthrough|ech>")
 			return 2
 		}
 		mode := strings.ToLower(strings.TrimSpace(rest[0]))
 		if !isValidProxySNIMode(mode) {
-			fmt.Fprintf(os.Stderr, "invalid proxy SNI mode %q (use auto|real|random|empty|fragment|passthrough)\n", rest[0])
+			fmt.Fprintf(os.Stderr, "invalid proxy SNI mode %q (use auto|real|random|empty|fragment|passthrough|ech)\n", rest[0])
 			return 2
 		}
 		snap, err := cli.Snapshot(ctx)
@@ -1610,7 +1613,17 @@ func runCACommand(ctx context.Context, cli *client.Client, args []string, asJSON
 			printJSON(snap.CA)
 			return 0
 		}
-		fmt.Printf("Exists : %v (valid=%v, systemTrusted=%v, nssTrusted=%v)\n", snap.CA.Exists, snap.CA.Valid, snap.CA.SystemTrusted, snap.CA.NSSTrusted)
+		fmt.Printf("Exists : %v (valid=%v, systemTrusted=%v, nssTrusted=%v, firefoxPolicy=%v)\n",
+			snap.CA.Exists, snap.CA.Valid, snap.CA.SystemTrusted, snap.CA.NSSTrusted, snap.CA.FirefoxPolicyInstalled)
+		if snap.CA.CertPath != "" {
+			fmt.Printf("Cert   : %s\n", termutil.Sanitize(snap.CA.CertPath))
+		}
+		if snap.CA.BundlePath != "" {
+			fmt.Printf("Bundle : %s\n", termutil.Sanitize(snap.CA.BundlePath))
+		}
+		if snap.CA.FirefoxPolicyPath != "" {
+			fmt.Printf("Firefox: %s (installed=%v)\n", termutil.Sanitize(snap.CA.FirefoxPolicyPath), snap.CA.FirefoxPolicyInstalled)
+		}
 		if snap.CA.FingerprintSHA256 != "" {
 			fmt.Printf("SHA256 : %s\n", termutil.Sanitize(snap.CA.FingerprintSHA256))
 		}
@@ -1689,7 +1702,9 @@ func runCACommand(ctx context.Context, cli *client.Client, args []string, asJSON
 		return 0
 	case "export":
 		fs := flag.NewFlagSet("ca export", flag.ContinueOnError)
-		outPath := fs.String("out", "", "Optional destination file path for Root CA PEM certificate")
+		var outPath string
+		fs.StringVar(&outPath, "out", "", "Optional destination file path for Root CA PEM certificate")
+		fs.StringVar(&outPath, "o", "", "Alias for --out")
 		if err := fs.Parse(rest); err != nil {
 			return 2
 		}
@@ -1702,53 +1717,269 @@ func runCACommand(ctx context.Context, cli *client.Client, args []string, asJSON
 			fmt.Fprintf(os.Stderr, "ca export error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		dest := strings.TrimSpace(*outPath)
-		if dest == "" {
-			writeRawOrSanitizedStdout(pemBytes)
+		return writePEMOutput("ca export", "Root CA PEM", pemBytes, outPath, asJSON)
+
+	case "bundle":
+		fs := flag.NewFlagSet("ca bundle", flag.ContinueOnError)
+		var outPath string
+		fs.StringVar(&outPath, "out", "", "Optional destination file path for Core combined CA bundle PEM")
+		fs.StringVar(&outPath, "o", "", "Alias for --out")
+		if err := fs.Parse(rest); err != nil {
+			return 2
+		}
+		if fs.NArg() > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ca bundle arguments: %v\n", fs.Args())
+			return 2
+		}
+		pemBytes, err := cli.DownloadCABundle(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ca bundle error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		return writePEMOutput("ca bundle", "Combined CA bundle PEM", pemBytes, outPath, asJSON)
+
+	case "firefox":
+		sub := "policy"
+		var subRest []string
+		if len(rest) > 0 {
+			sub = strings.ToLower(strings.TrimSpace(rest[0]))
+			subRest = rest[1:]
+		}
+		if len(subRest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected ca firefox %s arguments: %v\n", termutil.Sanitize(sub), subRest)
+			return 2
+		}
+		switch sub {
+		case "policy", "show":
+			res, err := cli.CAFirefoxPolicy(ctx)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "ca firefox policy error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
+			}
+			if asJSON {
+				printJSON(res)
+				return 0
+			}
+			if res.CertPath != "" {
+				fmt.Printf("Cert Path  : %s\n", termutil.Sanitize(res.CertPath))
+			}
+			if len(res.Paths) > 0 {
+				keys := make([]string, 0, len(res.Paths))
+				for k := range res.Paths {
+					keys = append(keys, k)
+				}
+				sort.Strings(keys)
+				for _, k := range keys {
+					fmt.Printf("Policy (%-7s): %s\n", termutil.Sanitize(k), termutil.Sanitize(res.Paths[k]))
+				}
+			}
+			if res.PolicyJSON != "" {
+				fmt.Println(termutil.SanitizeMultiline(res.PolicyJSON))
+			}
 			return 0
+
+		case "apply", "install":
+			res, err := cli.ApplyFirefoxPolicy(ctx)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "ca firefox apply error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
+			}
+			if asJSON {
+				printJSON(res)
+				return 0
+			}
+			fmt.Printf("Firefox Policy: applied=%v installed=%v restartRequired=%v\n", res.Applied, res.Installed, res.RestartRequired)
+			if res.Path != "" {
+				fmt.Printf("Policy Path   : %s\n", termutil.Sanitize(res.Path))
+			}
+			if res.CertPath != "" {
+				fmt.Printf("Cert Path     : %s\n", termutil.Sanitize(res.CertPath))
+			}
+			if res.Message != "" {
+				fmt.Printf("Message       : %s\n", termutil.Sanitize(res.Message))
+			}
+			return 0
+
+		case "remove", "uninstall":
+			res, err := cli.RemoveFirefoxPolicy(ctx)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "ca firefox remove error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
+			}
+			if asJSON {
+				printJSON(res)
+				return 0
+			}
+			fmt.Printf("Firefox Policy: removed=%v installed=%v restartRequired=%v\n", res.Removed, res.Installed, res.RestartRequired)
+			if res.Path != "" {
+				fmt.Printf("Policy Path   : %s\n", termutil.Sanitize(res.Path))
+			}
+			if res.Message != "" {
+				fmt.Printf("Message       : %s\n", termutil.Sanitize(res.Message))
+			}
+			return 0
+
+		default:
+			fmt.Fprintf(os.Stderr, "unknown ca firefox action: %s (use policy|apply|remove)\n", termutil.Sanitize(sub))
+			return 2
 		}
-		if info, lerr := os.Lstat(dest); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-			fmt.Fprintf(os.Stderr, "ca export error: refusing to overwrite symlink %s\n", termutil.Sanitize(dest))
-			return 1
+
+	case "git":
+		sub := "status"
+		var subRest []string
+		if len(rest) > 0 {
+			sub = strings.ToLower(strings.TrimSpace(rest[0]))
+			subRest = rest[1:]
 		}
-		absDest, aerr := filepath.Abs(dest)
-		if aerr != nil {
-			fmt.Fprintf(os.Stderr, "ca export error: %s\n", termutil.Sanitize(aerr.Error()))
-			return 1
+		mgr := cliGitCAManager
+		if mgr == nil {
+			mgr = gitca.DefaultManager()
 		}
-		tmp, terr := os.CreateTemp(filepath.Dir(absDest), ".nh-ca-*.pem.tmp")
-		if terr != nil {
-			fmt.Fprintf(os.Stderr, "ca export error: %s\n", termutil.Sanitize(terr.Error()))
-			return 1
+		switch sub {
+		case "status":
+			if len(subRest) > 0 {
+				fmt.Fprintf(os.Stderr, "unexpected ca git status arguments: %v\n", subRest)
+				return 2
+			}
+			st := mgr.Status(ctx)
+			if asJSON {
+				printJSON(st)
+				return 0
+			}
+			fmt.Printf("Git Available : %v", st.GitAvailable)
+			if st.GitVersion != "" {
+				fmt.Printf(" (%s)", termutil.Sanitize(st.GitVersion))
+			}
+			fmt.Println()
+			fmt.Printf("sslBackend    : %s\n", termutil.Sanitize(emptyDash(st.SSLBackend)))
+			fmt.Printf("sslCAInfo     : %s\n", termutil.Sanitize(emptyDash(st.SSLCAInfo)))
+			if st.Managed {
+				fmt.Printf("Managed by NH : true (mode=%s)\n", termutil.Sanitize(st.ManagedMode))
+			} else {
+				fmt.Println("Managed by NH : false")
+			}
+			if st.BundlePath != "" {
+				fmt.Printf("User Bundle   : %s (exists=%v)\n", termutil.Sanitize(st.BundlePath), st.BundleExists)
+			}
+			if st.Error != "" {
+				fmt.Fprintf(os.Stderr, "ca git status error: %s\n", termutil.Sanitize(st.Error))
+				return 1
+			}
+			return 0
+
+		case "apply":
+			gfs := flag.NewFlagSet("ca git apply", flag.ContinueOnError)
+			useBundle := gfs.Bool("bundle", false, "Use Core combined CA bundle PEM (http.sslCAInfo) instead of OS native backend")
+			if err := gfs.Parse(subRest); err != nil {
+				return 2
+			}
+			if gfs.NArg() > 0 {
+				fmt.Fprintf(os.Stderr, "unexpected ca git apply arguments: %v\n", gfs.Args())
+				return 2
+			}
+			res, err := mgr.Apply(ctx, cli.DownloadCABundle, gitca.ApplyOptions{UseBundle: *useBundle})
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "ca git apply error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
+			}
+			if asJSON {
+				printJSON(res)
+				return 0
+			}
+			fmt.Printf("Git CA Trust  : applied=%v mode=%s\n", res.Applied, termutil.Sanitize(res.Mode))
+			if res.SSLBackend != "" {
+				fmt.Printf("sslBackend    : %s\n", termutil.Sanitize(res.SSLBackend))
+			}
+			if res.SSLCAInfo != "" {
+				fmt.Printf("sslCAInfo     : %s\n", termutil.Sanitize(res.SSLCAInfo))
+			}
+			if res.Message != "" {
+				fmt.Printf("Message       : %s\n", termutil.Sanitize(res.Message))
+			}
+			return 0
+
+		case "remove", "uninstall":
+			if len(subRest) > 0 {
+				fmt.Fprintf(os.Stderr, "unexpected ca git remove arguments: %v\n", subRest)
+				return 2
+			}
+			res, err := mgr.Remove(ctx)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "ca git remove error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
+			}
+			if asJSON {
+				printJSON(res)
+				return 0
+			}
+			fmt.Printf("Git CA Trust  : removed=%v\n", res.Removed)
+			if res.Message != "" {
+				fmt.Printf("Message       : %s\n", termutil.Sanitize(res.Message))
+			}
+			return 0
+
+		default:
+			fmt.Fprintf(os.Stderr, "unknown ca git action: %s (use status|apply|remove)\n", termutil.Sanitize(sub))
+			return 2
 		}
-		tmpPath := tmp.Name()
-		if _, werr := tmp.Write(pemBytes); werr != nil {
-			_ = tmp.Close()
-			_ = os.Remove(tmpPath)
-			fmt.Fprintf(os.Stderr, "ca export error: %s\n", termutil.Sanitize(werr.Error()))
-			return 1
-		}
-		_ = tmp.Chmod(0o644)
-		if cerr := tmp.Close(); cerr != nil {
-			_ = os.Remove(tmpPath)
-			fmt.Fprintf(os.Stderr, "ca export error: %s\n", termutil.Sanitize(cerr.Error()))
-			return 1
-		}
-		if rerr := os.Rename(tmpPath, absDest); rerr != nil {
-			_ = os.Remove(tmpPath)
-			fmt.Fprintf(os.Stderr, "ca export error: %s\n", termutil.Sanitize(rerr.Error()))
-			return 1
-		}
-		if asJSON {
-			printJSON(map[string]any{"exported": true, "path": absDest, "bytes": len(pemBytes)})
-		} else {
-			fmt.Printf("Exported Root CA PEM to %s (%d B).\n", termutil.Sanitize(absDest), len(pemBytes))
-		}
-		return 0
+
 	default:
-		fmt.Fprintf(os.Stderr, "unknown ca action: %s (use status|init|install|remove|rotate|export)\n", termutil.Sanitize(action))
+		fmt.Fprintf(os.Stderr, "unknown ca action: %s (use status|init|install|remove|rotate|export|bundle|firefox|git)\n", termutil.Sanitize(action))
 		return 2
 	}
+}
+
+func emptyDash(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "(unset)"
+	}
+	return s
+}
+
+func writePEMOutput(cmdLabel, desc string, pemBytes []byte, outPath string, asJSON bool) int {
+	dest := strings.TrimSpace(outPath)
+	if dest == "" {
+		writeRawOrSanitizedStdout(pemBytes)
+		return 0
+	}
+	if info, lerr := os.Lstat(dest); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+		fmt.Fprintf(os.Stderr, "%s error: refusing to overwrite symlink %s\n", cmdLabel, termutil.Sanitize(dest))
+		return 1
+	}
+	absDest, aerr := filepath.Abs(dest)
+	if aerr != nil {
+		fmt.Fprintf(os.Stderr, "%s error: %s\n", cmdLabel, termutil.Sanitize(aerr.Error()))
+		return 1
+	}
+	tmp, terr := os.CreateTemp(filepath.Dir(absDest), ".nh-ca-*.pem.tmp")
+	if terr != nil {
+		fmt.Fprintf(os.Stderr, "%s error: %s\n", cmdLabel, termutil.Sanitize(terr.Error()))
+		return 1
+	}
+	tmpPath := tmp.Name()
+	if _, werr := tmp.Write(pemBytes); werr != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		fmt.Fprintf(os.Stderr, "%s error: %s\n", cmdLabel, termutil.Sanitize(werr.Error()))
+		return 1
+	}
+	_ = tmp.Chmod(0o644)
+	if cerr := tmp.Close(); cerr != nil {
+		_ = os.Remove(tmpPath)
+		fmt.Fprintf(os.Stderr, "%s error: %s\n", cmdLabel, termutil.Sanitize(cerr.Error()))
+		return 1
+	}
+	if rerr := os.Rename(tmpPath, absDest); rerr != nil {
+		_ = os.Remove(tmpPath)
+		fmt.Fprintf(os.Stderr, "%s error: %s\n", cmdLabel, termutil.Sanitize(rerr.Error()))
+		return 1
+	}
+	if asJSON {
+		printJSON(map[string]any{"exported": true, "path": absDest, "bytes": len(pemBytes)})
+	} else {
+		fmt.Printf("Exported %s to %s (%d B).\n", desc, termutil.Sanitize(absDest), len(pemBytes))
+	}
+	return 0
 }
 
 func runServiceCommand(ctx context.Context, g globalOpts, seen map[string]bool, subArgs []string) int {

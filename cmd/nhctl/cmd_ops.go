@@ -62,9 +62,10 @@ func runStatusCommand(ctx context.Context, cli *client.Client, subArgs []string,
 		fmt.Printf("ProxyExt : forward=%s extraPorts=%v blockQuic=%v (quicBlocked=%d)\n",
 			termutil.Sanitize(snap.Proxy.ForwardListen), snap.Proxy.ExtraPorts, snap.Proxy.BlockQUIC, snap.Proxy.QUICBlockedCount)
 	}
-	if snap.DNSServer.Enabled || snap.DNSServer.Running {
-		fmt.Printf("LocalDNS : running=%v enabled=%v listen=%s queries=%d hits=%d\n",
-			snap.DNSServer.Running, snap.DNSServer.Enabled, termutil.Sanitize(snap.DNSServer.Listen), snap.DNSServer.Queries, snap.DNSServer.RuleHits)
+	if snap.DNSServer.Enabled || snap.DNSServer.Running || snap.DNSServer.SystemDNSActive {
+		fmt.Printf("LocalDNS : running=%v enabled=%v listen=%s sysDNS=%v queries=%d hits=%d privateFwd=%d\n",
+			snap.DNSServer.Running, snap.DNSServer.Enabled, termutil.Sanitize(snap.DNSServer.Listen),
+			snap.DNSServer.SystemDNSActive, snap.DNSServer.Queries, snap.DNSServer.RuleHits, snap.DNSServer.PrivateForwarded)
 	}
 	if snap.Alerts.Enabled || snap.Alerts.Provider != "" {
 		fmt.Printf("Alerts   : enabled=%v provider=%s sent=%d failed=%d\n",
@@ -106,7 +107,8 @@ func runModeCommand(ctx context.Context, cli *client.Client, subArgs []string, a
 	mfs := flag.NewFlagSet("mode", flag.ContinueOnError)
 	hoFlag := mfs.Bool("hosts-optimize", false, "enable/disable Hosts Optimize")
 	sgFlag := mfs.Bool("sni-guard", false, "enable/disable SNI Guard")
-	sniModeStr := mfs.String("proxy-sni-mode", "", "Proxy SNI mode (auto|real|random|empty|fragment|passthrough)")
+	proxySNIModeStr := mfs.String("proxy-sni-mode", "", "Proxy SNI mode (auto|real|random|empty|fragment|passthrough|ech)")
+	sniModeAliasStr := mfs.String("sni-mode", "", "Alias for --proxy-sni-mode (auto|real|random|empty|fragment|passthrough|ech)")
 	if err := mfs.Parse(subArgs); err != nil {
 		return 2
 	}
@@ -123,16 +125,25 @@ func runModeCommand(ctx context.Context, cli *client.Client, subArgs []string, a
 	if visited["sni-guard"] {
 		patch["sniGuard"] = *sgFlag
 	}
-	if *sniModeStr != "" {
-		m := strings.ToLower(strings.TrimSpace(*sniModeStr))
+	rawSNIMode := strings.TrimSpace(*proxySNIModeStr)
+	aliasSNIMode := strings.TrimSpace(*sniModeAliasStr)
+	if rawSNIMode != "" && aliasSNIMode != "" && !strings.EqualFold(rawSNIMode, aliasSNIMode) {
+		fmt.Fprintln(os.Stderr, "conflicting values for --proxy-sni-mode and --sni-mode")
+		return 2
+	}
+	if rawSNIMode == "" {
+		rawSNIMode = aliasSNIMode
+	}
+	if rawSNIMode != "" {
+		m := strings.ToLower(rawSNIMode)
 		if !isValidProxySNIMode(m) {
-			fmt.Fprintf(os.Stderr, "invalid --proxy-sni-mode %q (use auto|real|random|empty|fragment|passthrough)\n", *sniModeStr)
+			fmt.Fprintf(os.Stderr, "invalid --sni-mode %q (use auto|real|random|empty|fragment|passthrough|ech)\n", rawSNIMode)
 			return 2
 		}
 		patch["proxySniMode"] = m
 	}
 	if len(patch) == 1 {
-		fmt.Fprintln(os.Stderr, "specify --hosts-optimize[=true|false], --sni-guard[=true|false], and/or --proxy-sni-mode=auto|real|random|empty|fragment|passthrough")
+		fmt.Fprintln(os.Stderr, "specify --hosts-optimize[=true|false], --sni-guard[=true|false], and/or --sni-mode=auto|real|random|empty|fragment|passthrough|ech")
 		return 2
 	}
 	if _, err := cli.PatchConfig(ctx, patch); err != nil {
@@ -1386,6 +1397,9 @@ var supportedConfigSetKeys = []string{
 	"proxyResponseHeaderTimeoutSec",
 	"dnsServerEnabled",
 	"dnsServerListen",
+	"autoConfigureSystemDns",
+	"allowPrivateForward",
+	"privateDomains",
 }
 
 func extractSafeCoreConfigValues(snap client.Snapshot) map[string]any {
@@ -1446,6 +1460,21 @@ func extractSafeCoreConfigValues(snap client.Snapshot) map[string]any {
 		extraPorts = []int{}
 	}
 
+	privateDomains := append([]string(nil), snap.DNSServer.PrivateDomains...)
+	if sec, ok := snap.Config["dnsServer"].(map[string]any); ok {
+		if arr, ok := sec["privateDomains"].([]any); ok {
+			privateDomains = make([]string, 0, len(arr))
+			for _, item := range arr {
+				if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+					privateDomains = append(privateDomains, strings.TrimSpace(s))
+				}
+			}
+		}
+	}
+	if privateDomains == nil {
+		privateDomains = []string{}
+	}
+
 	return map[string]any{
 		"proxyListen":                   nestedString("proxy", "listen", snap.Proxy.Listen),
 		"proxyHttpListen":               nestedString("proxy", "httpListen", snap.Proxy.HTTPListen),
@@ -1468,6 +1497,9 @@ func extractSafeCoreConfigValues(snap client.Snapshot) map[string]any {
 		"proxyResponseHeaderTimeoutSec": nestedInt("proxy", "responseHeaderTimeoutSec", 0),
 		"dnsServerEnabled":              nestedBool("dnsServer", "enabled", snap.DNSServer.Enabled),
 		"dnsServerListen":               nestedString("dnsServer", "listen", snap.DNSServer.Listen),
+		"autoConfigureSystemDns":        nestedBool("dnsServer", "autoConfigureSystemDns", snap.DNSServer.AutoConfigureSystemDNS),
+		"allowPrivateForward":           nestedBool("dnsServer", "allowPrivateForward", snap.DNSServer.AllowPrivateForward),
+		"privateDomains":                privateDomains,
 	}
 }
 
@@ -1654,6 +1686,27 @@ func buildConfigSetPatch(rawKey, rawVal string) (canonicalKey string, parsedVal 
 			return "", nil, nil, fmt.Errorf("invalid dnsServerListen %q: must be a valid loopback host:port (127.0.0.1, ::1, or localhost)", rawVal)
 		}
 		return "dnsServerListen", val, map[string]any{"dnsServer": map[string]any{"listen": val}}, nil
+
+	case "autoconfiguresystemdns", "dnsserverautoconfiguresystemdns":
+		b, berr := parseBoolStrict("autoConfigureSystemDns", val)
+		if berr != nil {
+			return "", nil, nil, berr
+		}
+		return "autoConfigureSystemDns", b, map[string]any{"dnsServer": map[string]any{"autoConfigureSystemDns": b}}, nil
+
+	case "allowprivateforward", "dnsserverallowprivateforward":
+		b, berr := parseBoolStrict("allowPrivateForward", val)
+		if berr != nil {
+			return "", nil, nil, berr
+		}
+		return "allowPrivateForward", b, map[string]any{"dnsServer": map[string]any{"allowPrivateForward": b}}, nil
+
+	case "privatedomains", "dnsserverprivatedomains":
+		doms, perr := client.ParsePrivateDomains(val)
+		if perr != nil {
+			return "", nil, nil, perr
+		}
+		return "privateDomains", doms, map[string]any{"dnsServer": map[string]any{"privateDomains": doms}}, nil
 
 	default:
 		return "", nil, nil, fmt.Errorf("unsupported config key %q (supported: %s)", rawKey, strings.Join(supportedConfigSetKeys, ", "))
@@ -2184,7 +2237,7 @@ func runMetricsCommand(ctx context.Context, cli *client.Client, subArgs []string
 
 func runDNSCommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "usage: nhctl dns <resolve <domain> [--fresh] | cache clear>")
+		fmt.Fprintln(os.Stderr, "usage: nhctl dns <resolve <domain> [--fresh] | cache clear | system <status|apply|restore>>")
 		return 2
 	}
 	action := strings.ToLower(strings.TrimSpace(args[0]))
@@ -2232,8 +2285,116 @@ func runDNSCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 			fmt.Println("DNS cache cleared.")
 		}
 		return 0
+	case "system":
+		sub := "status"
+		var subRest []string
+		if len(rest) > 0 {
+			sub = strings.ToLower(strings.TrimSpace(rest[0]))
+			subRest = rest[1:]
+		}
+		if len(subRest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected dns system %s arguments: %v\n", termutil.Sanitize(sub), subRest)
+			return 2
+		}
+		switch sub {
+		case "status":
+			snap, err := cli.Snapshot(ctx)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "dns system status error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
+			}
+			if asJSON {
+				printJSON(snap.DNSServer)
+				return 0
+			}
+			ds := snap.DNSServer
+			fmt.Printf("Local DNS       : running=%v enabled=%v listen=%s\n", ds.Running, ds.Enabled, termutil.Sanitize(ds.Listen))
+			fmt.Printf("Auto-Configure  : %v\n", ds.AutoConfigureSystemDNS)
+			fmt.Printf("System DNS      : active=%v\n", ds.SystemDNSActive)
+			if len(ds.SystemDNSInterfaces) > 0 {
+				ifaces := make([]string, 0, len(ds.SystemDNSInterfaces))
+				for _, iface := range ds.SystemDNSInterfaces {
+					ifaces = append(ifaces, termutil.Sanitize(iface))
+				}
+				fmt.Printf("Interfaces      : %s\n", strings.Join(ifaces, ", "))
+			}
+			if ds.SystemDNSError != "" {
+				fmt.Printf("System DNS Err  : %s\n", termutil.Sanitize(ds.SystemDNSError))
+			}
+			domsStr := "(none)"
+			if len(ds.PrivateDomains) > 0 {
+				cleanDoms := make([]string, 0, len(ds.PrivateDomains))
+				for _, d := range ds.PrivateDomains {
+					cleanDoms = append(cleanDoms, termutil.Sanitize(d))
+				}
+				domsStr = strings.Join(cleanDoms, ", ")
+			}
+			fmt.Printf("Private Forward : allow=%v forwarded=%d domains=%s\n", ds.AllowPrivateForward, ds.PrivateForwarded, domsStr)
+			fmt.Printf("Stats           : queries=%d ruleHits=%d httpsSuppressed=%d\n", ds.Queries, ds.RuleHits, ds.HTTPSSuppressed)
+			if ds.LastError != "" {
+				fmt.Printf("Last Error      : %s\n", termutil.Sanitize(ds.LastError))
+			}
+			return 0
+
+		case "apply":
+			res, err := cli.ApplySystemDNS(ctx)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "dns system apply error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
+			}
+			if asJSON {
+				printJSON(res)
+			} else {
+				fmt.Printf("System DNS Apply: applied=%v active=%v\n", res.Applied, res.Active)
+				if len(res.Interfaces) > 0 {
+					fmt.Printf("Interfaces      : %s\n", termutil.Sanitize(strings.Join(res.Interfaces, ", ")))
+				}
+				if res.BackupPath != "" {
+					fmt.Printf("Backup          : %s\n", termutil.Sanitize(res.BackupPath))
+				}
+				if res.Message != "" {
+					fmt.Printf("Message         : %s\n", termutil.Sanitize(res.Message))
+				}
+				if res.Error != "" {
+					fmt.Fprintf(os.Stderr, "dns system apply error: %s\n", termutil.Sanitize(res.Error))
+				}
+			}
+			if res.Error != "" {
+				return 1
+			}
+			return 0
+
+		case "restore":
+			res, err := cli.RestoreSystemDNS(ctx)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "dns system restore error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
+			}
+			if asJSON {
+				printJSON(res)
+			} else {
+				fmt.Printf("System DNS Restore: restored=%v active=%v\n", res.Restored, res.Active)
+				if len(res.Interfaces) > 0 {
+					fmt.Printf("Interfaces        : %s\n", termutil.Sanitize(strings.Join(res.Interfaces, ", ")))
+				}
+				if res.Message != "" {
+					fmt.Printf("Message           : %s\n", termutil.Sanitize(res.Message))
+				}
+				if res.Error != "" {
+					fmt.Fprintf(os.Stderr, "dns system restore error: %s\n", termutil.Sanitize(res.Error))
+				}
+			}
+			if res.Error != "" {
+				return 1
+			}
+			return 0
+
+		default:
+			fmt.Fprintf(os.Stderr, "unknown dns system action: %s (use status|apply|restore)\n", termutil.Sanitize(sub))
+			return 2
+		}
 	default:
-		fmt.Fprintf(os.Stderr, "unknown dns action: %s (use resolve|cache)\n", termutil.Sanitize(action))
+		fmt.Fprintf(os.Stderr, "unknown dns action: %s (use resolve|cache|system)\n", termutil.Sanitize(action))
 		return 2
 	}
 }
