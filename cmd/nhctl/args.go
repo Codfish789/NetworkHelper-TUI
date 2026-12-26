@@ -24,6 +24,7 @@ type globalOpts struct {
 	timeout              time.Duration
 	asJSON               bool
 	webuiListen          string
+	webuiBasePath        string
 	allowLAN             bool
 	webuiTrustProxy      bool
 	webuiAuth            bool
@@ -49,6 +50,7 @@ var globalValueFlags = map[string]bool{
 	"lang":             true,
 	"timeout":          true,
 	"webui-listen":     true,
+	"webui-base-path":  true,
 	"webui-token-file": true,
 	"webui-tls-cert":   true,
 	"webui-tls-key":    true,
@@ -101,6 +103,8 @@ func canonicalCommandName(raw string) string {
 		return "diagnose"
 	case "alert":
 		return "alerts"
+	case "network", "iface", "interfaces":
+		return "net"
 	default:
 		return strings.ToLower(strings.TrimSpace(raw))
 	}
@@ -203,6 +207,7 @@ var subcommandValueFlagsByScope = map[[2]string]map[string]bool{
 		"name":            true,
 		"group":           true,
 		"domains":         true,
+		"exclude":         true,
 		"resolve-domains": true,
 		"static-ips":      true,
 		"port":            true,
@@ -214,6 +219,7 @@ var subcommandValueFlagsByScope = map[[2]string]map[string]bool{
 		"name":            true,
 		"group":           true,
 		"domains":         true,
+		"exclude":         true,
 		"resolve-domains": true,
 		"static-ips":      true,
 		"port":            true,
@@ -326,6 +332,7 @@ var subcommandValueFlagsByScope = map[[2]string]map[string]bool{
 	},
 	{"webui", "config"}: {
 		"listen":             true,
+		"base-path":          true,
 		"allow-lan":          true,
 		"auth":               true,
 		"trust-proxy":        true,
@@ -484,6 +491,7 @@ func parseCLIArgs(args []string) (parsedCLI, error) {
 	fs.DurationVar(&out.g.timeout, "timeout", 30*time.Second, "Default per-request API timeout (e.g. 30s, 2m)")
 	fs.BoolVar(&out.g.asJSON, "json", false, "Emit machine-readable JSON output")
 	fs.StringVar(&out.g.webuiListen, "webui-listen", webui.DefaultListen, "Built-in WebUI listen address")
+	fs.StringVar(&out.g.webuiBasePath, "webui-base-path", "", "Optional sub-path prefix for WebUI behind a reverse proxy (e.g. /nh)")
 	fs.BoolVar(&out.g.allowLAN, "allow-lan", false, "Allow binding WebUI to non-loopback addresses (default false; requires --webui-auth)")
 	fs.BoolVar(&out.g.webuiTrustProxy, "webui-trust-proxy", false, "Trust X-Forwarded-Proto and X-Forwarded-For strictly from loopback reverse proxies (default false)")
 	fs.BoolVar(&out.g.webuiAuth, "webui-auth", true, "Require Bearer token authentication for WebUI (default true)")

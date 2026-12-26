@@ -253,6 +253,7 @@ type ModeConfig struct {
 type CoreConfig struct {
 	SchemaVersion     int                     `yaml:"schemaVersion,omitempty" json:"schemaVersion,omitempty"`
 	Language          string                  `yaml:"language" json:"language"`
+	OutboundInterface string                  `yaml:"outboundInterface,omitempty" json:"outboundInterface,omitempty"`
 	Modes             ModeConfig              `yaml:"modes" json:"modes"`
 	Control           ControlConfig           `yaml:"control" json:"control"`
 	Logging           LoggingConfig           `yaml:"logging" json:"logging"`
@@ -363,6 +364,7 @@ type IPAutoUpdatePatch struct {
 type ConfigPatchRequest struct {
 	ExpectedVersion               *int64                  `json:"expectedVersion,omitempty"`
 	Language                      *string                 `json:"language,omitempty"`
+	OutboundInterface             *string                 `json:"outboundInterface,omitempty"`
 	HostsOptimize                 *bool                   `json:"hostsOptimize,omitempty"`
 	SNIGuard                      *bool                   `json:"sniGuard,omitempty"`
 	HostsMode                     *string                 `json:"hostsMode,omitempty"`
@@ -1162,6 +1164,22 @@ type ProxySNICacheResponse struct {
 type StateResetResponse struct {
 	Reset      bool   `json:"reset"`
 	BackupPath string `json:"backupPath,omitempty"`
+}
+
+// NetworkInterfaceInfo describes a host network adapter eligible for outbound interface binding.
+type NetworkInterfaceInfo struct {
+	Name    string   `json:"name"`
+	Index   int      `json:"index"`
+	IPv4    []string `json:"ipv4,omitempty"`
+	IPv6    []string `json:"ipv6,omitempty"`
+	Up      bool     `json:"up"`
+	Virtual bool     `json:"virtual"`
+}
+
+// NetworkInterfacesResponse lists host network interfaces and the currently configured outboundInterface.
+type NetworkInterfacesResponse struct {
+	Interfaces []NetworkInterfaceInfo `json:"interfaces"`
+	Configured string                 `json:"configured,omitempty"`
 }
 
 type AuditEntry struct {

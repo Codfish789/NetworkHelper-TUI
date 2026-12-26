@@ -131,6 +131,7 @@ func New(opts Options) *App {
 	}
 	app.web = webui.NewServer(webui.Options{
 		Listen:             webCfg.Listen,
+		BasePath:           webCfg.BasePath,
 		AllowLAN:           webCfg.AllowLAN,
 		TrustProxy:         webCfg.TrustProxy,
 		RequireAuth:        webCfg.RequireAuth,
@@ -325,6 +326,8 @@ func (a *App) Run(ctx context.Context) error {
 			a.showAuditLogs(ctx)
 		case "n", "dns":
 			a.menuLocalDNS(ctx)
+		case "o", "net", "iface":
+			a.menuOutboundInterface(ctx)
 		case "t", "traffic":
 			a.menuProxyStats(ctx)
 		case "e", "alerts":
@@ -435,6 +438,9 @@ func (a *App) renderDashboard(snap client.Snapshot, err error) {
 				prov = "webhook"
 			}
 			fmt.Fprintf(a.out, "  %-16s: %s (%s, sent=%d, failed=%d)\n", i18n.T(a.lang, "alerts_status"), a.onOffLabel(snap.Alerts.Enabled), prov, snap.Alerts.SentCount, snap.Alerts.FailedCount)
+		}
+		if iface, _ := snap.Config["outboundInterface"].(string); strings.TrimSpace(iface) != "" {
+			fmt.Fprintf(a.out, "  %-16s: %s\n", i18n.T(a.lang, "outbound_status"), sanitizeTerminalText(strings.TrimSpace(iface)))
 		}
 		if snap.Logging.Level != "" || snap.Logging.RingCap > 0 {
 			logLevel := sanitizeTerminalText(snap.Logging.Level)

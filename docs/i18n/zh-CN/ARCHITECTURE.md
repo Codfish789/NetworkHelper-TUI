@@ -16,7 +16,7 @@ cmd/nhctl                     CLI 与交互式 TUI 入口（支持子命令前/�
    ├─ internal/safefs         不跟随符号链接的常规文件读取器与有界文件系统辅助工具
    ├─ internal/termutil       终端 ANSI/VT 转义序列清洗与格式化辅助工具
    ├─ internal/i18n           嵌入式 4 语言消息目录（en-US、zh-CN、zh-TW、ja-JP）
-   └─ internal/buildinfo      构建版本（1.9.x）、提交哈希、构建日期及 Control API 协议兼容性元数据
+   └─ internal/buildinfo      构建版本（1.10.x）、提交哈希、构建日期及 Control API 协议兼容性元数据
 ```
 
 ## 工作原理与解耦保证

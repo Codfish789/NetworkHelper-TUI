@@ -16,7 +16,7 @@ cmd/nhctl                     CLI 與互動式 TUI 進入點（支援子命令�
    ├─ internal/safefs         不跟隨符號連結的一般檔案讀取器與受限檔案系統輔助工具
    ├─ internal/termutil       終端機 ANSI/VT 跳脫序列清理與格式化輔助工具
    ├─ internal/i18n           內嵌 4 語系訊息目錄（en-US、zh-CN、zh-TW、ja-JP）
-   └─ internal/buildinfo      建置版本（1.9.x）、提交雜湊、建置日期及 Control API 通訊協定相容性中繼資料
+   └─ internal/buildinfo      建置版本（1.10.x）、提交雜湊、建置日期及 Control API 通訊協定相容性中繼資料
 ```
 
 ## 運作原理與解耦保證

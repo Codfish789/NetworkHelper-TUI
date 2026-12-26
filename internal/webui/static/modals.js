@@ -12,13 +12,17 @@
     formatShortTime,
     parseStrictInt,
     extractHostname,
+    normalizeRuleDomainToken,
     isValidExactDomain,
     isValidRuleDomain,
+    isAuthenticated,
+    addCustomPreset,
     isPassthroughMode,
     downloadFile,
     copyText,
     toast,
     api,
+    login,
     loadWebUIConfig,
     handleHostsApplyOutcome,
     startDirectApply,
@@ -257,6 +261,7 @@
     $("modalBody").innerHTML = `
       <div class="nh-stack-sm">
         <input id="authTokenInput" type="password" class="nh-input mono" style="width:100%" placeholder="${esc(t("auth.placeholder"))}" />
+        <div id="authModalErr" class="nh-alert nh-alert-danger hidden" role="alert"></div>
       </div>
     `;
     $("modalFoot").innerHTML = `
@@ -267,20 +272,98 @@
     $("btnAuthCancel").onclick = () => closeModal();
     const submit = async () => {
       const val = ($("authTokenInput")?.value || "").trim();
+      const errEl = $("authModalErr");
+      const btn = $("btnAuthSubmit");
       if (!val) return;
-      sessionStorage.setItem("nh_webui_token", val);
-      closeModal();
-      const ok = await loadSnapshot();
-      if (!ok || !W.token()) return;
-      await loadWebUIConfig();
-      if (W.renderView) W.renderView();
-      await connectSSE();
-      if (state.webuiCfg.autoCheckUpdates !== false && W.checkForUpdates) {
-        W.checkForUpdates({ silent: true });
+      if (errEl) {
+        errEl.textContent = "";
+        errEl.classList.add("hidden");
+      }
+      if (btn) btn.disabled = true;
+      try {
+        const res = await login(val);
+        closeModal();
+        if (res.mode === "legacy") {
+          const ok = await loadSnapshot();
+          if (!ok || !isAuthenticated()) return;
+          await loadWebUIConfig();
+        } else {
+          await loadWebUIConfig();
+          const ok = await loadSnapshot();
+          if (!ok || !isAuthenticated()) return;
+        }
+        if (W.renderView) W.renderView();
+        await connectSSE();
+        if (state.webuiCfg.autoCheckUpdates !== false && W.checkForUpdates) {
+          W.checkForUpdates({ silent: true });
+        }
+      } catch (e) {
+        if (errEl) {
+          errEl.textContent = e?.message || t("auth.desc");
+          errEl.classList.remove("hidden");
+        }
+        if (btn) btn.disabled = false;
       }
     };
     $("btnAuthSubmit").onclick = submit;
     $("authTokenInput").onkeydown = (e) => { if (e.key === "Enter") submit(); };
+  }
+
+  function openSavePresetModal() {
+    const rules = asArray(state.snapshot?.rules);
+    const enabledRules = rules.filter((r) => r.enabled);
+    const groupTotals = new Map();
+    for (const r of rules) {
+      const g = r.group || "Custom";
+      const st = groupTotals.get(g) || { total: 0, enabled: 0 };
+      st.total++;
+      if (r.enabled) st.enabled++;
+      groupTotals.set(g, st);
+    }
+    const fullGroups = [];
+    for (const [g, st] of groupTotals.entries()) {
+      if (st.total > 0 && st.enabled === st.total) fullGroups.push(g);
+    }
+
+    setModalHeader(t("rules.savePresetTitle"), t("rules.savePresetDesc", { count: enabledRules.length }));
+    $("modalBody").innerHTML = `
+      <div class="nh-stack-sm">
+        <div id="presetModalError" class="nh-alert nh-alert-danger hidden" role="alert"></div>
+        <label class="nh-field">
+          <span class="nh-field-label">${esc(t("rules.presetNameLabel"))}</span>
+          <input id="presetNameInput" class="nh-input" maxlength="48" placeholder="${esc(t("rules.presetNamePlaceholder"))}" />
+        </label>
+      </div>
+    `;
+    $("modalFoot").innerHTML = `
+      <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnPresetModalCancel">${esc(t("common.cancel"))}</button>
+      <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="btnPresetModalSave">${esc(t("common.save"))}</button>
+    `;
+    showMainModal({ size: "sm" });
+    $("btnPresetModalCancel").onclick = () => closeModal();
+    const save = () => {
+      const errBox = $("presetModalError");
+      const name = String($("presetNameInput")?.value || "").trim();
+      try {
+        addCustomPreset({
+          name,
+          ruleIds: enabledRules.map((r) => r.id),
+          groups: fullGroups,
+        });
+        closeModal(true);
+        toast(t("toast.presetSaved"));
+        if (W.renderView) W.renderView();
+      } catch (e) {
+        if (errBox) {
+          errBox.textContent = e.message;
+          errBox.classList.remove("hidden");
+        }
+      }
+    };
+    $("btnPresetModalSave").onclick = save;
+    if ($("presetNameInput")) {
+      $("presetNameInput").onkeydown = (e) => { if (e.key === "Enter") save(); };
+    }
   }
 
   function openBackupPreviewModal(doc) {
@@ -310,10 +393,10 @@
     const out = [];
     const seen = new Set();
     for (const tok of parseTokenList(raw)) {
-      const host = extractHostname(tok);
-      if (host && !seen.has(host)) {
-        seen.add(host);
-        out.push(host);
+      const norm = normalizeRuleDomainToken(tok);
+      if (norm && !seen.has(norm)) {
+        seen.add(norm);
+        out.push(norm);
       }
     }
     return out;
@@ -1263,6 +1346,7 @@
     closeConfirmDialog,
     openConfirmDialog,
     openAuthModal,
+    openSavePresetModal,
     openBackupPreviewModal,
     openRuleEditorModal,
     openImportRulesModal,

@@ -23,6 +23,9 @@
     isValidLoopbackListen,
     isLoopbackPort53,
     isValidPrivateDomainSuffix,
+    validateOutboundInterface,
+    loadCustomPresets,
+    saveCustomPresets,
     extractLogFieldEntries,
     formatLogFields,
     downloadFile,
@@ -36,6 +39,8 @@
     updateDirtyIndicators,
     invalidateLogQueries,
     api,
+    logout,
+    listNetworkInterfaces,
     proxyStats,
     resetProxyStats,
     diagnosticsHistory,
@@ -460,6 +465,7 @@
       fieldKeys: {
         refreshOnStartup: "settings.advRefreshOnStartup",
         preferFamily: "settings.advPreferFamily",
+        outboundInterface: "settings.advOutboundInterface",
         logMaxFileMB: "settings.advLogMaxFileMB",
         logMaxBackups: "settings.advLogMaxBackups",
         proxyResponseHeaderTimeoutSec: "settings.advResponseHeaderTimeout",
@@ -478,6 +484,7 @@
         const stDns = snap?.dnsServer || {};
         const rawFam = String(cfgProbe.preferFamily || "dual").toLowerCase();
         const preferFamily = ["dual", "ipv4", "ipv6", "ipv4_only", "ipv6_only"].includes(rawFam) ? rawFam : "dual";
+        const outboundInterface = String(snap?.config?.outboundInterface || "").trim();
         const rawPriv = Array.isArray(cfgDns.privateDomains)
           ? cfgDns.privateDomains
           : (Array.isArray(stDns.privateDomains) ? stDns.privateDomains : []);
@@ -487,6 +494,7 @@
         return {
           refreshOnStartup: typeof cfgSched.refreshOnStartup === "boolean" ? cfgSched.refreshOnStartup : Boolean(snap?.scheduler?.refreshOnStartup),
           preferFamily,
+          outboundInterface,
           logMaxFileMB: typeof cfgLog.maxFileMB === "number" && cfgLog.maxFileMB >= 1 ? cfgLog.maxFileMB : (snap?.logging?.maxFileMB ?? 10),
           logMaxBackups: typeof cfgLog.maxBackups === "number" && cfgLog.maxBackups >= 1 ? cfgLog.maxBackups : (snap?.logging?.maxBackups ?? 5),
           proxyResponseHeaderTimeoutSec: typeof cfgProxy.responseHeaderTimeoutSec === "number" && cfgProxy.responseHeaderTimeoutSec >= 0 ? cfgProxy.responseHeaderTimeoutSec : 120,
@@ -503,6 +511,7 @@
         return Boolean(
           $("advRefreshStartup") &&
           $("advPreferFamily") &&
+          $("advOutboundInterface") &&
           $("advLogMaxMB") &&
           $("advLogBackups") &&
           $("advProxyRespTimeout") &&
@@ -529,6 +538,7 @@
         return {
           refreshOnStartup: readSwitchChecked("advRefreshStartup"),
           preferFamily: String($("advPreferFamily")?.value || "dual"),
+          outboundInterface: String($("advOutboundInterface")?.value || "").trim(),
           logMaxFileMB: parseStrictInt($("advLogMaxMB")?.value ?? ""),
           logMaxBackups: parseStrictInt($("advLogBackups")?.value ?? ""),
           proxyResponseHeaderTimeoutSec: parseStrictInt($("advProxyRespTimeout")?.value ?? ""),
@@ -540,6 +550,8 @@
         };
       },
       validate(v) {
+        const ifaceErr = validateOutboundInterface(v.outboundInterface);
+        if (ifaceErr) return ifaceErr;
         if (v.logMaxFileMB === null || v.logMaxFileMB < LIMITS.LOG_MIN_FILE_MB || v.logMaxFileMB > LIMITS.LOG_MAX_FILE_MB) {
           return t("settings.validationLogMaxFileMBRange");
         }
@@ -572,6 +584,7 @@
       applyToDOM(v) {
         writeSwitchChecked("advRefreshStartup", v.refreshOnStartup);
         if ($("advPreferFamily")) $("advPreferFamily").value = v.preferFamily || "dual";
+        if ($("advOutboundInterface")) $("advOutboundInterface").value = v.outboundInterface || "";
         if ($("advLogMaxMB")) $("advLogMaxMB").value = String(v.logMaxFileMB ?? 10);
         if ($("advLogBackups")) $("advLogBackups").value = String(v.logMaxBackups ?? 5);
         if ($("advProxyRespTimeout")) $("advProxyRespTimeout").value = String(v.proxyResponseHeaderTimeoutSec ?? 120);
@@ -585,6 +598,7 @@
         const patch = { expectedVersion };
         if (changed.refreshOnStartup !== undefined) patch.refreshOnStartup = changed.refreshOnStartup;
         if (changed.preferFamily !== undefined) patch.preferFamily = changed.preferFamily;
+        if (changed.outboundInterface !== undefined) patch.outboundInterface = changed.outboundInterface;
         if (changed.logMaxFileMB !== undefined) patch.logMaxFileMB = changed.logMaxFileMB;
         if (changed.logMaxBackups !== undefined) patch.logMaxBackups = changed.logMaxBackups;
         if (changed.proxyResponseHeaderTimeoutSec !== undefined) patch.proxyResponseHeaderTimeoutSec = changed.proxyResponseHeaderTimeoutSec;
@@ -1745,81 +1759,98 @@
           </div>
         </div>
 
-        <!-- DNS Lookup -->
-        <div class="nh-card nh-card-pad-sm nh-stack-sm">
-          <div class="nh-flex-between">
-            <h2 class="nh-card-title">${esc(t("activity.dnsResolveTitle"))}</h2>
-            <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnDiagClearDnsCache">${icon("eraser", "", 13)}<span>${esc(t("activity.clearDnsCache"))}</span></button>
-          </div>
-          <div class="nh-flex-row">
-            <input id="diagResolveDomain" class="nh-input nh-input-sm mono" style="flex:1;min-width:200px" value="${esc(state.diagResolveDomain)}" placeholder="${esc(t("activity.dnsResolvePlaceholder"))}" aria-label="${esc(t("activity.dnsResolvePlaceholder"))}" />
-            <div class="nh-flex-row" style="gap:6px;font-size:12px;color:var(--text-secondary)">
-              <span>${esc(t("activity.dnsResolveFresh"))}</span>
-              <button type="button" role="switch" id="swDiagResolveFresh" class="nh-switch" aria-checked="${state.diagResolveFresh ? "true" : "false"}" aria-label="${esc(t("activity.dnsResolveFresh"))}"><span class="nh-switch-thumb"></span></button>
+        <!-- DNS Lookup (Collapsible) -->
+        <div class="nh-card nh-card-clip" id="diagDnsResolveCard">
+          <button type="button" class="nh-card-disclosure" id="btnToggleDiagDnsResolve" aria-expanded="${state.diagDnsResolveOpen ? "true" : "false"}">
+            <div class="nh-flex-row" style="gap:8px">
+              <span class="nh-card-title">${esc(t("activity.dnsResolveTitle"))}</span>
+              ${dnsRes ? `<span class="nh-badge nh-badge-primary mono">${esc(dnsRes.domain || "")} (${asArray(dnsRes.ips).length})</span>` : ""}
             </div>
-            <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnDiagResolveDns">${icon("search", "", 13)}<span>${esc(t("activity.dnsResolveBtn"))}</span></button>
-          </div>
-          ${dnsRes ? `
-            <div class="nh-card-subtle nh-divider-box select-text nh-stack-sm" id="dnsResolveOutput" style="padding:12px;font-size:12px">
-              <div class="nh-flex-row">
-                <span class="mono" style="font-weight:600">${esc(dnsRes.domain || "")}</span>
-                <span class="nh-badge nh-badge-neutral tabular-nums">${esc(Number(dnsRes.durationMs || 0))} ms</span>
-                ${dnsRes.systemFallback ? `<span class="nh-badge nh-badge-warn">${esc(t("activity.dnsSystemFallback"))}</span>` : ""}
+            ${icon(state.diagDnsResolveOpen ? "chevronDown" : "chevronRight", "", 16)}
+          </button>
+          <div id="diagDnsResolveBody" class="nh-stack-sm ${state.diagDnsResolveOpen ? "" : "hidden"}" style="padding:14px 20px;border-top:1px solid var(--divider)">
+            <div class="nh-flex-row">
+              <input id="diagResolveDomain" class="nh-input nh-input-sm mono" style="flex:1;min-width:200px" value="${esc(state.diagResolveDomain)}" placeholder="${esc(t("activity.dnsResolvePlaceholder"))}" aria-label="${esc(t("activity.dnsResolvePlaceholder"))}" />
+              <div class="nh-flex-row" style="gap:6px;font-size:12px;color:var(--text-secondary)">
+                <span>${esc(t("activity.dnsResolveFresh"))}</span>
+                <button type="button" role="switch" id="swDiagResolveFresh" class="nh-switch" aria-checked="${state.diagResolveFresh ? "true" : "false"}" aria-label="${esc(t("activity.dnsResolveFresh"))}"><span class="nh-switch-thumb"></span></button>
               </div>
-              <div class="nh-flex-row">
-                ${asArray(dnsRes.ips).length === 0
-                  ? `<span style="color:var(--muted)">${esc(t("activity.dnsNoIps"))}</span>`
-                  : asArray(dnsRes.ips).map((ip) => `<span class="nh-chip mono" style="font-size:11.5px;padding:2px 8px">${esc(ip)}</span>`).join("")}
-              </div>
+              <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnDiagResolveDns">${icon("search", "", 13)}<span>${esc(t("activity.dnsResolveBtn"))}</span></button>
+              <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnDiagClearDnsCache">${icon("eraser", "", 13)}<span>${esc(t("activity.clearDnsCache"))}</span></button>
             </div>
-          ` : ""}
+            ${dnsRes ? `
+              <div class="nh-card-subtle nh-divider-box select-text nh-stack-sm" id="dnsResolveOutput" style="padding:12px;font-size:12px">
+                <div class="nh-flex-row">
+                  <span class="mono" style="font-weight:600">${esc(dnsRes.domain || "")}</span>
+                  <span class="nh-badge nh-badge-neutral tabular-nums">${esc(Number(dnsRes.durationMs || 0))} ms</span>
+                  ${dnsRes.systemFallback ? `<span class="nh-badge nh-badge-warn">${esc(t("activity.dnsSystemFallback"))}</span>` : ""}
+                </div>
+                <div class="nh-flex-row">
+                  ${asArray(dnsRes.ips).length === 0
+                    ? `<span style="color:var(--muted)">${esc(t("activity.dnsNoIps"))}</span>`
+                    : asArray(dnsRes.ips).map((ip) => `<span class="nh-chip mono" style="font-size:11.5px;padding:2px 8px">${esc(ip)}</span>`).join("")}
+                </div>
+              </div>
+            ` : ""}
+          </div>
         </div>
 
-        <!-- Proxy Upstreams & SNI Cache -->
-        <div class="nh-card nh-card-clip">
-          <div class="nh-card-head">
-            <h2 class="nh-card-title">${esc(t("activity.proxyDiagTitle"))}</h2>
-            <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnDiagProxyRefresh">${icon("refresh", "", 13)}<span>${esc(t("common.refresh"))}</span></button>
-          </div>
-          ${!proxyDiagLoaded
-            ? `<div class="nh-empty"><p class="nh-empty-msg">${esc(t("activity.proxyDiagEmpty"))}</p></div>`
-            : `<div class="nh-grid-2 select-text" style="gap:0">
-                <div style="padding:16px" class="nh-stack-sm nh-split-pane-first">
-                  <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary)">${esc(t("activity.proxyUpstreamsTitle"))} (${upstreamEntries.length})</div>
-                  ${upstreamEntries.length === 0
-                    ? `<p style="font-size:12px;color:var(--muted)">${esc(t("activity.noneRecorded"))}</p>`
-                    : `<div class="nh-divider-box" style="max-height:200px;overflow-y:auto;font-size:11.5px">
-                        ${upstreamEntries.map(([host, ips]) => `
-                          <div class="nh-list-row" style="padding:6px 10px">
-                            <span class="mono truncate">${esc(host)}</span>
-                            <span class="mono" style="color:var(--text-secondary);word-break:break-all">${esc(asArray(ips).join(", "))}</span>
-                          </div>
-                        `).join("")}
-                      </div>`}
-                </div>
-                <div style="padding:16px" class="nh-stack-sm">
-                  <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary)">${esc(t("activity.proxySniCacheTitle"))} (${sniEntries.length})</div>
-                  ${sniEntries.length === 0
-                    ? `<p style="font-size:12px;color:var(--muted)">${esc(t("activity.noneRecorded"))}</p>`
-                    : `<div class="nh-divider-box" style="max-height:200px;overflow-y:auto;font-size:11.5px">
-                        ${sniEntries.map((entry) => `
-                          <div class="nh-list-row" style="padding:6px 10px">
-                            <span class="mono truncate">${esc(entry.host)}</span>
-                            <div class="nh-flex-row" style="gap:6px">
-                              <span class="nh-badge nh-badge-primary">${esc(entry.mode)}</span>
-                              ${formatShortTime(entry.expiresAt) !== "—" ? `<span class="tabular-nums" style="font-size:10.5px;color:var(--muted)">${esc(formatShortTime(entry.expiresAt))}</span>` : ""}
+        <!-- Proxy Upstreams & SNI Cache (Collapsible) -->
+        <div class="nh-card nh-card-clip" id="diagProxyDiagCard">
+          <button type="button" class="nh-card-disclosure" id="btnToggleDiagProxyDiag" aria-expanded="${state.diagProxyDiagOpen ? "true" : "false"}">
+            <div class="nh-flex-row" style="gap:8px">
+              <span class="nh-card-title">${esc(t("activity.proxyDiagTitle"))}</span>
+              ${proxyDiagLoaded ? `<span class="nh-badge nh-badge-neutral tabular-nums">${upstreamEntries.length} / ${sniEntries.length}</span>` : ""}
+            </div>
+            ${icon(state.diagProxyDiagOpen ? "chevronDown" : "chevronRight", "", 16)}
+          </button>
+          <div id="diagProxyDiagBody" class="${state.diagProxyDiagOpen ? "" : "hidden"}" style="border-top:1px solid var(--divider)">
+            <div style="padding:10px 20px;border-bottom:1px solid var(--divider)" class="nh-flex-row">
+              <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnDiagProxyRefresh">${icon("refresh", "", 13)}<span>${esc(t("common.refresh"))}</span></button>
+            </div>
+            ${!proxyDiagLoaded
+              ? `<div class="nh-empty"><p class="nh-empty-msg">${esc(t("activity.proxyDiagEmpty"))}</p></div>`
+              : `<div class="nh-grid-2 select-text" style="gap:0">
+                  <div style="padding:16px" class="nh-stack-sm nh-split-pane-first">
+                    <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary)">${esc(t("activity.proxyUpstreamsTitle"))} (${upstreamEntries.length})</div>
+                    ${upstreamEntries.length === 0
+                      ? `<p style="font-size:12px;color:var(--muted)">${esc(t("activity.noneRecorded"))}</p>`
+                      : `<div class="nh-divider-box" style="max-height:200px;overflow-y:auto;font-size:11.5px">
+                          ${upstreamEntries.map(([host, ips]) => `
+                            <div class="nh-list-row" style="padding:6px 10px">
+                              <span class="mono truncate">${esc(host)}</span>
+                              <span class="mono" style="color:var(--text-secondary);word-break:break-all">${esc(asArray(ips).join(", "))}</span>
                             </div>
-                          </div>
-                        `).join("")}
-                      </div>`}
-                </div>
-              </div>`}
+                          `).join("")}
+                        </div>`}
+                  </div>
+                  <div style="padding:16px" class="nh-stack-sm">
+                    <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary)">${esc(t("activity.proxySniCacheTitle"))} (${sniEntries.length})</div>
+                    ${sniEntries.length === 0
+                      ? `<p style="font-size:12px;color:var(--muted)">${esc(t("activity.noneRecorded"))}</p>`
+                      : `<div class="nh-divider-box" style="max-height:200px;overflow-y:auto;font-size:11.5px">
+                          ${sniEntries.map((entry) => `
+                            <div class="nh-list-row" style="padding:6px 10px">
+                              <span class="mono truncate">${esc(entry.host)}</span>
+                              <div class="nh-flex-row" style="gap:6px">
+                                <span class="nh-badge nh-badge-primary">${esc(entry.mode)}</span>
+                                ${formatShortTime(entry.expiresAt) !== "—" ? `<span class="tabular-nums" style="font-size:10.5px;color:var(--muted)">${esc(formatShortTime(entry.expiresAt))}</span>` : ""}
+                              </div>
+                            </div>
+                          `).join("")}
+                        </div>`}
+                  </div>
+                </div>`}
+          </div>
         </div>
 
-        <!-- Maintenance & Recovery -->
-        <div class="nh-card nh-card-pad-sm nh-flex-between">
-          <h2 class="nh-card-title">${esc(t("activity.maintenanceTitle"))}</h2>
-          <div class="nh-flex-row">
+        <!-- Maintenance & Recovery (Collapsible) -->
+        <div class="nh-card nh-card-clip" id="diagMaintenanceCard">
+          <button type="button" class="nh-card-disclosure" id="btnToggleDiagMaintenance" aria-expanded="${state.diagMaintenanceOpen ? "true" : "false"}">
+            <span class="nh-card-title">${esc(t("activity.maintenanceTitle"))}</span>
+            ${icon(state.diagMaintenanceOpen ? "chevronDown" : "chevronRight", "", 16)}
+          </button>
+          <div id="diagMaintenanceBody" class="nh-flex-row ${state.diagMaintenanceOpen ? "" : "hidden"}" style="padding:14px 20px;border-top:1px solid var(--divider);gap:8px;flex-wrap:wrap">
             <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnDiagBundle">${icon("fileText", "", 13)}<span>${esc(t("activity.exportSupportBundle"))}</span></button>
             <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnDiagRestoreInitial">${icon("rotate", "", 13)}<span>${esc(t("activity.restoreInitialHosts"))}</span></button>
             <button type="button" class="nh-btn nh-btn-danger nh-btn-sm" id="btnDiagResetState">${icon("trash", "", 13)}<span>${esc(t("activity.resetState"))}</span></button>
@@ -2312,6 +2343,24 @@
             await api("POST", "/api/v1/jobs/resolvers", { domain, source: "webui" });
             toast(t("toast.dnsBenchStarted"), "info");
           } catch (e) { toast(t("toast.actionFailed", { error: e.message }), true); }
+        };
+      }
+      if ($("btnToggleDiagDnsResolve")) {
+        $("btnToggleDiagDnsResolve").onclick = () => {
+          state.diagDnsResolveOpen = !state.diagDnsResolveOpen;
+          if (W.renderView) W.renderView();
+        };
+      }
+      if ($("btnToggleDiagProxyDiag")) {
+        $("btnToggleDiagProxyDiag").onclick = () => {
+          state.diagProxyDiagOpen = !state.diagProxyDiagOpen;
+          if (W.renderView) W.renderView();
+        };
+      }
+      if ($("btnToggleDiagMaintenance")) {
+        $("btnToggleDiagMaintenance").onclick = () => {
+          state.diagMaintenanceOpen = !state.diagMaintenanceOpen;
+          if (W.renderView) W.renderView();
         };
       }
       if ($("diagResolveDomain")) {
@@ -2884,21 +2933,23 @@
 
       resolversHtml = `
         <section class="nh-section">
-          <h2 class="nh-section-title">${esc(t("settings.sectionResolvers"))}</h2>
           <div class="nh-card nh-card-clip" id="resolversSettingsCard">
-            <div class="nh-setting-row">
-              <div class="nh-setting-info">
-                <div class="nh-setting-title">${esc(t("settings.resolversTitle"))}</div>
-                <div class="nh-setting-desc">${esc(t("settings.resolversDesc"))}</div>
+            <button type="button" class="nh-card-disclosure" id="btnToggleSettingsResolvers" aria-expanded="${state.settingsResolversOpen ? "true" : "false"}">
+              <div class="nh-flex-row" style="gap:8px">
+                <span class="nh-setting-title" style="font-weight:600">${esc(t("settings.sectionResolvers"))}</span>
+                <span class="nh-badge nh-badge-neutral tabular-nums">${state.resolversDraft.length > 0 ? state.resolversDraft.length : esc(t("rules.optionAuto"))}</span>
+                ${state.resolversDirty ? `<span class="nh-badge nh-badge-warn">${esc(t("settings.unsavedChanges"))}</span>` : ""}
               </div>
-              <div class="nh-setting-ctrl">
+              ${icon(state.settingsResolversOpen ? "chevronDown" : "chevronRight", "", 16)}
+            </button>
+            <div id="settingsResolversBody" class="nh-card-subtle nh-stack-sm ${state.settingsResolversOpen ? "" : "hidden"}" style="padding:14px 20px;border-top:1px solid var(--divider)">
+              <div class="nh-flex-between">
+                <span style="font-size:12px;color:var(--text-secondary)">${esc(t("settings.resolversDesc"))}</span>
                 <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnAddResolver">
                   ${icon("plus", "", 13)}
                   <span>${esc(t("settings.resolversAdd"))}</span>
                 </button>
               </div>
-            </div>
-            <div class="nh-card-subtle nh-stack-sm" style="padding:14px 20px">
               ${state.resolversDraft.length === 0
                 ? `<p style="font-size:12px;color:var(--muted)">${esc(t("settings.resolversEmpty"))}</p>`
                 : `<div class="nh-stack-sm" style="gap:8px">
@@ -2936,15 +2987,17 @@
 
       probeTuningHtml = `
         <section class="nh-section">
-          <h2 class="nh-section-title">${esc(t("settings.sectionProbeTuning"))}</h2>
           <div class="nh-card nh-card-clip" id="probeTuningCard">
-            <div class="nh-setting-row">
-              <div class="nh-setting-info">
-                <div class="nh-setting-title">${esc(t("settings.probeTuningTitle"))}</div>
-                <div class="nh-setting-desc">${esc(t("settings.probeTuningDesc"))}</div>
+            <button type="button" class="nh-card-disclosure" id="btnToggleSettingsProbeTuning" aria-expanded="${state.settingsProbeTuningOpen ? "true" : "false"}">
+              <div class="nh-flex-row" style="gap:8px">
+                <span class="nh-setting-title" style="font-weight:600">${esc(t("settings.sectionProbeTuning"))}</span>
+                <span class="nh-badge nh-badge-neutral mono tabular-nums">${esc(ptForm.timeoutMs)}ms · ×${esc(ptForm.concurrency)}</span>
+                ${ptEntry.dirty ? `<span class="nh-badge nh-badge-warn">${esc(t("settings.unsavedChanges"))}</span>` : ""}
               </div>
-            </div>
-            <div class="nh-card-subtle nh-stack-sm" style="padding:14px 20px">
+              ${icon(state.settingsProbeTuningOpen ? "chevronDown" : "chevronRight", "", 16)}
+            </button>
+            <div id="settingsProbeTuningBody" class="nh-card-subtle nh-stack-sm ${state.settingsProbeTuningOpen ? "" : "hidden"}" style="padding:14px 20px;border-top:1px solid var(--divider)">
+              <p style="font-size:12px;color:var(--text-secondary)">${esc(t("settings.probeTuningDesc"))}</p>
               <div class="nh-grid-2" style="gap:10px">
                 <label class="nh-field">
                   <span class="nh-field-label">${esc(t("settings.probeTimeoutMs"))}</span>
@@ -3000,71 +3053,76 @@
       const activeEvents = new Set(asArray(alForm.events));
       alertsHtml = `
         <section class="nh-section">
-          <h2 class="nh-section-title">${esc(t("settings.sectionAlerts"))}</h2>
           <div class="nh-card nh-card-clip" id="alertsSettingsCard">
-            <div class="nh-setting-row">
-              <div class="nh-setting-info">
-                <div class="nh-flex-row" style="gap:8px">
-                  <span class="nh-setting-title">${esc(t("settings.alertsTitle"))}</span>
-                  <span class="nh-badge ${alSt.enabled ? "nh-badge-success" : "nh-badge-neutral"}">${esc(alSt.enabled ? t("common.active") : t("common.off"))}</span>
-                  ${(alSt.sentCount > 0 || alSt.failedCount > 0) ? `<span class="nh-badge nh-badge-neutral tabular-nums">${esc(t("settings.alertsCounters", { sent: alSt.sentCount || 0, failed: alSt.failedCount || 0 }))}</span>` : ""}
+            <button type="button" class="nh-card-disclosure" id="btnToggleSettingsAlerts" aria-expanded="${state.settingsAlertsOpen ? "true" : "false"}">
+              <div class="nh-flex-row" style="gap:8px;flex-wrap:wrap">
+                <span class="nh-setting-title" style="font-weight:600">${esc(t("settings.sectionAlerts"))}</span>
+                <span class="nh-badge ${alSt.enabled ? "nh-badge-success" : "nh-badge-neutral"}">${esc(alSt.enabled ? t("common.active") : t("common.off"))}</span>
+                ${(alSt.sentCount > 0 || alSt.failedCount > 0) ? `<span class="nh-badge nh-badge-neutral tabular-nums">${esc(t("settings.alertsCounters", { sent: alSt.sentCount || 0, failed: alSt.failedCount || 0 }))}</span>` : ""}
+              </div>
+              ${icon(state.settingsAlertsOpen ? "chevronDown" : "chevronRight", "", 16)}
+            </button>
+            <div id="settingsAlertsBody" class="${state.settingsAlertsOpen ? "" : "hidden"}" style="border-top:1px solid var(--divider)">
+              <div class="nh-setting-row">
+                <div class="nh-setting-info">
+                  <div class="nh-setting-title">${esc(t("settings.alertsTitle"))}</div>
+                  <div class="nh-setting-desc">${esc(t("settings.alertsDesc"))}</div>
                 </div>
-                <div class="nh-setting-desc">${esc(t("settings.alertsDesc"))}</div>
-              </div>
-              <div class="nh-setting-ctrl">
-                <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnAlertsTest" ${state.alertsTesting ? "disabled" : ""}>
-                  ${icon(state.alertsTesting ? "loader" : "zap", state.alertsTesting ? "nh-spin" : "", 13)}
-                  <span>${esc(t("settings.alertsTestBtn"))}</span>
-                </button>
-                <button type="button" role="switch" id="alEnabled" class="nh-switch" aria-checked="${alForm.enabled ? "true" : "false"}" aria-label="${esc(t("settings.alertsTitle"))}"><span class="nh-switch-thumb"></span></button>
-              </div>
-            </div>
-            <div class="nh-card-subtle nh-stack-sm" style="padding:14px 20px">
-              <div class="nh-grid-2" style="gap:10px">
-                <label class="nh-field">
-                  <span class="nh-field-label">${esc(t("settings.alertsProvider"))}</span>
-                  <select id="alProvider" class="nh-select nh-input-sm">
-                    <option value="webhook" ${alForm.provider === "webhook" ? "selected" : ""}>Webhook</option>
-                    <option value="telegram" ${alForm.provider === "telegram" ? "selected" : ""}>Telegram</option>
-                    <option value="gotify" ${alForm.provider === "gotify" ? "selected" : ""}>Gotify</option>
-                    <option value="bark" ${alForm.provider === "bark" ? "selected" : ""}>Bark</option>
-                  </select>
-                </label>
-                <label class="nh-field">
-                  <span class="nh-field-label">${esc(t("settings.alertsCooldown"))}</span>
-                  <input id="alCooldownSec" type="number" min="0" max="86400" step="1" class="nh-input nh-input-sm tabular-nums" value="${esc(alForm.cooldownSec)}" />
-                </label>
-              </div>
-              <label class="nh-field">
-                <span class="nh-field-label">${esc(t("settings.alertsUrl"))}</span>
-                <input id="alUrl" class="nh-input nh-input-sm mono" value="${esc(alForm.url)}" placeholder="https://hooks.example.com/notify" />
-              </label>
-              <div class="nh-grid-2" style="gap:10px">
-                <label class="nh-field">
-                  <span class="nh-field-label">${esc(t("settings.alertsToken"))}${alSt.tokenConfigured ? ` (${esc(t("settings.alertsTokenSet"))})` : ""}</span>
-                  <input id="alToken" type="password" class="nh-input nh-input-sm mono" value="${esc(alForm.token)}" placeholder="${esc(t("settings.alertsTokenPlaceholder"))}" autocomplete="off" />
-                </label>
-                <label class="nh-field">
-                  <span class="nh-field-label">${esc(t("settings.alertsChatId"))}</span>
-                  <input id="alChatId" class="nh-input nh-input-sm mono" value="${esc(alForm.chatId)}" placeholder="-1001234567890" />
-                </label>
-              </div>
-              <div class="nh-stack-sm" style="gap:6px">
-                <span class="nh-field-label">${esc(t("settings.alertsEvents"))}</span>
-                <div class="nh-flex-row" id="alEventsGroup" style="gap:6px;flex-wrap:wrap">
-                  ${alertEventDefs.map((ev) => `
-                    <button type="button" class="nh-filter-pill" data-alert-event="${ev.id}" aria-pressed="${activeEvents.has(ev.id) ? "true" : "false"}">${esc(t(ev.labelKey))}</button>
-                  `).join("")}
+                <div class="nh-setting-ctrl">
+                  <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnAlertsTest" ${state.alertsTesting ? "disabled" : ""}>
+                    ${icon(state.alertsTesting ? "loader" : "zap", state.alertsTesting ? "nh-spin" : "", 13)}
+                    <span>${esc(t("settings.alertsTestBtn"))}</span>
+                  </button>
+                  <button type="button" role="switch" id="alEnabled" class="nh-switch" aria-checked="${alForm.enabled ? "true" : "false"}" aria-label="${esc(t("settings.alertsTitle"))}"><span class="nh-switch-thumb"></span></button>
                 </div>
               </div>
-              ${alSt.lastError ? `<div class="nh-alert nh-alert-warn" role="alert">${icon("alert", "", 14)}<span>${esc(alSt.lastError)}</span></div>` : ""}
-              ${state.alertsTestResult ? `<div id="alertsTestFeedback" class="nh-alert ${state.alertsTestResult.sent ? "nh-alert-success" : "nh-alert-danger"}" role="status">${esc(state.alertsTestResult.message)}</div>` : ""}
-              <div id="alErrorBanner" class="nh-alert nh-alert-danger hidden" role="alert"></div>
-              <div id="alConflictBanner" class="nh-alert nh-alert-warn ${alConflictMsg ? "" : "hidden"}" role="alert">${esc(alConflictMsg)}</div>
-              <div class="nh-flex-row" style="justify-content:flex-end;padding-top:8px;border-top:1px solid var(--divider)">
-                <span id="alDirtyBadge" class="nh-badge nh-badge-warn nh-chip-in ${alEntry.dirty ? "" : "hidden"}">${esc(t("settings.unsavedChanges"))}</span>
-                <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm ${alEntry.dirty ? "" : "hidden"}" id="alDiscard">${icon("undo", "", 13)}<span>${esc(t("common.discard"))}</span></button>
-                <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="alSave" ${alEntry.dirty ? "" : "disabled"}>${esc(t("common.save"))}</button>
+              <div class="nh-card-subtle nh-stack-sm" style="padding:14px 20px">
+                <div class="nh-grid-2" style="gap:10px">
+                  <label class="nh-field">
+                    <span class="nh-field-label">${esc(t("settings.alertsProvider"))}</span>
+                    <select id="alProvider" class="nh-select nh-input-sm">
+                      <option value="webhook" ${alForm.provider === "webhook" ? "selected" : ""}>Webhook</option>
+                      <option value="telegram" ${alForm.provider === "telegram" ? "selected" : ""}>Telegram</option>
+                      <option value="gotify" ${alForm.provider === "gotify" ? "selected" : ""}>Gotify</option>
+                      <option value="bark" ${alForm.provider === "bark" ? "selected" : ""}>Bark</option>
+                    </select>
+                  </label>
+                  <label class="nh-field">
+                    <span class="nh-field-label">${esc(t("settings.alertsCooldown"))}</span>
+                    <input id="alCooldownSec" type="number" min="0" max="86400" step="1" class="nh-input nh-input-sm tabular-nums" value="${esc(alForm.cooldownSec)}" />
+                  </label>
+                </div>
+                <label class="nh-field">
+                  <span class="nh-field-label">${esc(t("settings.alertsUrl"))}</span>
+                  <input id="alUrl" class="nh-input nh-input-sm mono" value="${esc(alForm.url)}" placeholder="https://hooks.example.com/notify" />
+                </label>
+                <div class="nh-grid-2" style="gap:10px">
+                  <label class="nh-field">
+                    <span class="nh-field-label">${esc(t("settings.alertsToken"))}${alSt.tokenConfigured ? ` (${esc(t("settings.alertsTokenSet"))})` : ""}</span>
+                    <input id="alToken" type="password" class="nh-input nh-input-sm mono" value="${esc(alForm.token)}" placeholder="${esc(t("settings.alertsTokenPlaceholder"))}" autocomplete="off" />
+                  </label>
+                  <label class="nh-field">
+                    <span class="nh-field-label">${esc(t("settings.alertsChatId"))}</span>
+                    <input id="alChatId" class="nh-input nh-input-sm mono" value="${esc(alForm.chatId)}" placeholder="-1001234567890" />
+                  </label>
+                </div>
+                <div class="nh-stack-sm" style="gap:6px">
+                  <span class="nh-field-label">${esc(t("settings.alertsEvents"))}</span>
+                  <div class="nh-flex-row" id="alEventsGroup" style="gap:6px;flex-wrap:wrap">
+                    ${alertEventDefs.map((ev) => `
+                      <button type="button" class="nh-filter-pill" data-alert-event="${ev.id}" aria-pressed="${activeEvents.has(ev.id) ? "true" : "false"}">${esc(t(ev.labelKey))}</button>
+                    `).join("")}
+                  </div>
+                </div>
+                ${alSt.lastError ? `<div class="nh-alert nh-alert-warn" role="alert">${icon("alert", "", 14)}<span>${esc(alSt.lastError)}</span></div>` : ""}
+                ${state.alertsTestResult ? `<div id="alertsTestFeedback" class="nh-alert ${state.alertsTestResult.sent ? "nh-alert-success" : "nh-alert-danger"}" role="status">${esc(state.alertsTestResult.message)}</div>` : ""}
+                <div id="alErrorBanner" class="nh-alert nh-alert-danger hidden" role="alert"></div>
+                <div id="alConflictBanner" class="nh-alert nh-alert-warn ${alConflictMsg ? "" : "hidden"}" role="alert">${esc(alConflictMsg)}</div>
+                <div class="nh-flex-row" style="justify-content:flex-end;padding-top:8px;border-top:1px solid var(--divider)">
+                  <span id="alDirtyBadge" class="nh-badge nh-badge-warn nh-chip-in ${alEntry.dirty ? "" : "hidden"}">${esc(t("settings.unsavedChanges"))}</span>
+                  <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm ${alEntry.dirty ? "" : "hidden"}" id="alDiscard">${icon("undo", "", 13)}<span>${esc(t("common.discard"))}</span></button>
+                  <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="alSave" ${alEntry.dirty ? "" : "disabled"}>${esc(t("common.save"))}</button>
+                </div>
               </div>
             </div>
           </div>
@@ -3106,6 +3164,32 @@
                       <option value="ipv4_only" ${advForm.preferFamily === "ipv4_only" ? "selected" : ""}>${esc(t("settings.familyIpv4Only"))}</option>
                       <option value="ipv6_only" ${advForm.preferFamily === "ipv6_only" ? "selected" : ""}>${esc(t("settings.familyIpv6Only"))}</option>
                     </select>
+                  </div>
+                </div>
+                <div class="nh-setting-row">
+                  <div class="nh-setting-info">
+                    <div class="nh-setting-title">${esc(t("settings.advOutboundInterface"))}</div>
+                    <div class="nh-setting-desc">${esc(t("settings.advOutboundInterfaceDesc"))}</div>
+                  </div>
+                  <div class="nh-setting-ctrl">
+                    ${(() => {
+                      const nicList = asArray(state.networkInterfaces?.interfaces);
+                      const curVal = String(advForm.outboundInterface || "").trim();
+                      const hasCur = !curVal || nicList.some((n) => n && n.name === curVal);
+                      return `
+                        <select id="advOutboundInterface" class="nh-select mono" aria-label="${esc(t("settings.advOutboundInterface"))}">
+                          <option value="" ${curVal === "" ? "selected" : ""}>${esc(t("settings.advOutboundInterfaceDefault"))}</option>
+                          ${!hasCur ? `<option value="${esc(curVal)}" selected>${esc(curVal)} (${esc(t("settings.advOutboundInterfaceOffline"))})</option>` : ""}
+                          ${nicList.map((nic) => {
+                            const ip = asArray(nic.ipv4)[0] || asArray(nic.ipv6)[0] || "";
+                            const tag = [nic.up ? "UP" : "DOWN", nic.virtual ? "virt" : "", ip].filter(Boolean).join(" · ");
+                            const label = tag ? `${nic.name} (${tag})` : nic.name;
+                            return `<option value="${esc(nic.name)}" ${curVal === nic.name ? "selected" : ""}>${esc(label)}</option>`;
+                          }).join("")}
+                        </select>
+                        <button type="button" class="nh-btn nh-btn-ghost nh-btn-xs" id="btnRefreshInterfaces" ${state.networkInterfacesLoading ? "disabled" : ""} aria-label="${esc(t("common.refresh"))}" title="${esc(t("common.refresh"))}">${icon("refresh", state.networkInterfacesLoading ? "nh-spin" : "", 13)}</button>
+                      `;
+                    })()}
                   </div>
                 </div>
                 <div class="nh-flex-row" style="padding:14px 20px;border-bottom:1px solid var(--divider);gap:14px;font-size:12px;color:var(--text-secondary)">
@@ -3243,6 +3327,7 @@
     const platformStr = snap?.info?.os ? `${snap.info.os}/${snap.info.arch || ""}` : "—";
     const wDraft = state.webuiFormDraft || {
       listen: webuiCfg.listen || "127.0.0.1:35567",
+      basePath: webuiCfg.basePath || "",
       allowLan: Boolean(webuiCfg.allowLan),
       trustProxy: Boolean(webuiCfg.trustProxy),
       requireAuth: Boolean(webuiCfg.requireAuth),
@@ -3365,6 +3450,10 @@
                   <input id="wListen" class="nh-input nh-input-sm mono" value="${esc(wDraft.listen)}" ${unauthLocked && webuiCfg.allowLan ? "disabled" : ""} />
                 </label>
                 <label class="nh-field">
+                  <span class="nh-field-label">${esc(t("settings.webuiBasePath"))}</span>
+                  <input id="wBasePath" class="nh-input nh-input-sm mono" value="${esc(wDraft.basePath)}" placeholder="/nh" ${lockedAttr} />
+                </label>
+                <label class="nh-field">
                   <span class="nh-field-label">${esc(t("settings.webuiToken"))}</span>
                   <input id="wToken" type="password" class="nh-input nh-input-sm mono" value="${esc(wDraft.token)}" placeholder="${esc(t("settings.webuiTokenPlaceholder"))}" ${lockedAttr} />
                 </label>
@@ -3483,6 +3572,11 @@
                 <div class="nh-setting-desc">${esc(t("settings.backupDesc"))}</div>
               </div>
               <div class="nh-setting-ctrl">
+                <input id="backupImportFileInput" type="file" accept=".json,application/json" class="hidden" />
+                <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnImportFullBackup">
+                  ${icon("upload", "", 13)}
+                  <span>${esc(t("settings.backupImportBtn"))}</span>
+                </button>
                 <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnExportFullBackup">
                   ${icon("download", "", 13)}
                   <span>${esc(t("settings.backupExportBtn"))}</span>
@@ -3584,10 +3678,47 @@
         };
       }
 
+      const loadNetIfaces = async () => {
+        if (state.networkInterfacesLoading) return;
+        state.networkInterfacesLoading = true;
+        state.networkInterfacesError = "";
+        try {
+          state.networkInterfaces = await listNetworkInterfaces();
+        } catch (e) {
+          state.networkInterfacesError = e.message;
+        } finally {
+          state.networkInterfacesLoading = false;
+          if (state.activeView === "settings" && state.settingsAdvancedOpen && W.renderView) {
+            W.renderView();
+          }
+        }
+      };
+
+      if ($("btnToggleSettingsResolvers")) {
+        $("btnToggleSettingsResolvers").onclick = () => {
+          state.settingsResolversOpen = !state.settingsResolversOpen;
+          if (W.renderView) W.renderView();
+        };
+      }
+      if ($("btnToggleSettingsProbeTuning")) {
+        $("btnToggleSettingsProbeTuning").onclick = () => {
+          state.settingsProbeTuningOpen = !state.settingsProbeTuningOpen;
+          if (W.renderView) W.renderView();
+        };
+      }
+      if ($("btnToggleSettingsAlerts")) {
+        $("btnToggleSettingsAlerts").onclick = () => {
+          state.settingsAlertsOpen = !state.settingsAlertsOpen;
+          if (W.renderView) W.renderView();
+        };
+      }
       if ($("btnToggleAdvanced")) {
         $("btnToggleAdvanced").onclick = () => {
           state.settingsAdvancedOpen = !state.settingsAdvancedOpen;
           if (W.renderView) W.renderView();
+          if (state.settingsAdvancedOpen && !state.networkInterfaces) {
+            loadNetIfaces();
+          }
         };
       }
 
@@ -3747,7 +3878,8 @@
         };
       }
       if (state.settingsAdvancedOpen) {
-        bindSettingsFormControls("advanced", ["advPreferFamily", "advLogMaxMB", "advLogBackups", "advProxyRespTimeout", "advDnsListen", "advDnsPrivateDomains"], ["advRefreshStartup", "advDnsEnabled", "advDnsAutoSystem", "advDnsAllowPrivate"]);
+        bindSettingsFormControls("advanced", ["advPreferFamily", "advOutboundInterface", "advLogMaxMB", "advLogBackups", "advProxyRespTimeout", "advDnsListen", "advDnsPrivateDomains"], ["advRefreshStartup", "advDnsEnabled", "advDnsAutoSystem", "advDnsAllowPrivate"]);
+        if ($("btnRefreshInterfaces")) $("btnRefreshInterfaces").onclick = () => loadNetIfaces();
         if ($("advDiscard")) $("advDiscard").onclick = () => discardSettingsForm("advanced");
         if ($("advSave")) $("advSave").onclick = () => saveSettingsForm("advanced");
         if ($("btnDnsSystemApply")) {
@@ -3839,6 +3971,7 @@
     const syncWebuiDraft = () => {
       state.webuiFormDraft = {
         listen: $("wListen")?.value ?? webuiCfg.listen,
+        basePath: $("wBasePath")?.value ?? webuiCfg.basePath ?? "",
         token: $("wToken")?.value ?? "",
         tlsCertFile: $("wTlsCert")?.value ?? "",
         tlsKeyFile: $("wTlsKey")?.value ?? "",
@@ -3852,7 +3985,7 @@
       if ($("wDirtyBadge")) $("wDirtyBadge").classList.remove("hidden");
       updateDirtyIndicators();
     };
-    ["wListen", "wToken", "wTlsCert", "wTlsKey"].forEach((id) => {
+    ["wListen", "wBasePath", "wToken", "wTlsCert", "wTlsKey"].forEach((id) => {
       const el = $(id);
       if (el) el.addEventListener("input", syncWebuiDraft);
     });
@@ -3905,6 +4038,7 @@
             payload.requireAuth = readSwitchChecked("wRequireAuth");
           }
           if (!unauthLocked) {
+            payload.basePath = ($("wBasePath")?.value || "").trim();
             payload.allowLan = readSwitchChecked("wAllowLan");
             payload.trustProxy = readSwitchChecked("wTrustProxy");
             payload.clearToken = readSwitchChecked("wClearToken");
@@ -3932,9 +4066,8 @@
       };
     }
     if ($("btnSignOut")) {
-      $("btnSignOut").onclick = () => {
-        sessionStorage.removeItem("nh_webui_token");
-        clearSessionState(true);
+      $("btnSignOut").onclick = async () => {
+        await logout();
       };
     }
     if ($("btnRestartWebUI")) {
@@ -3971,6 +4104,34 @@
         if (W.openUpdateModal) W.openUpdateModal(state.updateInfo, "");
       };
     }
+    if ($("btnImportFullBackup")) {
+      $("btnImportFullBackup").onclick = () => {
+        const fi = $("backupImportFileInput");
+        if (fi && typeof fi.click === "function") fi.click();
+      };
+    }
+    if ($("backupImportFileInput")) {
+      $("backupImportFileInput").onchange = async (e) => {
+        const file = e?.target?.files?.[0];
+        if (!file) return;
+        try {
+          const text = await file.text();
+          const parsed = JSON.parse(text);
+          if (!parsed || typeof parsed !== "object") {
+            throw new Error(t("settings.backupImportInvalid"));
+          }
+          let restoredPresets = 0;
+          if (Array.isArray(parsed.customPresets)) {
+            const saved = saveCustomPresets(parsed.customPresets);
+            restoredPresets = saved.length;
+          }
+          toast(t("toast.backupImported", { presets: restoredPresets }));
+          if (W.renderView) W.renderView();
+        } catch (err) {
+          toast(t("toast.actionFailed", { error: err.message }), true);
+        }
+      };
+    }
     if ($("btnExportFullBackup")) {
       $("btnExportFullBackup").onclick = () => {
         const cfgSnap = state.snapshot?.config || {};
@@ -3982,8 +4143,10 @@
           config: redactSecretsDeep(cfgSnap),
           rules: asArray(state.snapshot?.rules),
           subscriptions: redactSecretsDeep(asArray(state.snapshot?.subscriptions)),
+          customPresets: loadCustomPresets(),
           webuiConfig: redactSecretsDeep({
             listen: state.webuiCfg?.listen || "",
+            basePath: state.webuiCfg?.basePath || "",
             allowLan: Boolean(state.webuiCfg?.allowLan),
             trustProxy: Boolean(state.webuiCfg?.trustProxy),
             requireAuth: Boolean(state.webuiCfg?.requireAuth),

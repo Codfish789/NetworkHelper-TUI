@@ -9,14 +9,14 @@
 ```text
 cmd/nhctl                     CLI & interactive TUI entrypoint (pre/post-subcommand global flags, human-readable & --json output, 4-shell completions)
    ├─ internal/tui            Interactive menu controller (rules, proxy/SNI, local DNS forwarder, live domain traffic, alerts, WebUI service)
-   ├─ internal/webui          Embedded 5-page SPA WebUI + Control API v1 reverse proxy (loopback + RequireAuth: true default, self-signed TLS generator, authenticated POST /webui/restart)
+   ├─ internal/webui          Embedded 5-page SPA WebUI + Control API v1 reverse proxy (loopback + RequireAuth: true default, basePath sub-path mounting, HttpOnly cookie sessions, self-signed TLS generator, authenticated POST /webui/restart)
    ├─ internal/coremgr        Core process launcher & cross-platform OS service manager for Core and WebUI (systemd / launchd / Windows Task Scheduler XML)
    ├─ internal/client         Standalone Control API v1 wire client & re-discovering provider (Unix socket / Named Pipe / HTTP+SSE; proxy stats, history, Firefox policy, alerts)
    ├─ internal/updater        Fail-closed GitHub Releases checker & SHA-256 verified atomic binary self-updater
    ├─ internal/safefs         No-follow regular-file readers and bounded filesystem helpers
    ├─ internal/termutil       Terminal ANSI/VT escape-sequence sanitization and formatting helpers
    ├─ internal/i18n           Embedded 4-locale message catalog (en-US, zh-CN, zh-TW, ja-JP)
-   └─ internal/buildinfo      Build version (1.9.x), commit, date, and Control API protocol compatibility metadata
+   └─ internal/buildinfo      Build version (1.10.x), commit, date, and Control API protocol compatibility metadata
 ```
 
 ## Working Principles & Decoupling Guarantee

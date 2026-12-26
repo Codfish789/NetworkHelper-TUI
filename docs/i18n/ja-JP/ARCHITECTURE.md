@@ -16,7 +16,7 @@ cmd/nhctl                     CLI および対話型 TUI エントリポイン�
    ├─ internal/safefs         シンボリックリンク非追従の通常ファイルリーダーおよび境界付きファイルシステムヘルパー
    ├─ internal/termutil       ターミナル ANSI/VT エスケープシーケンスのサニタイズおよび整形ヘルパー
    ├─ internal/i18n           埋め込み 4 ロケールメッセージカタログ（en-US、zh-CN、zh-TW、ja-JP）
-   └─ internal/buildinfo      ビルドバージョン（1.9.x）、コミット、日時、および Control API プロトコル互換性メタデータ
+   └─ internal/buildinfo      ビルドバージョン（1.10.x）、コミット、日時、および Control API プロトコル互換性メタデータ
 ```
 
 ## 動作原理と分離保証

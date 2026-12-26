@@ -71,6 +71,9 @@ func runStatusCommand(ctx context.Context, cli *client.Client, subArgs []string,
 		fmt.Printf("Alerts   : enabled=%v provider=%s sent=%d failed=%d\n",
 			snap.Alerts.Enabled, termutil.Sanitize(snap.Alerts.Provider), snap.Alerts.SentCount, snap.Alerts.FailedCount)
 	}
+	if iface, _ := snap.Config["outboundInterface"].(string); strings.TrimSpace(iface) != "" {
+		fmt.Printf("Outbound : %s\n", termutil.Sanitize(strings.TrimSpace(iface)))
+	}
 	fmt.Printf("Scheduler: running=%v runs=%d healthChecks=%d\n", snap.Scheduler.Running, snap.Scheduler.RunCount, snap.Scheduler.HealthCount)
 	fmt.Printf("IP Update: running=%v (%d attempts/%ds, spacing=%ds, total=%d)\n",
 		snap.IPAutoUpdate.Running, snap.IPAutoUpdate.AttemptsPerInterval, snap.IPAutoUpdate.IntervalSec, snap.IPAutoUpdate.AttemptSpacingSec, snap.IPAutoUpdate.TotalAttempts)
@@ -1400,6 +1403,7 @@ var supportedConfigSetKeys = []string{
 	"autoConfigureSystemDns",
 	"allowPrivateForward",
 	"privateDomains",
+	"outboundInterface",
 }
 
 func extractSafeCoreConfigValues(snap client.Snapshot) map[string]any {
@@ -1475,6 +1479,11 @@ func extractSafeCoreConfigValues(snap client.Snapshot) map[string]any {
 		privateDomains = []string{}
 	}
 
+	outboundIface := ""
+	if v, ok := snap.Config["outboundInterface"].(string); ok {
+		outboundIface = strings.TrimSpace(v)
+	}
+
 	return map[string]any{
 		"proxyListen":                   nestedString("proxy", "listen", snap.Proxy.Listen),
 		"proxyHttpListen":               nestedString("proxy", "httpListen", snap.Proxy.HTTPListen),
@@ -1500,6 +1509,7 @@ func extractSafeCoreConfigValues(snap client.Snapshot) map[string]any {
 		"autoConfigureSystemDns":        nestedBool("dnsServer", "autoConfigureSystemDns", snap.DNSServer.AutoConfigureSystemDNS),
 		"allowPrivateForward":           nestedBool("dnsServer", "allowPrivateForward", snap.DNSServer.AllowPrivateForward),
 		"privateDomains":                privateDomains,
+		"outboundInterface":             outboundIface,
 	}
 }
 
@@ -1707,6 +1717,17 @@ func buildConfigSetPatch(rawKey, rawVal string) (canonicalKey string, parsedVal 
 			return "", nil, nil, perr
 		}
 		return "privateDomains", doms, map[string]any{"dnsServer": map[string]any{"privateDomains": doms}}, nil
+
+	case "outboundinterface", "outbound-interface", "outbound_interface":
+		switch strings.ToLower(val) {
+		case "", "off", "none", "default", "auto", "-":
+			return "outboundInterface", "", map[string]any{"outboundInterface": ""}, nil
+		}
+		clean, verr := client.ValidateOutboundInterface(val)
+		if verr != nil {
+			return "", nil, nil, fmt.Errorf("invalid outboundInterface %q: %w", rawVal, verr)
+		}
+		return "outboundInterface", clean, map[string]any{"outboundInterface": clean}, nil
 
 	default:
 		return "", nil, nil, fmt.Errorf("unsupported config key %q (supported: %s)", rawKey, strings.Join(supportedConfigSetKeys, ", "))
@@ -2395,6 +2416,68 @@ func runDNSCommand(ctx context.Context, cli *client.Client, args []string, asJSO
 		}
 	default:
 		fmt.Fprintf(os.Stderr, "unknown dns action: %s (use resolve|cache|system)\n", termutil.Sanitize(action))
+		return 2
+	}
+}
+
+func runNetCommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
+	action := "interfaces"
+	var rest []string
+	if len(args) > 0 {
+		action = strings.ToLower(strings.TrimSpace(args[0]))
+		rest = args[1:]
+	}
+	switch action {
+	case "interfaces", "interface", "iface", "ifaces", "ls", "list":
+		if len(rest) > 0 {
+			fmt.Fprintf(os.Stderr, "unexpected net %s arguments: %v\n", termutil.Sanitize(action), rest)
+			return 2
+		}
+		resp, err := cli.ListNetworkInterfaces(ctx)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "net interfaces error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
+		}
+		if asJSON {
+			printJSON(resp)
+			return 0
+		}
+		if strings.TrimSpace(resp.Configured) != "" {
+			fmt.Printf("Outbound Interface : %s\n", termutil.Sanitize(resp.Configured))
+		} else {
+			fmt.Println("Outbound Interface : (OS default)")
+		}
+		if len(resp.Interfaces) == 0 {
+			fmt.Println("No network interfaces found.")
+			return 0
+		}
+		fmt.Printf("%-22s  %3s  %-4s  %-8s  %-18s  %s\n", "NAME", "IDX", "UP", "TYPE", "IPv4", "IPv6")
+		for _, nic := range resp.Interfaces {
+			name := termutil.Sanitize(nic.Name)
+			if strings.TrimSpace(resp.Configured) != "" && nic.Name == resp.Configured {
+				name += " *"
+			}
+			upStr := "down"
+			if nic.Up {
+				upStr = "up"
+			}
+			kindStr := "physical"
+			if nic.Virtual {
+				kindStr = "virtual"
+			}
+			v4 := "-"
+			if len(nic.IPv4) > 0 {
+				v4 = termutil.Sanitize(strings.Join(nic.IPv4, ", "))
+			}
+			v6 := "-"
+			if len(nic.IPv6) > 0 {
+				v6 = termutil.Sanitize(strings.Join(nic.IPv6, ", "))
+			}
+			fmt.Printf("%-22s  %3d  %-4s  %-8s  %-18s  %s\n", name, nic.Index, upStr, kindStr, v4, v6)
+		}
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "unknown net action: %s (use interfaces)\n", termutil.Sanitize(action))
 		return 2
 	}
 }

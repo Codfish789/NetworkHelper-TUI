@@ -14,12 +14,16 @@ import (
 
 	"github.com/Codfish789/NetworkHelper-TUI/internal/client"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/coremgr"
+	"github.com/Codfish789/NetworkHelper-TUI/internal/devca"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/gitca"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/termutil"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/webui"
 )
 
-var cliGitCAManager = gitca.DefaultManager()
+var (
+	cliGitCAManager = gitca.DefaultManager()
+	cliDevCAManager = devca.DefaultManager()
+)
 
 func isValidProxySNIMode(mode string) bool {
 	switch mode {
@@ -114,6 +118,7 @@ func runWebUICommand(
 	restartCh := make(chan struct{}, 1)
 	srv := webui.NewServer(webui.Options{
 		Listen:              effectiveCfg.Listen,
+		BasePath:            effectiveCfg.BasePath,
 		AllowLAN:            effectiveCfg.AllowLAN,
 		TrustProxy:          effectiveCfg.TrustProxy,
 		RequireAuth:         effectiveCfg.RequireAuth,
@@ -160,6 +165,9 @@ func runWebUICommand(
 	fmt.Printf("  Launch URL : %s\n", termutil.Sanitize(launchURL))
 	fmt.Printf("  Bind Policy: %s\n", bindDesc)
 	fmt.Printf("  Auth Mode  : %s\n", authDesc)
+	if effectiveCfg.BasePath != "" {
+		fmt.Printf("  Base Path  : %s\n", termutil.Sanitize(effectiveCfg.BasePath))
+	}
 	if effectiveCfg.TrustProxy {
 		fmt.Printf("  Proxy Trust: enabled (loopback peer only)\n")
 	}
@@ -214,6 +222,7 @@ func runWebUIConfigCommand(g globalOpts, args []string) int {
 			printJSON(map[string]any{
 				"configPath":       cfgPath,
 				"listen":           c.Listen,
+				"basePath":         c.BasePath,
 				"allowLan":         c.AllowLAN,
 				"requireAuth":      c.RequireAuth,
 				"tokenConfigured":  c.Token != "",
@@ -228,6 +237,11 @@ func runWebUIConfigCommand(g globalOpts, args []string) int {
 		}
 		fmt.Printf("Config File      : %s\n", termutil.Sanitize(cfgPath))
 		fmt.Printf("Listen           : %s\n", termutil.Sanitize(c.Listen))
+		basePathDisp := "(root)"
+		if c.BasePath != "" {
+			basePathDisp = c.BasePath
+		}
+		fmt.Printf("Base Path        : %s\n", termutil.Sanitize(basePathDisp))
 		fmt.Printf("Allow LAN        : %v\n", c.AllowLAN)
 		fmt.Printf("Require Auth     : %v (staticToken=%v)\n", c.RequireAuth, c.Token != "")
 		fmt.Printf("Trust Proxy      : %v\n", c.TrustProxy)
@@ -251,6 +265,7 @@ func runWebUIConfigCommand(g globalOpts, args []string) int {
 	case "set":
 		wfs := flag.NewFlagSet("webui config set", flag.ContinueOnError)
 		listen := wfs.String("listen", "", "WebUI listen address (host:port)")
+		basePath := wfs.String("base-path", "", "Sub-path prefix for reverse proxy (e.g. /nh, or 'off' to clear)")
 		allowLANStr := wfs.String("allow-lan", "", "Allow non-loopback LAN bind (true|false)")
 		authStr := wfs.String("auth", "", "Require Bearer token auth (true|false)")
 		trustProxyStr := wfs.String("trust-proxy", "", "Trust forwarded headers from loopback proxy (true|false)")
@@ -261,19 +276,53 @@ func runWebUIConfigCommand(g globalOpts, args []string) int {
 		if err := wfs.Parse(rest); err != nil {
 			return 2
 		}
-		if wfs.NArg() > 0 {
-			fmt.Fprintf(os.Stderr, "unexpected webui config set arguments: %v\n", wfs.Args())
-			return 2
-		}
 		visited := map[string]bool{}
 		wfs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
-		if len(visited) == 0 {
-			fmt.Fprintln(os.Stderr, "usage: nhctl webui config set [--listen ADDR] [--allow-lan true|false] [--auth true|false] [--trust-proxy true|false] [--persist-core true|false] [--auto-check-updates true|false] [--tls-cert PATH] [--tls-key PATH]")
+		posBasePathSet := false
+		posBasePathVal := ""
+		if wfs.NArg() > 0 {
+			if wfs.NArg() == 2 {
+				posKey := strings.ToLower(strings.TrimSpace(wfs.Arg(0)))
+				if posKey == "basepath" || posKey == "base-path" || posKey == "base_path" {
+					if visited["base-path"] {
+						fmt.Fprintln(os.Stderr, "webui config set error: basePath specified both positionally and via --base-path")
+						return 2
+					}
+					posBasePathSet = true
+					posBasePathVal = wfs.Arg(1)
+				} else {
+					fmt.Fprintf(os.Stderr, "unexpected webui config set arguments: %v\n", wfs.Args())
+					return 2
+				}
+			} else {
+				fmt.Fprintf(os.Stderr, "unexpected webui config set arguments: %v\n", wfs.Args())
+				return 2
+			}
+		}
+		if len(visited) == 0 && !posBasePathSet {
+			fmt.Fprintln(os.Stderr, "usage: nhctl webui config set [basePath <path|off>] [--base-path PATH|off] [--listen ADDR] [--allow-lan true|false] [--auth true|false] [--trust-proxy true|false] [--persist-core true|false] [--auto-check-updates true|false] [--tls-cert PATH] [--tls-key PATH]")
 			return 2
 		}
 		next := cfg
 		if visited["listen"] {
 			next.Listen = strings.TrimSpace(*listen)
+		}
+		if visited["base-path"] || posBasePathSet {
+			rawBP := strings.TrimSpace(*basePath)
+			if posBasePathSet {
+				rawBP = strings.TrimSpace(posBasePathVal)
+			}
+			switch strings.ToLower(rawBP) {
+			case "", "off", "none", "root", "-":
+				next.BasePath = ""
+			default:
+				bp, berr := webui.ValidateBasePath(rawBP)
+				if berr != nil {
+					fmt.Fprintf(os.Stderr, "webui config set error: invalid basePath %q: %s\n", rawBP, termutil.Sanitize(berr.Error()))
+					return 2
+				}
+				next.BasePath = bp
+			}
 		}
 		if visited["allow-lan"] {
 			b, berr := parseBoolStrict("allow-lan", *allowLANStr)
@@ -1923,8 +1972,125 @@ func runCACommand(ctx context.Context, cli *client.Client, args []string, asJSON
 			return 2
 		}
 
+	case "devtools", "dev":
+		sub := "status"
+		var subRest []string
+		if len(rest) > 0 {
+			sub = strings.ToLower(strings.TrimSpace(rest[0]))
+			subRest = rest[1:]
+		}
+		mgr := cliDevCAManager
+		if mgr == nil {
+			mgr = devca.DefaultManager()
+		}
+		parseToolArgs := func(raw []string) ([]string, error) {
+			var flat []string
+			for _, a := range raw {
+				flat = append(flat, splitCSV(a)...)
+			}
+			return devca.NormalizeTools(flat)
+		}
+		toolNamesFromReport := func(items []devca.ToolStatus) string {
+			names := make([]string, 0, len(items))
+			for _, it := range items {
+				names = append(names, it.Tool)
+			}
+			return strings.Join(names, ", ")
+		}
+		switch sub {
+		case "status":
+			tools, terr := parseToolArgs(subRest)
+			if terr != nil {
+				fmt.Fprintf(os.Stderr, "ca devtools status error: %s\n", termutil.Sanitize(terr.Error()))
+				return 2
+			}
+			st, err := mgr.Status(ctx, tools)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "ca devtools status error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
+			}
+			if asJSON {
+				printJSON(st)
+				return 0
+			}
+			if st.BundlePath != "" {
+				fmt.Printf("Bundle  : %s (exists=%v)\n", termutil.Sanitize(st.BundlePath), st.BundleExists)
+			}
+			if st.Platform != "" {
+				fmt.Printf("Platform: %s\n", termutil.Sanitize(st.Platform))
+			}
+			fmt.Printf("%-8s  %-7s  %-28s  %s\n", "TOOL", "MANAGED", "VARS", "DETAIL")
+			for _, it := range st.Tools {
+				vars := strings.Join(it.EnvVars, ",")
+				if vars == "" {
+					vars = "-"
+				}
+				detail := it.Detail
+				if it.Error != "" {
+					detail = "ERR: " + it.Error
+				}
+				fmt.Printf("%-8s  %-7v  %-28s  %s\n",
+					termutil.Sanitize(it.Tool), it.Managed, termutil.Sanitize(vars), termutil.Sanitize(detail))
+			}
+			return 0
+
+		case "apply":
+			dfs := flag.NewFlagSet("ca devtools apply", flag.ContinueOnError)
+			useBundle := dfs.Bool("bundle", false, "For git, use combined CA bundle PEM (http.sslCAInfo) instead of OS native backend")
+			if err := dfs.Parse(reorderBoolFlagsFirst(subRest, map[string]bool{"bundle": true})); err != nil {
+				return 2
+			}
+			tools, terr := parseToolArgs(dfs.Args())
+			if terr != nil {
+				fmt.Fprintf(os.Stderr, "ca devtools apply error: %s\n", termutil.Sanitize(terr.Error()))
+				return 2
+			}
+			res, err := mgr.Apply(ctx, tools, cli.DownloadCABundle, devca.ApplyOptions{UseBundleForGit: *useBundle})
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "ca devtools apply error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
+			}
+			if asJSON {
+				printJSON(res)
+				return 0
+			}
+			fmt.Printf("Dev-Tool CA Apply: applied=%v tools=%s\n", res.Applied, termutil.Sanitize(toolNamesFromReport(res.Tools)))
+			if res.BundlePath != "" {
+				fmt.Printf("Bundle           : %s\n", termutil.Sanitize(res.BundlePath))
+			}
+			if res.Message != "" {
+				fmt.Printf("Message          : %s\n", termutil.Sanitize(res.Message))
+			}
+			return 0
+
+		case "remove", "uninstall":
+			tools, terr := parseToolArgs(subRest)
+			if terr != nil {
+				fmt.Fprintf(os.Stderr, "ca devtools remove error: %s\n", termutil.Sanitize(terr.Error()))
+				return 2
+			}
+			res, err := mgr.Remove(ctx, tools)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "ca devtools remove error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
+			}
+			if asJSON {
+				printJSON(res)
+				return 0
+			}
+			fmt.Printf("Dev-Tool CA Remove: removed=%v tools=%s\n", res.Removed, termutil.Sanitize(toolNamesFromReport(res.Tools)))
+			if res.Message != "" {
+				fmt.Printf("Message           : %s\n", termutil.Sanitize(res.Message))
+			}
+			return 0
+
+		default:
+			fmt.Fprintf(os.Stderr, "unknown ca devtools action: %s (use status|apply|remove [git|node|python|cargo|all])\n", termutil.Sanitize(sub))
+			return 2
+		}
+
 	default:
-		fmt.Fprintf(os.Stderr, "unknown ca action: %s (use status|init|install|remove|rotate|export|bundle|firefox|git)\n", termutil.Sanitize(action))
+		fmt.Fprintf(os.Stderr, "unknown ca action: %s (use status|init|install|remove|rotate|export|bundle|firefox|git|devtools)\n", termutil.Sanitize(action))
 		return 2
 	}
 }

@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="en" data-theme="light" data-accent="blue">
+<html lang="en" data-theme="light" data-accent="blue" data-base-path="">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
   <title>NetworkHelper</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <div class="nh-shell">
@@ -106,9 +106,18 @@
           <span class="nh-footer-ver tabular-nums" id="tuiVersion">—</span>
           <span class="nh-sse-dot is-connecting" id="sseDot" role="status" title="SSE: connecting" aria-label="SSE: connecting"></span>
         </div>
-        <button type="button" class="nh-theme-btn" id="btnTheme" title="Theme" aria-label="Theme">
-          <span id="themeIconWrap" class="nh-theme-icon-wrap"></span>
-        </button>
+        <div class="nh-footer-actions">
+          <button type="button" class="nh-theme-btn hidden" id="btnSidebarSignOut" title="Sign Out" aria-label="Sign Out">
+            <svg class="nh-svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+              <polyline points="16 17 21 12 16 7" />
+              <line x1="21" x2="9" y1="12" y2="12" />
+            </svg>
+          </button>
+          <button type="button" class="nh-theme-btn" id="btnTheme" title="Theme" aria-label="Theme">
+            <span id="themeIconWrap" class="nh-theme-icon-wrap"></span>
+          </button>
+        </div>
       </div>
     </aside>
 
@@ -177,11 +186,11 @@
 
   <div class="nh-toast-stack" id="toastStack" aria-live="polite" aria-atomic="false"></div>
 
-  <script src="/i18n.js"></script>
-  <script src="/api.js"></script>
-  <script src="/modals.js"></script>
-  <script src="/views_core.js"></script>
-  <script src="/views_ops.js"></script>
-  <script src="/app.js"></script>
+  <script src="./i18n.js"></script>
+  <script src="./api.js"></script>
+  <script src="./modals.js"></script>
+  <script src="./views_core.js"></script>
+  <script src="./views_ops.js"></script>
+  <script src="./app.js"></script>
 </body>
 </html>

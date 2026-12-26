@@ -42,6 +42,10 @@ const (
 
 	sseTicketTTL                 = 30 * time.Second
 	maxSSETickets                = 64
+	sessionCookieName            = "nh_webui_session"
+	maxWebUISessions             = 64
+	sessionTTL                   = 24 * time.Hour
+	maxLoginBodyBytes            = 4 * 1024
 	maxTotalSSEStreams           = 16
 	maxPerIPSSEStreams           = 4
 	sseWriteDeadline             = 10 * time.Second
@@ -103,6 +107,7 @@ type Options struct {
 	Listen              string
 	AllowLAN            bool
 	TrustProxy          bool
+	BasePath            string
 	RequireAuth         bool
 	Token               string
 	TLSCertFile         string
@@ -128,8 +133,10 @@ type PublicConfig struct {
 	Listen           string             `json:"listen,omitempty"`
 	AllowLAN         bool               `json:"allowLan"`
 	TrustProxy       bool               `json:"trustProxy"`
+	BasePath         string             `json:"basePath,omitempty"`
 	RequireAuth      bool               `json:"requireAuth"`
 	AuthActive       bool               `json:"authActive"`
+	Authenticated    bool               `json:"authenticated,omitempty"`
 	TokenConfigured  bool               `json:"tokenConfigured"`
 	TLSCertFile      string             `json:"tlsCertFile,omitempty"`
 	TLSKeyFile       string             `json:"tlsKeyFile,omitempty"`
@@ -145,6 +152,7 @@ type configPatchRequest struct {
 	Listen           *string `json:"listen,omitempty"`
 	AllowLAN         *bool   `json:"allowLan,omitempty"`
 	TrustProxy       *bool   `json:"trustProxy,omitempty"`
+	BasePath         *string `json:"basePath,omitempty"`
 	RequireAuth      *bool   `json:"requireAuth,omitempty"`
 	Token            *string `json:"token,omitempty"`
 	ClearToken       bool    `json:"clearToken,omitempty"`
@@ -152,6 +160,17 @@ type configPatchRequest struct {
 	TLSKeyFile       *string `json:"tlsKeyFile,omitempty"`
 	PersistCore      *bool   `json:"persistCore,omitempty"`
 	AutoCheckUpdates *bool   `json:"autoCheckUpdates,omitempty"`
+}
+
+type loginRequest struct {
+	Token string `json:"token"`
+}
+
+type webUISession struct {
+	seq       uint64
+	createdAt time.Time
+	lastUsed  time.Time
+	expiresAt time.Time
 }
 
 // Server serves the embedded WebUI SPA and proxies /api/v1/* calls to NetworkHelper-Core.
@@ -208,6 +227,9 @@ type Server struct {
 
 	ticketMu    sync.Mutex
 	tickets     map[string]time.Time
+	sessionMu   sync.Mutex
+	sessionSeq  uint64
+	sessions    map[string]*webUISession
 	authLimiter *authRateLimiter
 
 	warnOut               io.Writer
@@ -226,6 +248,7 @@ func NewServer(opts Options) *Server {
 		Listen:           opts.Listen,
 		AllowLAN:         opts.AllowLAN,
 		TrustProxy:       opts.TrustProxy,
+		BasePath:         opts.BasePath,
 		RequireAuth:      opts.RequireAuth,
 		Token:            opts.Token,
 		TLSCertFile:      opts.TLSCertFile,
@@ -263,6 +286,7 @@ func NewServer(opts Options) *Server {
 		newConns:              make(map[net.Conn]struct{}),
 		ssePerIP:              make(map[string]int),
 		tickets:               make(map[string]time.Time),
+		sessions:              make(map[string]*webUISession),
 		authLimiter:           newAuthRateLimiter(),
 		updateCacheTTL:        defaultUpdateCheckCacheTTL,
 		updateRefreshCooldown: defaultUpdateRefreshCooldown,
@@ -310,9 +334,13 @@ func (s *Server) ApplyConfig(cfg Config) error {
 		}
 	}
 	s.mu.Lock()
+	tokenChanged := subtle.ConstantTimeCompare([]byte(s.savedCfg.Token), []byte(cfg.Token)) != 1 || s.savedCfg.RequireAuth != cfg.RequireAuth
 	s.savedCfg = cfg
 	s.overrideCfg = nil
 	s.mu.Unlock()
+	if tokenChanged {
+		s.clearSessions()
+	}
 	return nil
 }
 
@@ -513,12 +541,13 @@ func (s *Server) Start() (string, error) {
 		scheme = "https"
 	}
 	displayAddr := formatDisplayAddr(ln.Addr().String())
-	launchURL := fmt.Sprintf("%s://%s/", scheme, displayAddr)
+	launchURL := fmt.Sprintf("%s://%s%s/", scheme, displayAddr, cfg.BasePath)
 	if ephemeralToken {
-		launchURL = fmt.Sprintf("%s://%s/#token=%s", scheme, displayAddr, token)
+		launchURL = fmt.Sprintf("%s://%s%s/#token=%s", scheme, displayAddr, cfg.BasePath, token)
 	}
 
 	s.authLimiter.reset()
+	s.clearSessions()
 
 	doneCh := make(chan struct{})
 	s.ln = ln
@@ -574,6 +603,7 @@ func (s *Server) Stop() error {
 	s.ticketMu.Lock()
 	clear(s.tickets)
 	s.ticketMu.Unlock()
+	s.clearSessions()
 	s.authLimiter.reset()
 	s.clearUpdateCache()
 
@@ -666,8 +696,10 @@ func (s *Server) publicConfigLocked() PublicConfig {
 		Listen:           cfg.Listen,
 		AllowLAN:         cfg.AllowLAN,
 		TrustProxy:       cfg.TrustProxy,
+		BasePath:         cfg.BasePath,
 		RequireAuth:      cfg.RequireAuth,
 		AuthActive:       s.running && s.activeCfg.RequireAuth,
+		Authenticated:    true,
 		TokenConfigured:  cfg.Token != "",
 		TLSCertFile:      cfg.TLSCertFile,
 		TLSKeyFile:       cfg.TLSKeyFile,
@@ -677,6 +709,162 @@ func (s *Server) publicConfigLocked() PublicConfig {
 		Persistable:      s.configPath != "",
 		RestartRequired:  restartRequired,
 	}
+}
+
+func (s *Server) createSession() (string, error) {
+	var rnd [24]byte
+	if _, err := rand.Read(rnd[:]); err != nil {
+		return "", err
+	}
+	sid := hex.EncodeToString(rnd[:])
+	now := time.Now()
+
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	if s.sessions == nil {
+		s.sessions = make(map[string]*webUISession)
+	}
+	for k, sess := range s.sessions {
+		if now.After(sess.expiresAt) {
+			delete(s.sessions, k)
+		}
+	}
+	for len(s.sessions) >= maxWebUISessions {
+		var oldestKey string
+		var oldestTime time.Time
+		var oldestSeq uint64
+		for k, sess := range s.sessions {
+			if oldestKey == "" || sess.lastUsed.Before(oldestTime) || (sess.lastUsed.Equal(oldestTime) && sess.seq < oldestSeq) {
+				oldestKey = k
+				oldestTime = sess.lastUsed
+				oldestSeq = sess.seq
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(s.sessions, oldestKey)
+	}
+	s.sessionSeq++
+	s.sessions[sid] = &webUISession{
+		seq:       s.sessionSeq,
+		createdAt: now,
+		lastUsed:  now,
+		expiresAt: now.Add(sessionTTL),
+	}
+	return sid, nil
+}
+
+func (s *Server) validateSessionCookie(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	c, err := r.Cookie(sessionCookieName)
+	if err != nil {
+		return false
+	}
+	sid := strings.TrimSpace(c.Value)
+	if len(sid) != 48 {
+		return false
+	}
+	now := time.Now()
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	sess, ok := s.sessions[sid]
+	if !ok {
+		return false
+	}
+	if now.After(sess.expiresAt) {
+		delete(s.sessions, sid)
+		return false
+	}
+	s.sessionSeq++
+	sess.seq = s.sessionSeq
+	sess.lastUsed = now
+	return true
+}
+
+func (s *Server) deleteSessionFromRequest(r *http.Request) {
+	if r == nil {
+		return
+	}
+	c, err := r.Cookie(sessionCookieName)
+	if err != nil {
+		return
+	}
+	sid := strings.TrimSpace(c.Value)
+	if sid == "" {
+		return
+	}
+	s.sessionMu.Lock()
+	delete(s.sessions, sid)
+	s.sessionMu.Unlock()
+}
+
+func (s *Server) clearSessions() {
+	s.sessionMu.Lock()
+	clear(s.sessions)
+	s.sessionMu.Unlock()
+}
+
+func sessionCookiePath(basePath string) string {
+	if basePath != "" {
+		return basePath
+	}
+	return "/"
+}
+
+func isRequestSecure(r *http.Request, trustProxy bool) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	return trustProxy && isLoopbackRemoteAddr(r.RemoteAddr) && forwardedProto(r) == "https"
+}
+
+func resolveForwardedPrefix(r *http.Request, trustProxy bool) string {
+	if r == nil || !trustProxy || !isLoopbackRemoteAddr(r.RemoteAddr) {
+		return ""
+	}
+	vals := r.Header.Values("X-Forwarded-Prefix")
+	for i := len(vals) - 1; i >= 0; i-- {
+		parts := strings.Split(vals[i], ",")
+		for j := len(parts) - 1; j >= 0; j-- {
+			tok := strings.TrimSpace(parts[j])
+			if tok == "" {
+				continue
+			}
+			bp, err := ValidateBasePath(tok)
+			if err != nil {
+				return ""
+			}
+			return bp
+		}
+	}
+	return ""
+}
+
+func stripBasePathFromRequest(r *http.Request, prefix string) *http.Request {
+	r2 := r.Clone(r.Context())
+	r2.URL.Path = strings.TrimPrefix(r.URL.Path, prefix)
+	if r2.URL.Path == "" {
+		r2.URL.Path = "/"
+	}
+	if r.URL.RawPath != "" && strings.HasPrefix(r.URL.RawPath, prefix+"/") {
+		r2.URL.RawPath = strings.TrimPrefix(r.URL.RawPath, prefix)
+	}
+	return r2
+}
+
+func renderIndexHTML(templateBytes []byte, basePath string) []byte {
+	const needle = `data-base-path=""`
+	replacement := `data-base-path="` + basePath + `"`
+	if bytes.Contains(templateBytes, []byte(needle)) {
+		return bytes.Replace(templateBytes, []byte(needle), []byte(replacement), 1)
+	}
+	return bytes.Replace(templateBytes, []byte(`<html `), []byte(`<html `+replacement+` `), 1)
 }
 
 func (s *Server) issueSSETicket() (string, error) {
@@ -938,6 +1126,10 @@ func (s *Server) buildHandler(activeCfg Config, sessionToken string) (http.Handl
 	if err != nil {
 		return nil, err
 	}
+	indexHTMLBytes, err := fs.ReadFile(staticSub, "index.html")
+	if err != nil {
+		return nil, err
+	}
 	fileSrv := http.FileServer(http.FS(staticSub))
 	coreProxy := newCoreReverseProxy(s.onCoreUnauth)
 
@@ -984,7 +1176,46 @@ func (s *Server) buildHandler(activeCfg Config, sessionToken string) (http.Handl
 			}
 		}
 
-		// Built-in WebUI control endpoints (/webui/config, /webui/sse-ticket, /webui/update/check)
+		// Sub-path reverse proxy routing: honor configured BasePath or (when BasePath == "" and trustedLocalProxy)
+		// a strictly validated X-Forwarded-Prefix header.
+		effectiveBasePath := activeCfg.BasePath
+		if effectiveBasePath != "" {
+			if r.URL.Path == effectiveBasePath {
+				if r.Method == http.MethodGet || r.Method == http.MethodHead {
+					target := effectiveBasePath + "/"
+					if r.URL.RawQuery != "" {
+						target += "?" + r.URL.RawQuery
+					}
+					http.Redirect(boundedWriter, r, target, http.StatusFound)
+					return
+				}
+				writeJSONError(boundedWriter, http.StatusNotFound, "NOT_FOUND", "not found")
+				return
+			}
+			if !strings.HasPrefix(r.URL.Path, effectiveBasePath+"/") {
+				http.NotFound(boundedWriter, r)
+				return
+			}
+			r = stripBasePathFromRequest(r, effectiveBasePath)
+		} else if trustedLocalProxy {
+			if fwdPrefix := resolveForwardedPrefix(r, activeCfg.TrustProxy); fwdPrefix != "" {
+				effectiveBasePath = fwdPrefix
+				if r.URL.Path == fwdPrefix {
+					if r.Method == http.MethodGet || r.Method == http.MethodHead {
+						target := fwdPrefix + "/"
+						if r.URL.RawQuery != "" {
+							target += "?" + r.URL.RawQuery
+						}
+						http.Redirect(boundedWriter, r, target, http.StatusFound)
+						return
+					}
+				} else if strings.HasPrefix(r.URL.Path, fwdPrefix+"/") {
+					r = stripBasePathFromRequest(r, fwdPrefix)
+				}
+			}
+		}
+
+		// Built-in WebUI control endpoints (/webui/login, /webui/logout, /webui/config, /webui/sse-ticket, /webui/update/*, /webui/restart)
 		if strings.HasPrefix(r.URL.Path, "/webui/") {
 			setNoStoreHeaders(boundedWriter)
 			if !sameHostOrigin(r, activeCfg.TrustProxy) {
@@ -1002,8 +1233,14 @@ func (s *Server) buildHandler(activeCfg Config, sessionToken string) (http.Handl
 				}
 			}
 			switch r.URL.Path {
+			case "/webui/login":
+				s.handleWebUILogin(boundedWriter, r, activeCfg.RequireAuth, activeCfg.TrustProxy, effectiveBasePath, sessionToken)
+				return
+			case "/webui/logout":
+				s.handleWebUILogout(boundedWriter, r, activeCfg.TrustProxy, effectiveBasePath)
+				return
 			case "/webui/config":
-				s.handleWebUIConfig(boundedWriter, r, activeCfg.RequireAuth, activeCfg.TrustProxy, sessionToken)
+				s.handleWebUIConfig(boundedWriter, r, activeCfg.RequireAuth, activeCfg.TrustProxy, effectiveBasePath, sessionToken)
 				return
 			case "/webui/sse-ticket":
 				s.handleSSETicket(boundedWriter, r, activeCfg.RequireAuth, activeCfg.TrustProxy, sessionToken)
@@ -1061,49 +1298,170 @@ func (s *Server) buildHandler(activeCfg Config, sessionToken string) (http.Handl
 		if r.ContentLength != 0 {
 			boundedWriter.Header().Set("Connection", "close")
 		}
+		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+			setNoStoreHeaders(boundedWriter)
+			rendered := renderIndexHTML(indexHTMLBytes, effectiveBasePath)
+			boundedWriter.Header().Set("Content-Type", "text/html; charset=utf-8")
+			boundedWriter.Header().Set("Content-Length", strconv.Itoa(len(rendered)))
+			boundedWriter.WriteHeader(http.StatusOK)
+			if r.Method != http.MethodHead {
+				_, _ = boundedWriter.Write(rendered)
+			}
+			return
+		}
 		fileSrv.ServeHTTP(boundedWriter, r)
 	})), nil
 }
 
-func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requireAuth, trustProxy bool, sessionToken string) {
+func (s *Server) handleWebUILogin(w http.ResponseWriter, r *http.Request, requireAuth, trustProxy bool, basePath, sessionToken string) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "use POST")
+		return
+	}
+	if !requireAuth {
+		writeJSON(w, http.StatusOK, map[string]any{"authenticated": true})
+		return
+	}
+	key, isLoopbackIP := s.authLimiter.clientKey(r, trustProxy)
+	if !isLoopbackIP {
+		if retryAfter, blocked := s.authLimiter.isBlocked(key, false, time.Now()); blocked {
+			writeRateLimited(w, retryAfter)
+			return
+		}
+	}
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(patchDeadline))
+	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBodyBytes)
+
+	var req loginRequest
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "login request exceeds maximum size")
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, "INVALID_JSON", err.Error())
+		return
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		writeJSONError(w, http.StatusBadRequest, "INVALID_JSON", "unexpected trailing data in JSON payload")
+		return
+	}
+	_ = rc.SetReadDeadline(time.Time{})
+
+	tok := strings.TrimSpace(req.Token)
+	if sessionToken == "" || subtle.ConstantTimeCompare([]byte(tok), []byte(sessionToken)) != 1 {
+		now := time.Now()
+		if isLoopbackIP {
+			if retryAfter, blocked := s.authLimiter.isBlocked(key, true, now); blocked {
+				writeRateLimited(w, retryAfter)
+				return
+			}
+		}
+		if retryAfter, blocked := s.authLimiter.recordFailure(key, isLoopbackIP, now); blocked {
+			writeRateLimited(w, retryAfter)
+			return
+		}
+		writeJSONError(w, http.StatusUnauthorized, "WEBUI_UNAUTHORIZED", "WebUI authentication token required")
+		return
+	}
+
+	s.authLimiter.recordSuccess(key)
+	sid, err := s.createSession()
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "SESSION_ERROR", "failed to create WebUI session")
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    sid,
+		Path:     sessionCookiePath(basePath),
+		MaxAge:   int(sessionTTL.Seconds()),
+		HttpOnly: true,
+		Secure:   isRequestSecure(r, trustProxy),
+		SameSite: http.SameSiteStrictMode,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true})
+}
+
+func (s *Server) handleWebUILogout(w http.ResponseWriter, r *http.Request, trustProxy bool, basePath string) {
+	if r.Method != http.MethodPost {
+		writeJSONError(w, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED", "use POST")
+		return
+	}
+	s.deleteSessionFromRequest(r)
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     sessionCookiePath(basePath),
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   isRequestSecure(r, trustProxy),
+		SameSite: http.SameSiteStrictMode,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": false})
+}
+
+func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requireAuth, trustProxy bool, effectiveBasePath, sessionToken string) {
 	switch r.Method {
 	case http.MethodGet:
 		if r.ContentLength != 0 {
 			w.Header().Set("Connection", "close")
 		}
 		if requireAuth {
-			if strings.TrimSpace(r.Header.Get("Authorization")) == "" {
-				// Minimal unauthenticated discovery response so SPA knows to prompt for token
-				// without exposing local bind addresses or filesystem TLS paths.
-				writeJSON(w, http.StatusOK, PublicConfig{
-					RequireAuth: true,
-					AuthActive:  true,
-				})
-				return
-			}
+			hasAuthHeader := strings.TrimSpace(r.Header.Get("Authorization")) != ""
 			key, isLoopbackIP := s.authLimiter.clientKey(r, trustProxy)
-			if !isLoopbackIP {
-				if retryAfter, blocked := s.authLimiter.isBlocked(key, false, time.Now()); blocked {
-					writeRateLimited(w, retryAfter)
+			if !hasAuthHeader {
+				if s.validateSessionCookie(r) {
+					s.authLimiter.recordSuccess(key)
+				} else {
+					if _, cerr := r.Cookie(sessionCookieName); cerr == nil {
+						http.SetCookie(w, &http.Cookie{
+							Name:     sessionCookieName,
+							Value:    "",
+							Path:     sessionCookiePath(effectiveBasePath),
+							MaxAge:   -1,
+							HttpOnly: true,
+							Secure:   isRequestSecure(r, trustProxy),
+							SameSite: http.SameSiteStrictMode,
+						})
+					}
+					// Minimal unauthenticated discovery response so SPA knows to prompt for token
+					// without exposing local bind addresses or filesystem TLS paths.
+					writeJSON(w, http.StatusOK, PublicConfig{
+						RequireAuth: true,
+						AuthActive:  true,
+						BasePath:    effectiveBasePath,
+					})
 					return
 				}
-			}
-			if !validBearerToken(r, sessionToken) {
-				now := time.Now()
-				if isLoopbackIP {
-					if retryAfter, blocked := s.authLimiter.isBlocked(key, true, now); blocked {
+			} else {
+				if !isLoopbackIP {
+					if retryAfter, blocked := s.authLimiter.isBlocked(key, false, time.Now()); blocked {
 						writeRateLimited(w, retryAfter)
 						return
 					}
 				}
-				if retryAfter, blocked := s.authLimiter.recordFailure(key, isLoopbackIP, now); blocked {
-					writeRateLimited(w, retryAfter)
+				if !validBearerToken(r, sessionToken) {
+					now := time.Now()
+					if isLoopbackIP {
+						if retryAfter, blocked := s.authLimiter.isBlocked(key, true, now); blocked {
+							writeRateLimited(w, retryAfter)
+							return
+						}
+					}
+					if retryAfter, blocked := s.authLimiter.recordFailure(key, isLoopbackIP, now); blocked {
+						writeRateLimited(w, retryAfter)
+						return
+					}
+					writeJSONError(w, http.StatusUnauthorized, "WEBUI_UNAUTHORIZED", "WebUI authentication token required")
 					return
 				}
-				writeJSONError(w, http.StatusUnauthorized, "WEBUI_UNAUTHORIZED", "WebUI authentication token required")
-				return
+				s.authLimiter.recordSuccess(key)
 			}
-			s.authLimiter.recordSuccess(key)
 		}
 		s.mu.Lock()
 		pub := s.publicConfigLocked()
@@ -1163,6 +1521,10 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "modifying reverse proxy trust requires token authentication or configuring via CLI/TUI/webui.json")
 				return
 			}
+			if patch.BasePath != nil && strings.TrimSpace(*patch.BasePath) != next.BasePath {
+				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "modifying reverse proxy basePath requires token authentication or configuring via CLI/TUI/webui.json")
+				return
+			}
 			if patch.Listen != nil && strings.TrimSpace(*patch.Listen) != next.Listen && next.AllowLAN {
 				writeJSONError(w, http.StatusForbidden, "FORBIDDEN_UNAUTH_CHANGE", "changing listen address while LAN binding is enabled requires token authentication or configuring via CLI/TUI/webui.json")
 				return
@@ -1197,6 +1559,13 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 		}
 		if patch.TrustProxy != nil {
 			next.TrustProxy = *patch.TrustProxy
+		}
+		if patch.BasePath != nil {
+			bp := strings.TrimSpace(*patch.BasePath)
+			if strings.EqualFold(bp, "off") || bp == "-" {
+				bp = ""
+			}
+			next.BasePath = bp
 		}
 		if patch.RequireAuth != nil {
 			next.RequireAuth = *patch.RequireAuth
@@ -1243,8 +1612,11 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 		} else {
 			s.activeCfg.AutoCheckUpdates = nil
 		}
-		if patch.Listen != nil || patch.AllowLAN != nil || patch.TrustProxy != nil || patch.RequireAuth != nil || patch.Token != nil || patch.ClearToken || patch.TLSCertFile != nil || patch.TLSKeyFile != nil {
+		if patch.Listen != nil || patch.AllowLAN != nil || patch.TrustProxy != nil || patch.BasePath != nil || patch.RequireAuth != nil || patch.Token != nil || patch.ClearToken || patch.TLSCertFile != nil || patch.TLSKeyFile != nil {
 			s.overrideCfg = nil
+		}
+		if patch.Token != nil || patch.ClearToken {
+			s.clearSessions()
 		}
 		onPersistChange := s.onPersistCoreChange
 		statusFn := s.corePersistStatusFn
@@ -1957,7 +2329,7 @@ func (s *Server) authorizeProtectedRequest(w http.ResponseWriter, r *http.Reques
 			return false
 		}
 	}
-	if validBearerToken(r, expected) {
+	if validBearerToken(r, expected) || s.validateSessionCookie(r) {
 		s.authLimiter.recordSuccess(key)
 		return true
 	}

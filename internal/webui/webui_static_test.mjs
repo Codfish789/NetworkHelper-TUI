@@ -28,6 +28,7 @@ function createMockEnv({
   fetchImpl,
   loadApp = false,
   initialHash = "",
+  basePath = "",
   prefersDark = false,
   localInit = {},
   sessionInit = {},
@@ -207,7 +208,7 @@ function createMockEnv({
   const shellIds = [
     "sidebar", "sidebarBackdrop", "btnMobileNav", "navMenu",
     "updateBannerWrap", "btnUpdateBanner", "updateBannerLabel",
-    "tuiVersion", "sseDot", "btnTheme", "themeIconWrap",
+    "tuiVersion", "sseDot", "btnSidebarSignOut", "btnTheme", "themeIconWrap",
     "reconnectBanner", "reconnectMsg", "btnReconnectNow",
     "viewScroll", "viewContainer",
     "modalBackdrop", "modalDialog", "modalTitle", "modalDesc", "modalClose", "modalBody", "modalFoot",
@@ -216,7 +217,7 @@ function createMockEnv({
   ];
   for (const id of shellIds) {
     const el = new FakeElement("div", id);
-    if (["updateBannerWrap", "reconnectBanner", "modalBackdrop", "confirmBackdrop", "sidebarBackdrop", "modalDesc", "confirmExtra"].includes(id)) {
+    if (["updateBannerWrap", "btnSidebarSignOut", "reconnectBanner", "modalBackdrop", "confirmBackdrop", "sidebarBackdrop", "modalDesc", "confirmExtra"].includes(id)) {
       el.classList.add("hidden");
     }
     elements.set(id, el);
@@ -241,11 +242,12 @@ function createMockEnv({
 
   const storage = new Map(Object.entries(sessionInit));
   const localMap = new Map(Object.entries(localInit));
-  const docElAttrs = { "data-theme": "light", "data-accent": "blue" };
+  const docElAttrs = { "data-theme": "light", "data-accent": "blue", "data-base-path": basePath };
   const document = {
     activeElement: null,
     documentElement: {
       lang: "en-US",
+      dataset: { basePath },
       setAttribute(k, v) { docElAttrs[k] = String(v); },
       getAttribute(k) { return docElAttrs[k] ?? null; },
     },
@@ -532,25 +534,44 @@ test("zero-time guards, speed formatting, and IP/domain validators behave accura
 });
 
 // ---------------------------------------------------------------------------
-// 2. Token Fragment Stripping, Auth Gate, and Single-Strike Validation
+// 2. Token Fragment Stripping, HttpOnly Cookie Exchange, Auth Gate, and Single-Strike Validation
 // ---------------------------------------------------------------------------
-test("URL #token= fragment is captured into sessionStorage and stripped immediately via history.replaceState", () => {
-  const { storage, replaceStateCalls } = createMockEnv({
+test("URL #token= fragment is stripped immediately via history.replaceState and exchanged into HttpOnly cookie without keeping raw token in sessionStorage", async () => {
+  const loginBodies = [];
+  const { window, storage, replaceStateCalls } = createMockEnv({
     initialHash: "#token=secret-session-token-123",
+    fetchImpl: async (url, init = {}) => {
+      if (url === "/webui/login" && init.method === "POST") {
+        loginBodies.push({ body: JSON.parse(init.body), credentials: init.credentials });
+        return { ok: true, status: 200, text: async () => JSON.stringify({ authenticated: true }) };
+      }
+      return { ok: true, status: 200, text: async () => "{}" };
+    },
   });
-  assert.equal(storage.get("nh_webui_token"), "secret-session-token-123");
   assert.equal(replaceStateCalls.length, 1);
   assert.equal(replaceStateCalls[0][2], "/");
+  // Raw token is held in closure pending exchange, never prematurely persisted to sessionStorage
+  assert.equal(storage.has("nh_webui_token"), false);
+  const ok = await window.NH_WEBUI.exchangeFragmentToken();
+  assert.equal(ok, true);
+  assert.equal(loginBodies.length, 1);
+  assert.equal(loginBodies[0].body.token, "secret-session-token-123");
+  assert.equal(loginBodies[0].credentials, "same-origin");
+  assert.equal(storage.has("nh_webui_token"), false, "raw token must not stay in sessionStorage after HttpOnly cookie login");
+  assert.equal(window.NH_WEBUI.state.webuiCfg.authenticated, true);
 });
 
-test("Auth Gate & Auth Modal validate token via loadSnapshot() first and avoid double-counted rate-limit strikes", async () => {
+test("Auth Gate & Auth Modal validate token via POST /webui/login first (single strike) and support legacy 404 fallback", async () => {
   const calls = [];
   const { window, elements, storage } = createMockEnv({
     loadApp: true,
     fetchImpl: async (url) => {
       calls.push(url);
       if (url === "/webui/config") {
-        return { ok: true, status: 200, text: async () => JSON.stringify({ authActive: true, requireAuth: true, listen: "127.0.0.1:35567" }) };
+        return { ok: true, status: 200, text: async () => JSON.stringify({ authActive: true, requireAuth: true, authenticated: false, listen: "127.0.0.1:35567" }) };
+      }
+      if (url === "/webui/login") {
+        return { ok: false, status: 401, text: async () => JSON.stringify({ error: { code: "WEBUI_UNAUTHORIZED", message: "invalid token" } }) };
       }
       if (url === "/api/v1/snapshot") {
         return { ok: false, status: 401, text: async () => JSON.stringify({ error: { code: "WEBUI_UNAUTHORIZED", message: "invalid token" } }) };
@@ -560,22 +581,22 @@ test("Auth Gate & Auth Modal validate token via loadSnapshot() first and avoid d
   });
   await new Promise((r) => setTimeout(r, 15));
 
-  // Initial bootstrap detected authActive && !token() and rendered centered Auth Gate card
+  // Initial bootstrap detected authActive && !isAuthenticated() and rendered centered Auth Gate card
   assert.ok(elements.get("authGateTokenInput"), "expected centered Auth Gate token input");
   calls.length = 0;
 
-  // Submitting wrong token on Auth Gate hits ONLY /api/v1/snapshot (single strike)
+  // Submitting wrong token on Auth Gate hits ONLY /webui/login (single strike)
   elements.get("authGateTokenInput").value = "wrong-token";
   await elements.get("btnAuthGateSubmit").onclick();
-  assert.deepEqual(calls, ["/api/v1/snapshot"]);
+  assert.deepEqual(calls, ["/webui/login"]);
   assert.equal(storage.has("nh_webui_token"), false);
 
-  // Submitting wrong token via openAuthModal also hits ONLY /api/v1/snapshot (single strike)
+  // Submitting wrong token via openAuthModal also hits ONLY /webui/login (single strike)
   calls.length = 0;
   window.NH_WEBUI.openAuthModal();
   elements.get("authTokenInput").value = "wrong-token-2";
   await elements.get("btnAuthSubmit").onclick();
-  assert.deepEqual(calls, ["/api/v1/snapshot"]);
+  assert.deepEqual(calls, ["/webui/login"]);
 });
 
 // ---------------------------------------------------------------------------
@@ -2110,4 +2131,266 @@ test("Phase-4 Parity: ECH strategy, Diagnostics use_ech, CA bundle & Firefox Pol
   // 6. Hard Invariant: Home still has ZERO Preview Changes button
   W.renderHomeView(root);
   assert.ok(!root.innerHTML.includes("Preview Changes"), "Home must never render a Preview Changes button");
+});
+
+// ---------------------------------------------------------------------------
+// 14. Phase-5 Parity: Relative Assets & BASE_PATH Prefixing, HttpOnly Cookie Login/Logout,
+//     Custom Presets (+ Backup Round-Trip), Outbound Interface + 3-Way Rebase,
+//     Mid-Label Globs & Controlled RE2 Regexes, Collapsible Secondary Panels & Decluttered Copy
+// ---------------------------------------------------------------------------
+test("Phase-5 Parity: BASE_PATH prefixing, cookie login/logout, custom presets, outbound interface, glob/regex validation & decluttered collapsible UI", async () => {
+  // 1. index.html uses relative ./ asset paths, CSP-safe data-base-path, #btnSidebarSignOut, zero inline scripts
+  const html = fs.readFileSync(path.join(staticDir, "index.html"), "utf8");
+  assert.ok(html.includes('data-base-path=""'), "index.html must carry CSP-safe data-base-path attribute on <html>");
+  assert.ok(html.includes('href="./styles.css"'), "styles.css must use relative ./ path");
+  for (const js of ["./i18n.js", "./api.js", "./modals.js", "./views_core.js", "./views_ops.js", "./app.js"]) {
+    assert.ok(html.includes(`src="${js}"`), `index.html must load ${js} via relative path`);
+  }
+  assert.ok(html.includes('id="btnSidebarSignOut"'), "sidebar footer must include Sign Out button");
+  assert.ok(!/<script(?![^>]*\bsrc=)[^>]*>/i.test(html), "index.html must contain zero inline scripts");
+
+  // 2. BASE_PATH prefixing on fetch & EventSource + HttpOnly cookie login/logout
+  const calls = [];
+  let configVersion = 30;
+  let outboundIface = "";
+  let conflictOnce = false;
+  let cookieAuthed = false;
+  const downloads = [];
+
+  const { window, elements, eventSources, localMap } = createMockEnv({
+    basePath: "/nh",
+    loadApp: true,
+    fetchImpl: async (url, init = {}) => {
+      const method = init.method || "GET";
+      const parsedBody = init.body ? JSON.parse(init.body) : undefined;
+      calls.push({ method, url, body: parsedBody, credentials: init.credentials });
+
+      if (url === "/nh/webui/config" && method === "GET") {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            version: "1.9.0",
+            listen: "127.0.0.1:35567",
+            basePath: "/nh",
+            authActive: true,
+            requireAuth: true,
+            authenticated: cookieAuthed,
+          }),
+        };
+      }
+      if (url === "/nh/webui/login" && method === "POST") {
+        if (parsedBody?.token === "valid-secret-token-123456") {
+          cookieAuthed = true;
+          return { ok: true, status: 200, text: async () => JSON.stringify({ authenticated: true }) };
+        }
+        return { ok: false, status: 401, text: async () => JSON.stringify({ error: { code: "WEBUI_UNAUTHORIZED", message: "invalid" } }) };
+      }
+      if (url === "/nh/webui/logout" && method === "POST") {
+        cookieAuthed = false;
+        return { ok: true, status: 200, text: async () => JSON.stringify({ authenticated: false }) };
+      }
+      if (url === "/nh/webui/sse-ticket" && method === "POST") {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ ticket: "tk-p5" }) };
+      }
+      if (url === "/nh/webui/update/check") {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ updateAvailable: false }) };
+      }
+      if (url === "/nh/api/v1/snapshot") {
+        const snap = makeBaseSnapshot({ configVersion });
+        snap.config.outboundInterface = outboundIface;
+        return { ok: true, status: 200, text: async () => JSON.stringify(snap) };
+      }
+      if (url === "/nh/api/v1/hosts/backups") {
+        return { ok: true, status: 200, text: async () => "[]" };
+      }
+      if (url === "/nh/api/v1/network/interfaces") {
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            configured: outboundIface,
+            interfaces: [
+              { name: "eth0", index: 2, ipv4: ["192.168.1.50"], up: true, virtual: false },
+              { name: "tun0", index: 5, ipv4: ["10.8.0.2"], up: true, virtual: true },
+            ],
+          }),
+        };
+      }
+      if (url === "/nh/api/v1/config" && method === "PATCH") {
+        if (conflictOnce) {
+          conflictOnce = false;
+          configVersion++;
+          window.NH_WEBUI.state.snapshot.configVersion = configVersion;
+          window.NH_WEBUI.state.snapshot.config.logging.maxFileMB = 25;
+          return { ok: false, status: 409, text: async () => JSON.stringify({ error: { code: "VERSION_CONFLICT", message: "stale" } }) };
+        }
+        configVersion++;
+        if (parsedBody && Object.prototype.hasOwnProperty.call(parsedBody, "outboundInterface")) {
+          outboundIface = parsedBody.outboundInterface;
+        }
+        return { ok: true, status: 200, text: async () => JSON.stringify({ version: configVersion }) };
+      }
+      if (url.startsWith("/nh/api/v1/rules")) {
+        return { ok: true, status: 200, text: async () => JSON.stringify({ version: 9 }) };
+      }
+      return { ok: true, status: 200, text: async () => "{}" };
+    },
+  });
+
+  await new Promise((r) => setTimeout(r, 20));
+  const W = window.NH_WEBUI;
+  const root = elements.get("viewContainer");
+
+  assert.equal(W.BASE_PATH, "/nh");
+  assert.equal(W.url("/api/v1/snapshot"), "/nh/api/v1/snapshot");
+  assert.equal(W.url("/nh/api/v1/snapshot"), "/nh/api/v1/snapshot");
+  assert.ok(calls.every((c) => c.url.startsWith("/nh/") && c.credentials === "same-origin"), "every fetch must be prefixed with BASE_PATH and send credentials: same-origin");
+
+  // Sign in via Auth Gate using HttpOnly cookie session
+  elements.get("authGateTokenInput").value = "valid-secret-token-123456";
+  await elements.get("btnAuthGateSubmit").onclick();
+  assert.equal(cookieAuthed, true);
+  assert.equal(elements.get("btnSidebarSignOut").classList.contains("hidden"), false, "sidebar Sign Out button must be visible when authenticated");
+  assert.ok(eventSources.some((es) => es.url.startsWith("/nh/api/v1/events")), "EventSource must be prefixed with BASE_PATH");
+
+  // 3. Flexible Rule Domain Pattern Validation (mid-label globs + controlled RE2 regex)
+  assert.equal(W.isValidRuleDomain("github.com"), true);
+  assert.equal(W.isValidRuleDomain("*.example.com"), true);
+  assert.equal(W.isValidRuleDomain("cdn-*.example.com"), true);
+  assert.equal(W.isValidRuleDomain("img-*-eu-*.example.com"), true);
+  assert.equal(W.isValidRuleDomain("a**b.example.com"), false, "adjacent ** must be rejected");
+  assert.equal(W.isValidRuleDomain("a-*-*-*-*.example.com"), false, ">3 stars must be rejected");
+  assert.equal(W.isValidRuleDomain("foo*.com"), false, "single-label tail must be rejected");
+  assert.equal(W.isValidRuleDomain("re:^api-[0-9]+\\.example\\.com$"), true);
+  assert.equal(W.isValidRuleDomain("re:.*"), false, "catch-all regex must be rejected");
+  assert.equal(W.isValidRuleDomain("re:(?=foo)bar\\.example\\.com"), false, "JS-only lookahead must be rejected");
+  assert.equal(W.normalizeRuleDomainToken("re:^Api-[0-9]+\\.Example\\.com$"), "re:^Api-[0-9]+\\.Example\\.com$", "re: pattern case & colons must be preserved");
+  assert.equal(W.normalizeRuleDomainToken("https://cdn-*.example.com/path"), "cdn-*.example.com");
+
+  // Rule Editor submits glob + re: patterns cleanly
+  calls.length = 0;
+  W.openRuleEditorModal(null);
+  elements.get("rmId").value = "flex-p5";
+  elements.get("rmName").value = "Flexible P5";
+  elements.get("rmDomains").value = "cdn-*.example.com\nre:^api-[0-9]+\\.example\\.com$";
+  await elements.get("btnRuleModalSave").onclick();
+  const addRuleCall = calls.find((c) => c.method === "POST" && c.url === "/nh/api/v1/rules");
+  assert.ok(addRuleCall, "expected POST /nh/api/v1/rules");
+  assert.deepEqual(addRuleCall.body.domains, ["cdn-*.example.com", "re:^api-[0-9]+\\.example\\.com$"]);
+
+  // 4. Custom Scenario Presets: create, apply, delete, max 16 cap, backup export/import
+  W.state.activeView = "rules";
+  W.renderRulesPageView(root);
+  elements.get("btnSaveCustomPreset").onclick();
+  elements.get("presetNameInput").value = "Work Stack";
+  elements.get("btnPresetModalSave").onclick();
+  const savedPresets = W.loadCustomPresets();
+  assert.equal(savedPresets.length, 1);
+  assert.equal(savedPresets[0].name, "Work Stack");
+  assert.ok(root.innerHTML.includes("Work Stack"), "custom preset chip must render in Rules toolbar");
+
+  // Apply custom preset
+  calls.length = 0;
+  const applyChip = root.querySelectorAll("[data-custom-preset]").find((b) => b.dataset.customPreset === savedPresets[0].id);
+  assert.ok(applyChip);
+  await applyChip.onclick();
+  assert.ok(calls.some((c) => c.url === "/nh/api/v1/snapshot"), "applying custom preset refreshes snapshot");
+
+  // Delete custom preset
+  const delChip = root.querySelectorAll("[data-delete-preset]").find((b) => b.dataset.deletePreset === savedPresets[0].id);
+  delChip.onclick();
+  assert.equal(W.loadCustomPresets().length, 0);
+
+  // Max 16 cap
+  const many = Array.from({ length: 20 }, (_, i) => ({ id: `p${i}`, name: `Preset ${i}`, ruleIds: ["github"], groups: [] }));
+  assert.equal(W.saveCustomPresets(many).length, 16, "custom presets must be capped at 16");
+  assert.throws(() => W.addCustomPreset({ name: "Overflow", ruleIds: ["github"] }), /16/);
+  W.saveCustomPresets([{ id: "custom-dev", name: "My Dev", ruleIds: ["github"], groups: ["Development"] }]);
+
+  // 5. Collapsible Secondary Panels Default Collapsed (Proxy, Activity, Settings)
+  W.state.activeView = "proxy";
+  W.renderProxyView(root);
+  assert.equal(elements.get("btnToggleProxyListeners").getAttribute("aria-expanded"), "false");
+  assert.equal(elements.get("proxyPhase3Body").classList.contains("hidden"), true);
+
+  W.state.activeView = "activity";
+  W.state.activityTab = "diagnostics";
+  W.renderActivityPageView(root);
+  assert.equal(elements.get("btnToggleDiagDnsResolve").getAttribute("aria-expanded"), "false");
+  assert.equal(elements.get("diagDnsResolveBody").classList.contains("hidden"), true);
+  assert.equal(elements.get("btnToggleDiagProxyDiag").getAttribute("aria-expanded"), "false");
+  assert.equal(elements.get("diagProxyDiagBody").classList.contains("hidden"), true);
+  assert.equal(elements.get("btnToggleDiagMaintenance").getAttribute("aria-expanded"), "false");
+  assert.equal(elements.get("diagMaintenanceBody").classList.contains("hidden"), true);
+
+  // 6. Settings: collapsed secondary panels, Outbound Interface selector + 3-way rebase, backup export/import with customPresets
+  W.state.activeView = "settings";
+  W.state.settingsAdvancedOpen = false;
+  W.renderSettingsView(root);
+  assert.equal(elements.get("btnToggleSettingsResolvers").getAttribute("aria-expanded"), "false");
+  assert.equal(elements.get("settingsResolversBody").classList.contains("hidden"), true);
+  assert.equal(elements.get("btnToggleSettingsProbeTuning").getAttribute("aria-expanded"), "false");
+  assert.equal(elements.get("settingsProbeTuningBody").classList.contains("hidden"), true);
+  assert.equal(elements.get("btnToggleSettingsAlerts").getAttribute("aria-expanded"), "false");
+  assert.equal(elements.get("settingsAlertsBody").classList.contains("hidden"), true);
+
+  // Open Advanced -> auto-loads /nh/api/v1/network/interfaces
+  elements.get("btnToggleAdvanced").onclick();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(calls.some((c) => c.method === "GET" && c.url === "/nh/api/v1/network/interfaces"));
+  assert.ok(root.innerHTML.includes("eth0") && root.innerHTML.includes("tun0"), "outbound interface options must render");
+
+  // Select eth0 with 3-way 409 conflict rebase!
+  calls.length = 0;
+  conflictOnce = true;
+  elements.get("advOutboundInterface").value = "eth0";
+  elements.get("advOutboundInterface").dispatchEvent("change");
+  await elements.get("advSave").onclick();
+  const ifacePatches = calls.filter((c) => c.method === "PATCH" && c.url === "/nh/api/v1/config");
+  assert.equal(ifacePatches.length, 2, "expected 409 conflict rebase retry on outboundInterface");
+  assert.equal(ifacePatches[1].body.outboundInterface, "eth0");
+  assert.equal(outboundIface, "eth0");
+
+  // Clear outboundInterface back to OS default ""
+  calls.length = 0;
+  elements.get("advOutboundInterface").value = "";
+  elements.get("advOutboundInterface").dispatchEvent("change");
+  await elements.get("advSave").onclick();
+  assert.equal(outboundIface, "");
+
+  // Backup Export includes customPresets & Backup Import restores customPresets
+  const origBlob = window.Blob;
+  window.Blob = class MockBlob {
+    constructor(parts) { downloads.push(parts.join("")); }
+  };
+  elements.get("btnExportFullBackup").onclick();
+  window.Blob = origBlob;
+  assert.ok(downloads.length >= 1);
+  const exported = JSON.parse(downloads[downloads.length - 1]);
+  assert.equal(exported.customPresets.length, 1);
+  assert.equal(exported.customPresets[0].name, "My Dev");
+  assert.equal(exported.webuiConfig.basePath, "/nh");
+
+  localMap.set("nh_custom_presets", "[]");
+  assert.equal(W.loadCustomPresets().length, 0);
+  await elements.get("backupImportFileInput").onchange({
+    target: { files: [{ text: async () => JSON.stringify({ customPresets: [{ id: "imp-1", name: "Restored", ruleIds: ["github"], groups: [] }] }) }] },
+  });
+  assert.equal(W.loadCustomPresets().length, 1);
+  assert.equal(W.loadCustomPresets()[0].name, "Restored");
+
+  // 7. Sign Out via sidebar button calls POST /nh/webui/logout and returns to Auth Gate
+  calls.length = 0;
+  await elements.get("btnSidebarSignOut").onclick();
+  assert.ok(calls.some((c) => c.method === "POST" && c.url === "/nh/webui/logout"));
+  assert.equal(cookieAuthed, false);
+  assert.ok(elements.get("authGateTokenInput"), "must render Auth Gate after sign out");
+
+  // 8. Hard Invariant: Home still has ZERO Preview Changes button & concise decluttered copy
+  W.state.webuiCfg.authActive = false;
+  W.state.snapshot = makeBaseSnapshot();
+  W.renderHomeView(root);
+  assert.ok(!root.innerHTML.includes("Preview Changes"), "Home must never render a Preview Changes button");
+  assert.ok(W.t("home.modeDescBoth").length <= 50, "decluttered mode copy must stay concise");
 });

@@ -2,12 +2,35 @@
   const I18N = window.NH_I18N;
   const W = (window.NH_WEBUI = window.NH_WEBUI || {});
 
+  function normalizeBasePath(raw) {
+    const s = String(raw || "").trim().replace(/\/+$/, "");
+    if (!s || s === "/") return "";
+    if (!/^\/[A-Za-z0-9/_-]{1,64}$/.test(s) || s.includes("..") || s.includes("//")) return "";
+    return s;
+  }
+
+  const BASE_PATH = normalizeBasePath(
+    document.documentElement?.dataset?.basePath ??
+    document.documentElement?.getAttribute?.("data-base-path") ??
+    ""
+  );
+
+  function url(path) {
+    const p = String(path || "");
+    if (!BASE_PATH) return p;
+    if (!p.startsWith("/")) return `${BASE_PATH}/${p}`;
+    if (p === BASE_PATH || p.startsWith(`${BASE_PATH}/`)) return p;
+    return `${BASE_PATH}${p}`;
+  }
+
   // Capture optional ephemeral session token from URL fragment and strip from browser history immediately.
+  // Exchanged into an HttpOnly cookie via POST /webui/login during bootstrap (falling back to sessionStorage only on legacy servers).
+  let pendingFragmentToken = "";
   if (location.hash.includes("token=")) {
     const params = new URLSearchParams(location.hash.slice(1));
     const tok = params.get("token");
     if (tok) {
-      sessionStorage.setItem("nh_webui_token", tok);
+      pendingFragmentToken = tok;
       history.replaceState(null, "", location.pathname + location.search);
     }
   }
@@ -15,10 +38,12 @@
   const DEFAULT_WEBUI_CFG = {
     version: "",
     listen: "127.0.0.1:35567",
+    basePath: "",
     allowLan: false,
     trustProxy: false,
     requireAuth: true,
     authActive: false,
+    authenticated: false,
     tokenConfigured: false,
     tlsCertFile: "",
     tlsKeyFile: "",
@@ -29,6 +54,9 @@
     persistable: false,
     restartRequired: false,
   };
+
+  const MAX_CUSTOM_PRESETS = 16;
+  const CUSTOM_PRESETS_KEY = "nh_custom_presets";
 
   const LIMITS = {
     SCHEDULER_MIN_INTERVAL_SEC: 10,
@@ -82,6 +110,7 @@
     proxyCustomProviderId: "",
     proxyCustomProviderError: "",
     proxyNetError: "",
+    proxyListenersOpen: false,
     proxyCaHintsOpen: false,
     firefoxPolicy: null,
 
@@ -91,6 +120,9 @@
     diagDnsDomain: "",
     diagResolveDomain: "",
     diagResolveFresh: true,
+    diagDnsResolveOpen: false,
+    diagProxyDiagOpen: false,
+    diagMaintenanceOpen: false,
     diagTestDomain: "",
     diagTestFresh: true,
     diagTestLoading: false,
@@ -101,8 +133,14 @@
     diagHistory: null,
     expandedProbeRules: new Set(),
 
+    settingsResolversOpen: false,
+    settingsProbeTuningOpen: false,
+    settingsAlertsOpen: false,
     settingsAdvancedOpen: false,
     settingsAboutPathsOpen: false,
+    networkInterfaces: null,
+    networkInterfacesLoading: false,
+    networkInterfacesError: "",
     webuiFormDirty: false,
     webuiFormDraft: null,
     resolversDraft: null,
@@ -239,6 +277,7 @@
   const $ = (id) => document.getElementById(id);
   const t = (key, params) => I18N.t(state.lang, key, params);
   const token = () => sessionStorage.getItem("nh_webui_token") || "";
+  const isAuthenticated = () => !state.webuiCfg.authActive || Boolean(state.webuiCfg.authenticated) || Boolean(token());
   const asArray = (v) => (Array.isArray(v) ? v : []);
 
   function esc(s) {
@@ -495,16 +534,153 @@
     return true;
   }
 
+  const REGEX_CATCHALL_CANARIES = ["unrelated-canary-1.invalid", "example.org", "a.b"];
+
+  function normalizeRuleDomainToken(raw) {
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed) return "";
+    if (/^re:/i.test(trimmed)) {
+      return `re:${trimmed.slice(3).trim()}`;
+    }
+    return extractHostname(trimmed);
+  }
+
+  function isValidGlobDomain(h) {
+    if (!h || h.length > 253 || /\s/.test(h)) return false;
+    if (h.includes("**")) return false;
+    const stars = (h.match(/\*/g) || []).length;
+    if (stars < 1 || stars > 3) return false;
+    const labels = h.split(".");
+    if (labels.length < 3) return false;
+    let firstWild = -1;
+    let lastWild = -1;
+    for (let i = 0; i < labels.length; i++) {
+      const label = labels[i];
+      if (!label || label.length > 63) return false;
+      if (label.includes("*")) {
+        if (firstWild === -1) firstWild = i;
+        lastWild = i;
+        if (!/^[a-z0-9*-]+$/.test(label)) return false;
+        if (label.startsWith("-") || label.endsWith("-")) return false;
+      } else {
+        if (!/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label)) return false;
+      }
+    }
+    const concreteTail = labels.slice(lastWild + 1);
+    if (concreteTail.length < 2) return false;
+    return isValidExactDomain(concreteTail.join("."));
+  }
+
+  function isValidRegexDomain(raw) {
+    const expr = String(raw ?? "").slice(3).trim();
+    if (!expr || expr.length > 128) return false;
+    if (/[\x00-\x1f\x7f\s]/.test(expr)) return false;
+    // Reject JS-only regex constructs unsupported by Go RE2
+    if (/\(\?[=!<]/.test(expr) || /\\[1-9]/.test(expr)) return false;
+    let re;
+    try {
+      re = new RegExp(expr, "i");
+    } catch {
+      return false;
+    }
+    if (REGEX_CATCHALL_CANARIES.every((c) => re.test(c))) {
+      return false;
+    }
+    return true;
+  }
+
   function isValidRuleDomain(raw) {
-    const h = String(raw ?? "").trim().toLowerCase().replace(/\.+$/, "");
+    const trimmed = String(raw ?? "").trim();
+    if (!trimmed) return false;
+    if (/^re:/i.test(trimmed)) {
+      return isValidRegexDomain(trimmed);
+    }
+    const h = trimmed.toLowerCase().replace(/\.+$/, "");
     if (!h) return false;
     if (h.startsWith("*.")) {
       const base = h.slice(2);
       if (!base || base.includes("*")) return false;
       return isValidExactDomain(base);
     }
-    if (h.includes("*")) return false;
+    if (h.includes("*")) {
+      return isValidGlobDomain(h);
+    }
     return isValidExactDomain(h);
+  }
+
+  function validateOutboundInterface(raw) {
+    const s = String(raw ?? "").trim();
+    if (!s) return "";
+    if (s.length > 64) return t("settings.validationOutboundInterface");
+    if (/[\x00-\x1f\x7f/\\]/.test(s)) return t("settings.validationOutboundInterface");
+    return "";
+  }
+
+  function sanitizeCustomPresets(raw) {
+    const out = [];
+    const seen = new Set();
+    for (const item of asArray(raw)) {
+      if (!item || typeof item !== "object") continue;
+      const name = String(item.name || "").trim().slice(0, 48);
+      if (!name) continue;
+      let id = String(item.id || "").trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
+      if (!id) id = `custom-${out.length + 1}`;
+      if (seen.has(id)) continue;
+      const ruleIds = Array.from(new Set(asArray(item.ruleIds).map((r) => String(r || "").trim()).filter(Boolean)));
+      const groups = Array.from(new Set(asArray(item.groups).map((g) => String(g || "").trim()).filter(Boolean)));
+      if (ruleIds.length === 0 && groups.length === 0) continue;
+      seen.add(id);
+      out.push({ id, name, ruleIds, groups });
+      if (out.length >= MAX_CUSTOM_PRESETS) break;
+    }
+    return out;
+  }
+
+  function loadCustomPresets() {
+    try {
+      const raw = localStorage.getItem(CUSTOM_PRESETS_KEY);
+      if (!raw) return [];
+      return sanitizeCustomPresets(JSON.parse(raw));
+    } catch {
+      return [];
+    }
+  }
+
+  function saveCustomPresets(list) {
+    const clean = sanitizeCustomPresets(list);
+    try {
+      localStorage.setItem(CUSTOM_PRESETS_KEY, JSON.stringify(clean));
+    } catch {}
+    return clean;
+  }
+
+  function addCustomPreset({ name, ruleIds = [], groups = [] }) {
+    const cur = loadCustomPresets();
+    if (cur.length >= MAX_CUSTOM_PRESETS) {
+      throw new Error(t("rules.customPresetLimitReached", { max: MAX_CUSTOM_PRESETS }));
+    }
+    const cleanName = String(name || "").trim().slice(0, 48);
+    if (!cleanName) throw new Error(t("rules.customPresetNameRequired"));
+    const cleanRules = Array.from(new Set(asArray(ruleIds).map((r) => String(r || "").trim()).filter(Boolean)));
+    const cleanGroups = Array.from(new Set(asArray(groups).map((g) => String(g || "").trim()).filter(Boolean)));
+    if (cleanRules.length === 0 && cleanGroups.length === 0) {
+      throw new Error(t("rules.customPresetEmpty"));
+    }
+    const slug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 24) || "preset";
+    let id = `custom-${slug}`;
+    const existingIds = new Set(cur.map((p) => p.id));
+    let n = 2;
+    while (existingIds.has(id)) {
+      id = `custom-${slug}-${n++}`;
+    }
+    const created = { id, name: cleanName, ruleIds: cleanRules, groups: cleanGroups };
+    saveCustomPresets([...cur, created]);
+    return created;
+  }
+
+  function deleteCustomPreset(id) {
+    const cur = loadCustomPresets();
+    return saveCustomPresets(cur.filter((p) => p.id !== id));
   }
 
   function isPassthroughMode(snap) {
@@ -905,6 +1081,17 @@
       btn.title = text;
       btn.setAttribute("aria-label", text);
     }
+
+    const signOutBtn = $("btnSidebarSignOut");
+    if (signOutBtn) {
+      if (state.webuiCfg?.authActive && isAuthenticated()) {
+        signOutBtn.classList.remove("hidden");
+        signOutBtn.title = t("auth.signOut");
+        signOutBtn.setAttribute("aria-label", t("auth.signOut"));
+      } else {
+        signOutBtn.classList.add("hidden");
+      }
+    }
   }
 
   function clearSessionState(preserveAuthActive = false) {
@@ -970,9 +1157,13 @@
     state.updateChecking = false;
     state.webuiCfg = {
       ...DEFAULT_WEBUI_CFG,
+      basePath: state.webuiCfg.basePath || BASE_PATH,
       authActive: preserveAuthActive ? true : state.webuiCfg.authActive,
       requireAuth: preserveAuthActive ? true : state.webuiCfg.requireAuth,
+      authenticated: false,
     };
+    state.networkInterfaces = null;
+    state.networkInterfacesError = "";
     updateSseChrome("offline");
     updateVersionBadge();
     updateDirtyIndicators();
@@ -981,7 +1172,7 @@
 
   function scheduleSSEReconnect() {
     if (state.sseReconnectTimer) return;
-    if (state.webuiCfg.authActive && !token()) return;
+    if (state.webuiCfg.authActive && !isAuthenticated()) return;
     const delay = state.sseBackoffMs;
     state.sseBackoffMs = Math.min(state.sseBackoffMs * 2, 30000);
     state.sseReconnectTimer = setTimeout(() => {
@@ -1003,9 +1194,10 @@
       headers["X-NH-Control"] = "1";
       headers["Content-Type"] = "application/json";
     }
-    const res = await fetch(path, {
+    const res = await fetch(url(path), {
       method,
       headers,
+      credentials: "same-origin",
       body: body !== undefined ? JSON.stringify(body) : undefined,
       signal: opts.signal,
     });
@@ -1042,14 +1234,86 @@
     return parsed;
   }
 
+  async function login(rawToken) {
+    const tok = String(rawToken || "").trim();
+    if (!tok) {
+      throw new Error(t("auth.desc"));
+    }
+    const res = await fetch(url("/webui/login"), {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        Accept: "application/json",
+        "Accept-Language": state.lang,
+        "Content-Type": "application/json",
+        "X-NH-Control": "1",
+      },
+      body: JSON.stringify({ token: tok }),
+    });
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = text ? JSON.parse(text) : null; } catch {}
+    if (res.ok && parsed && parsed.authenticated !== false) {
+      sessionStorage.removeItem("nh_webui_token");
+      state.webuiCfg = { ...state.webuiCfg, authenticated: true };
+      updateVersionBadge();
+      return { ok: true, mode: "cookie" };
+    }
+    // Graceful fallback for legacy WebUI servers without /webui/login
+    if (res.status === 404 || res.status === 405) {
+      sessionStorage.setItem("nh_webui_token", tok);
+      updateVersionBadge();
+      return { ok: true, mode: "legacy" };
+    }
+    sessionStorage.removeItem("nh_webui_token");
+    state.webuiCfg = { ...state.webuiCfg, authenticated: false };
+    updateVersionBadge();
+    const err = new Error(parsed?.error?.message || text || t("auth.desc"));
+    err.status = res.status;
+    err.code = parsed?.error?.code || "";
+    throw err;
+  }
+
+  async function exchangeFragmentToken() {
+    if (!pendingFragmentToken) return false;
+    const tok = pendingFragmentToken;
+    pendingFragmentToken = "";
+    try {
+      await login(tok);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function logout() {
+    pendingFragmentToken = "";
+    try {
+      await fetch(url("/webui/logout"), {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          Accept: "application/json",
+          "X-NH-Control": "1",
+        },
+      });
+    } catch {}
+    sessionStorage.removeItem("nh_webui_token");
+    clearSessionState(true);
+  }
+
+  async function listNetworkInterfaces(signal) {
+    return api("GET", "/api/v1/network/interfaces", undefined, { signal });
+  }
+
   async function checkForUpdates(opts = {}) {
     if (state.updateChecking) return state.updateInfo;
-    if (state.webuiCfg.authActive && !token()) return null;
+    if (state.webuiCfg.authActive && !isAuthenticated()) return null;
     state.updateChecking = true;
     updateVersionBadge();
     try {
-      const url = opts.refresh ? "/webui/update/check?refresh=1" : "/webui/update/check";
-      const info = await api("GET", url, undefined, { signal: opts.signal });
+      const reqPath = opts.refresh ? "/webui/update/check?refresh=1" : "/webui/update/check";
+      const info = await api("GET", reqPath, undefined, { signal: opts.signal });
       if (info && typeof info === "object") {
         state.updateInfo = info;
         state.updateCheckedAt = new Date().toISOString();
@@ -1681,7 +1945,7 @@
   function scheduleLogSSEReconnect() {
     if (state.logSseReconnectTimer) return;
     if (!isLogsViewActive()) return;
-    if (state.webuiCfg.authActive && !token()) return;
+    if (state.webuiCfg.authActive && !isAuthenticated()) return;
     const delay = state.logSseBackoffMs;
     state.logSseBackoffMs = Math.min(state.logSseBackoffMs * 2, 30000);
     state.logSseReconnectTimer = setTimeout(() => {
@@ -1694,13 +1958,13 @@
     closeLogSSE();
     if (!isLogsViewActive()) return;
     const seq = ++state.logSseConnSeq;
-    let url = "/api/v1/logs/stream";
+    let ssePath = "/api/v1/logs/stream";
     if (state.webuiCfg.authActive) {
-      if (!token()) return;
+      if (!isAuthenticated()) return;
       try {
         const ticketRes = await api("POST", "/webui/sse-ticket", {});
         if (seq !== state.logSseConnSeq) return;
-        url += `?ticket=${encodeURIComponent(ticketRes.ticket)}`;
+        ssePath += `?ticket=${encodeURIComponent(ticketRes.ticket)}`;
       } catch {
         if (seq !== state.logSseConnSeq) return;
         scheduleLogSSEReconnect();
@@ -1708,7 +1972,7 @@
       }
     }
     if (seq !== state.logSseConnSeq) return;
-    const es = new EventSource(url);
+    const es = new EventSource(url(ssePath));
     state.logSse = es;
     es.onopen = () => {
       if (seq !== state.logSseConnSeq) { es.close(); return; }
@@ -1735,13 +1999,13 @@
     const cursor = state.lastEventCursor !== null
       ? state.lastEventCursor
       : (typeof state.snapshot?.eventCursor === "number" ? state.snapshot.eventCursor : 0);
-    let url = `/api/v1/events?cursor=${encodeURIComponent(String(cursor))}&includeLogs=false`;
+    let ssePath = `/api/v1/events?cursor=${encodeURIComponent(String(cursor))}&includeLogs=false`;
     if (state.webuiCfg.authActive) {
-      if (!token()) return;
+      if (!isAuthenticated()) return;
       try {
         const ticketRes = await api("POST", "/webui/sse-ticket", {});
         if (seq !== state.sseConnSeq) return;
-        url += `&ticket=${encodeURIComponent(ticketRes.ticket)}`;
+        ssePath += `&ticket=${encodeURIComponent(ticketRes.ticket)}`;
       } catch {
         if (seq !== state.sseConnSeq) return;
         updateSseChrome("reconnecting");
@@ -1751,7 +2015,7 @@
     }
     if (seq !== state.sseConnSeq) return;
 
-    const es = new EventSource(url);
+    const es = new EventSource(url(ssePath));
     state.sse = es;
     es.onopen = () => {
       if (seq !== state.sseConnSeq) { es.close(); return; }
@@ -1888,13 +2152,18 @@
   }
 
   Object.assign(W, {
+    BASE_PATH,
+    normalizeBasePath,
+    url,
     DEFAULT_WEBUI_CFG,
+    MAX_CUSTOM_PRESETS,
     LIMITS,
     VALID_ACCENTS,
     state,
     $,
     t,
     token,
+    isAuthenticated,
     icon,
     esc,
     asArray,
@@ -1913,8 +2182,15 @@
     isValidHostsIP,
     isValidHostsDomain,
     extractHostname,
+    normalizeRuleDomainToken,
     isValidExactDomain,
     isValidRuleDomain,
+    validateOutboundInterface,
+    sanitizeCustomPresets,
+    loadCustomPresets,
+    saveCustomPresets,
+    addCustomPreset,
+    deleteCustomPreset,
     isPassthroughMode,
     redactSecretsDeep,
     isValidLoopbackListen,
@@ -1941,6 +2217,10 @@
     connectLogSSE,
     clearSessionState,
     api,
+    login,
+    exchangeFragmentToken,
+    logout,
+    listNetworkInterfaces,
     proxyStats,
     resetProxyStats,
     diagnosticsHistory,

@@ -28,6 +28,7 @@ type Config struct {
 	Listen           string `json:"listen"`
 	AllowLAN         bool   `json:"allowLan"`
 	TrustProxy       bool   `json:"trustProxy"`
+	BasePath         string `json:"basePath,omitempty"`
 	RequireAuth      bool   `json:"requireAuth"`
 	Token            string `json:"token,omitempty"`
 	TLSCertFile      string `json:"tlsCertFile,omitempty"`
@@ -58,10 +59,53 @@ func serverConfigEqual(a, b Config) bool {
 	return a.Listen == b.Listen &&
 		a.AllowLAN == b.AllowLAN &&
 		a.TrustProxy == b.TrustProxy &&
+		a.BasePath == b.BasePath &&
 		a.RequireAuth == b.RequireAuth &&
 		subtle.ConstantTimeCompare([]byte(a.Token), []byte(b.Token)) == 1 &&
 		a.TLSCertFile == b.TLSCertFile &&
 		a.TLSKeyFile == b.TLSKeyFile
+}
+
+// ValidateBasePath strictly validates and normalizes an optional WebUI reverse-proxy sub-path.
+// Empty string (or "/") represents root mounting. Non-empty paths must match ^/[A-Za-z0-9/_-]{1,64}$
+// after stripping a single trailing slash, with no "..", no "//", and no control characters.
+func ValidateBasePath(raw string) (string, error) {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return "", fmt.Errorf("invalid WebUI basePath %q: control characters are not permitted", raw)
+		}
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" || s == "/" {
+		return "", nil
+	}
+	if strings.Contains(s, "..") || strings.Contains(s, "//") {
+		return "", fmt.Errorf("invalid WebUI basePath %q: must not contain '..' or '//'", raw)
+	}
+	if !strings.HasPrefix(s, "/") {
+		return "", fmt.Errorf("invalid WebUI basePath %q: must start with '/'", raw)
+	}
+	s = strings.TrimSuffix(s, "/")
+	if s == "" {
+		return "", nil
+	}
+	rest := s[1:]
+	if len(rest) == 0 || len(rest) > 64 {
+		return "", fmt.Errorf("invalid WebUI basePath %q: path length must be 1..64 characters after '/'", raw)
+	}
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '/' || c == '_' || c == '-'
+		if !ok {
+			return "", fmt.Errorf("invalid WebUI basePath %q: only [A-Za-z0-9/_-] characters are permitted", raw)
+		}
+	}
+	for _, seg := range strings.Split(rest, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("invalid WebUI basePath %q: invalid path segment", raw)
+		}
+	}
+	return s, nil
 }
 
 func configEqual(a, b Config) bool {
@@ -110,6 +154,9 @@ func ValidateConfig(cfg Config) error {
 			return fmt.Errorf("WebUI custom static token must be at least %d printable non-whitespace ASCII characters", minStaticTokenLen)
 		}
 	}
+	if _, err := ValidateBasePath(cfg.BasePath); err != nil {
+		return err
+	}
 	cert := strings.TrimSpace(cfg.TLSCertFile)
 	key := strings.TrimSpace(cfg.TLSKeyFile)
 	if strings.ContainsAny(cert, "\r\n\x00") || strings.ContainsAny(key, "\r\n\x00") {
@@ -128,6 +175,11 @@ func NormalizeConfig(cfg Config) Config {
 		cfg.Listen = DefaultListen
 	}
 	cfg.Token = strings.TrimSpace(cfg.Token)
+	if normBP, err := ValidateBasePath(cfg.BasePath); err == nil {
+		cfg.BasePath = normBP
+	} else {
+		cfg.BasePath = strings.TrimSpace(cfg.BasePath)
+	}
 	cfg.TLSCertFile = strings.TrimSpace(cfg.TLSCertFile)
 	cfg.TLSKeyFile = strings.TrimSpace(cfg.TLSKeyFile)
 	if cfg.AutoCheckUpdates != nil {

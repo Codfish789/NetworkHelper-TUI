@@ -470,6 +470,12 @@ a:focus-visible {
   background: var(--muted);
 }
 
+.nh-footer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
 .nh-theme-btn {
   padding: 6px;
   border: none;
@@ -669,6 +675,72 @@ a:focus-visible {
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+}
+
+.nh-card-disclosure {
+  width: 100%;
+  padding: 13px 20px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+  transition: background-color 150ms ease;
+}
+
+.nh-card-disclosure:hover {
+  background: var(--surface-hover);
+}
+
+.nh-preset-chip {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  overflow: hidden;
+  transition: border-color 150ms ease;
+}
+
+.nh-preset-chip:hover {
+  border-color: var(--border-strong);
+}
+
+.nh-preset-chip-btn {
+  height: 26px;
+  padding: 0 8px;
+  border: none;
+  background: transparent;
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.nh-preset-chip-btn:hover {
+  background: var(--surface-hover);
+}
+
+.nh-preset-chip-del {
+  height: 26px;
+  width: 22px;
+  border: none;
+  border-left: 1px solid var(--divider);
+  background: transparent;
+  color: var(--muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.nh-preset-chip-del:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
 }
 
 .nh-card-title {

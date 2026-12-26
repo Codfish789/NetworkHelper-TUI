@@ -9,6 +9,7 @@ import (
 
 	"github.com/Codfish789/NetworkHelper-TUI/internal/client"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/coremgr"
+	"github.com/Codfish789/NetworkHelper-TUI/internal/devca"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/gitca"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/i18n"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/webui"
@@ -20,6 +21,7 @@ var (
 	tuiWebUIUninstallServiceFn = coremgr.UninstallWebUIService
 	tuiWebUIRestartServiceFn   = coremgr.RestartWebUIService
 	tuiGitCAManager            = gitca.DefaultManager()
+	tuiDevCAManager            = devca.DefaultManager()
 )
 
 func (a *App) menuScheduler(ctx context.Context) {
@@ -272,6 +274,9 @@ func (a *App) menuProxyAndCA(ctx context.Context) {
 	case "g":
 		a.menuGitCATrust(ctx)
 		return
+	case "v":
+		a.menuDevToolsCATrust(ctx)
+		return
 	case "1":
 		_, err = a.currentClient().ProxyStart(ctx)
 	case "2":
@@ -395,6 +400,7 @@ func (a *App) menuCoreAndService(ctx context.Context) {
 	fmt.Fprintln(a.out, i18n.T(a.lang, "core_menu_2"))
 	fmt.Fprintln(a.out, i18n.T(a.lang, "core_menu_3", a.onOffLabel(persistOn)))
 	fmt.Fprintln(a.out, i18n.T(a.lang, "core_menu_webui_svc"))
+	fmt.Fprintln(a.out, i18n.T(a.lang, "core_menu_outbound"))
 	c, ok := a.prompt(ctx, "core> ")
 	if !ok {
 		return
@@ -466,6 +472,175 @@ func (a *App) menuCoreAndService(ctx context.Context) {
 		a.refreshClient()
 	case "6":
 		a.menuWebUIService(ctx)
+	case "7":
+		a.menuOutboundInterface(ctx)
+	}
+}
+
+func (a *App) menuOutboundInterface(ctx context.Context) {
+	for {
+		snap, err := a.currentClient().Snapshot(ctx)
+		if err != nil {
+			a.printOpFailed(err)
+			return
+		}
+		resp, err := a.currentClient().ListNetworkInterfaces(ctx)
+		if err != nil {
+			a.printOpFailed(err)
+			return
+		}
+		cur := strings.TrimSpace(resp.Configured)
+		curDisp := "(OS default)"
+		if cur != "" {
+			curDisp = cur
+		}
+		fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "outbound_header", sanitizeTerminalText(curDisp)))
+		if len(resp.Interfaces) == 0 {
+			fmt.Fprintln(a.out, i18n.T(a.lang, "outbound_empty"))
+		} else {
+			for i, nic := range resp.Interfaces {
+				mark := " "
+				if cur != "" && nic.Name == cur {
+					mark = "*"
+				}
+				state := "DOWN"
+				if nic.Up {
+					state = "UP"
+				}
+				kind := "physical"
+				if nic.Virtual {
+					kind = "virtual"
+				}
+				addrs := append(append([]string(nil), nic.IPv4...), nic.IPv6...)
+				addrStr := "-"
+				if len(addrs) > 0 {
+					addrStr = sanitizeTerminalText(strings.Join(addrs, ", "))
+				}
+				fmt.Fprintf(a.out, "  %s %2d) %-20s [%-4s, %-8s] %s\n", mark, i+1, sanitizeTerminalText(nic.Name), state, kind, addrStr)
+			}
+		}
+		fmt.Fprintln(a.out, i18n.T(a.lang, "outbound_menu"))
+		c, ok := a.prompt(ctx, "outbound> ")
+		if !ok || strings.EqualFold(c, "b") || c == "" {
+			return
+		}
+		low := strings.ToLower(strings.TrimSpace(c))
+		if low == "r" {
+			continue
+		}
+		var target string
+		switch low {
+		case "0", "off", "none", "default", "auto", "-":
+			target = ""
+		default:
+			if idx, perr := strconv.Atoi(strings.TrimSpace(c)); perr == nil && idx >= 1 && idx <= len(resp.Interfaces) {
+				target = resp.Interfaces[idx-1].Name
+			} else {
+				clean, verr := client.ValidateOutboundInterface(c)
+				if verr != nil {
+					a.printOpFailed(verr)
+					continue
+				}
+				target = clean
+			}
+		}
+		if _, perr := a.currentClient().PatchConfig(ctx, map[string]any{
+			"expectedVersion":   snap.ConfigVersion,
+			"outboundInterface": target,
+		}); perr != nil {
+			a.printOpFailed(perr)
+			continue
+		}
+		if target == "" {
+			fmt.Fprintln(a.out, i18n.T(a.lang, "outbound_cleared"))
+		} else {
+			fmt.Fprintln(a.out, i18n.T(a.lang, "outbound_saved", sanitizeTerminalText(target)))
+		}
+	}
+}
+
+func (a *App) menuDevToolsCATrust(ctx context.Context) {
+	mgr := tuiDevCAManager
+	if mgr == nil {
+		mgr = devca.DefaultManager()
+	}
+	for {
+		rep, err := mgr.Status(ctx, nil)
+		if err != nil {
+			a.printOpFailed(err)
+			return
+		}
+		fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "devca_header", sanitizeTerminalText(rep.Platform), rep.BundleExists))
+		if rep.BundlePath != "" {
+			fmt.Fprintf(a.out, "  Bundle : %s\n", sanitizeTerminalText(rep.BundlePath))
+		}
+		for _, it := range rep.Tools {
+			vars := strings.Join(it.EnvVars, ", ")
+			if vars == "" {
+				vars = "git config"
+			}
+			detail := it.Detail
+			if it.Error != "" {
+				detail = "ERR: " + it.Error
+			}
+			fmt.Fprintf(a.out, "  - %-7s managed=%-5v  %-28s  %s\n",
+				sanitizeTerminalText(it.Tool), it.Managed, sanitizeTerminalText(vars), sanitizeTerminalText(detail))
+		}
+		fmt.Fprintln(a.out, i18n.T(a.lang, "devca_menu"))
+		c, ok := a.prompt(ctx, "devtools-ca> ")
+		if !ok || strings.EqualFold(c, "b") || c == "" {
+			return
+		}
+		switch strings.ToLower(strings.TrimSpace(c)) {
+		case "1":
+			res, aerr := mgr.Apply(ctx, nil, a.currentClient().DownloadCABundle, devca.ApplyOptions{})
+			if aerr != nil {
+				a.printOpFailed(aerr)
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "devca_applied", sanitizeTerminalText(res.Message)))
+			}
+		case "2":
+			raw, tok := a.prompt(ctx, i18n.T(a.lang, "devca_tool_prompt"))
+			if !tok || strings.TrimSpace(raw) == "" {
+				continue
+			}
+			tools, terr := devca.NormalizeTools(splitCSVTrimmed(raw))
+			if terr != nil {
+				a.printOpFailed(terr)
+				continue
+			}
+			res, aerr := mgr.Apply(ctx, tools, a.currentClient().DownloadCABundle, devca.ApplyOptions{})
+			if aerr != nil {
+				a.printOpFailed(aerr)
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "devca_applied", sanitizeTerminalText(res.Message)))
+			}
+		case "3":
+			res, rerr := mgr.Remove(ctx, nil)
+			if rerr != nil {
+				a.printOpFailed(rerr)
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "devca_removed", sanitizeTerminalText(res.Message)))
+			}
+		case "4":
+			raw, tok := a.prompt(ctx, i18n.T(a.lang, "devca_tool_prompt"))
+			if !tok || strings.TrimSpace(raw) == "" {
+				continue
+			}
+			tools, terr := devca.NormalizeTools(splitCSVTrimmed(raw))
+			if terr != nil {
+				a.printOpFailed(terr)
+				continue
+			}
+			res, rerr := mgr.Remove(ctx, tools)
+			if rerr != nil {
+				a.printOpFailed(rerr)
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "devca_removed", sanitizeTerminalText(res.Message)))
+			}
+		case "r":
+			continue
+		}
 	}
 }
 
@@ -1091,8 +1266,12 @@ func (a *App) menuWebUI(ctx context.Context) {
 	cfg := a.web.Config()
 	wsvc := tuiWebUIStatusServiceFn(ctx)
 	fmt.Fprintf(a.out, "\n%s\n", i18n.T(a.lang, "webui_header", on))
-	fmt.Fprintf(a.out, "  Listen : %s (allowLAN=%v, auth=%v, tokenSet=%v, tls=%v)\n",
-		sanitizeTerminalText(cfg.Listen), cfg.AllowLAN, cfg.RequireAuth, cfg.Token != "", cfg.TLSCertFile != "" && cfg.TLSKeyFile != "")
+	basePathDisp := "(root)"
+	if cfg.BasePath != "" {
+		basePathDisp = cfg.BasePath
+	}
+	fmt.Fprintf(a.out, "  Listen : %s (basePath=%s, allowLAN=%v, auth=%v, tokenSet=%v, tls=%v)\n",
+		sanitizeTerminalText(cfg.Listen), sanitizeTerminalText(basePathDisp), cfg.AllowLAN, cfg.RequireAuth, cfg.Token != "", cfg.TLSCertFile != "" && cfg.TLSKeyFile != "")
 	fmt.Fprintln(a.out, i18n.T(a.lang, "webui_svc_line", wsvc.Installed, wsvc.Running, sanitizeTerminalText(wsvc.Detail)))
 	if on {
 		fmt.Fprintf(a.out, "  URL    : %s\n", sanitizeTerminalText(redactLaunchURL(u)))
@@ -1195,6 +1374,14 @@ func (a *App) configureWebUI(ctx context.Context, cur webui.Config, running bool
 	if !ok {
 		return
 	}
+	basePathDisp := cur.BasePath
+	if basePathDisp == "" {
+		basePathDisp = "(root)"
+	}
+	basePathStr, ok := a.prompt(ctx, fmt.Sprintf("Base Path [%s] (e.g. /nh, blank=keep, '-' or 'off'=clear): ", sanitizeTerminalText(basePathDisp)))
+	if !ok {
+		return
+	}
 	lanStr, ok := a.prompt(ctx, fmt.Sprintf("Allow LAN bind [%v] (true/false, requires auth=true): ", cur.AllowLAN))
 	if !ok {
 		return
@@ -1219,6 +1406,19 @@ func (a *App) configureWebUI(ctx context.Context, cur webui.Config, running bool
 	next := cur
 	if listenStr != "" {
 		next.Listen = listenStr
+	}
+	if basePathStr != "" {
+		switch strings.ToLower(strings.TrimSpace(basePathStr)) {
+		case "-", "off", "none", "root":
+			next.BasePath = ""
+		default:
+			bp, berr := webui.ValidateBasePath(basePathStr)
+			if berr != nil {
+				a.printOpFailed(berr)
+				return
+			}
+			next.BasePath = bp
+		}
 	}
 	if lanStr != "" {
 		v, valid := parseBoolInput(lanStr)

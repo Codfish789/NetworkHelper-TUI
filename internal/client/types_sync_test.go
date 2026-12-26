@@ -674,3 +674,125 @@ func TestAPIv1Phase4StructSyncAndClientMethods(t *testing.T) {
 		t.Fatalf("unexpected RemoveFirefoxPolicy response: %+v", ffRemove)
 	}
 }
+
+func TestAPIv1Phase5StructSyncAndClientMethods(t *testing.T) {
+	// 1. AST field-tag sync against ../NetworkHelper-Core/pkg/api/v1/types.go
+	coreTypesCandidates := []string{
+		filepath.Join("..", "..", "..", "NetworkHelper-Core", "pkg", "api", "v1", "types.go"),
+		filepath.Join("..", "NetworkHelper-Core", "pkg", "api", "v1", "types.go"),
+	}
+	coreTypesPath := ""
+	for _, cand := range coreTypesCandidates {
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			coreTypesPath = cand
+			break
+		}
+	}
+	if coreTypesPath != "" {
+		coreStructs := parseCoreStructJSONTags(t, coreTypesPath)
+		assertStructMatchesCoreTags(t, coreStructs, "Config", CoreConfig{})
+		assertStructMatchesCoreTags(t, coreStructs, "ConfigPatchRequest", ConfigPatchRequest{})
+		assertStructMatchesCoreTags(t, coreStructs, "NetworkInterfaceInfo", NetworkInterfaceInfo{})
+		assertStructMatchesCoreTags(t, coreStructs, "NetworkInterfacesResponse", NetworkInterfacesResponse{})
+	} else {
+		t.Log("sibling NetworkHelper-Core/pkg/api/v1/types.go not present; running standalone JSON contract assertions")
+	}
+
+	// 2. JSON round-trip for CoreConfig.OutboundInterface & ConfigPatchRequest.OutboundInterface
+	var cc CoreConfig
+	if err := json.Unmarshal([]byte(`{"language":"en-US","outboundInterface":"Ethernet 2"}`), &cc); err != nil {
+		t.Fatalf("unmarshal CoreConfig: %v", err)
+	}
+	if cc.OutboundInterface != "Ethernet 2" {
+		t.Fatalf("expected OutboundInterface='Ethernet 2', got %q", cc.OutboundInterface)
+	}
+
+	emptyIface := ""
+	patchBytes, err := json.Marshal(ConfigPatchRequest{OutboundInterface: &emptyIface})
+	if err != nil {
+		t.Fatalf("marshal ConfigPatchRequest: %v", err)
+	}
+	var patchMap map[string]any
+	if err := json.Unmarshal(patchBytes, &patchMap); err != nil {
+		t.Fatalf("unmarshal patchMap: %v", err)
+	}
+	if v, ok := patchMap["outboundInterface"]; !ok || v != "" {
+		t.Fatalf("expected outboundInterface='' present in JSON patch to clear override, got %s", string(patchBytes))
+	}
+
+	// 3. Mock GET /api/v1/network/interfaces
+	var calledIfaces bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/network/interfaces" {
+			calledIfaces = true
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(NetworkInterfacesResponse{
+				Configured: "eth0",
+				Interfaces: []NetworkInterfaceInfo{
+					{Name: "eth0", Index: 2, IPv4: []string{"192.168.1.20"}, IPv6: []string{"2001:db8::2"}, Up: true, Virtual: false},
+					{Name: "utun3", Index: 9, IPv4: []string{"198.18.0.1"}, Up: true, Virtual: true},
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	cli := New(Config{HTTPURL: srv.URL})
+	defer cli.Close()
+	resp, err := cli.ListNetworkInterfaces(context.Background())
+	if err != nil {
+		t.Fatalf("ListNetworkInterfaces: %v", err)
+	}
+	if !calledIfaces || resp.Configured != "eth0" || len(resp.Interfaces) != 2 || resp.Interfaces[0].Name != "eth0" || !resp.Interfaces[1].Virtual {
+		t.Fatalf("unexpected ListNetworkInterfaces response: %+v", resp)
+	}
+
+	// 4. ValidateOutboundInterface & ValidateRuleDomainPattern contract
+	if got, err := ValidateOutboundInterface("  Wi-Fi  "); err != nil || got != "Wi-Fi" {
+		t.Fatalf("ValidateOutboundInterface valid: got=%q err=%v", got, err)
+	}
+	if got, err := ValidateOutboundInterface("   "); err != nil || got != "" {
+		t.Fatalf("ValidateOutboundInterface clear: got=%q err=%v", got, err)
+	}
+	for _, badIface := range []string{"eth0/1", `eth\0`, "eth\n0", strings.Repeat("a", MaxOutboundInterfaceNameLen+1)} {
+		if _, err := ValidateOutboundInterface(badIface); err == nil {
+			t.Fatalf("expected ValidateOutboundInterface to reject %q", badIface)
+		}
+	}
+
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"GitHub.com.", "github.com"},
+		{"*.Example.COM", "*.example.com"},
+		{"cdn-*.example.com", "cdn-*.example.com"},
+		{"s*-v*.cdn.example.net", "s*-v*.cdn.example.net"},
+		{"RE:^cdn-[0-9]+\\.example\\.com$", `re:^cdn-[0-9]+\.example\.com$`},
+	} {
+		got, err := ValidateRuleDomainPattern(tc.raw)
+		if err != nil || got != tc.want {
+			t.Fatalf("ValidateRuleDomainPattern(%q): got=%q want=%q err=%v", tc.raw, got, tc.want, err)
+		}
+	}
+	for _, badPat := range []string{
+		"",
+		"localhost",
+		"foo.local",
+		"cdn-**.example.com",
+		"a*.b*.c*.d*.example.com",
+		"*.com",
+		"cdn-*.local",
+		"re:",
+		"re:.*",
+		"re:.+",
+		"re:[unclosed",
+		"re:" + strings.Repeat("a", MaxRegexPatternLen+1),
+	} {
+		if _, err := ValidateRuleDomainPattern(badPat); err == nil {
+			t.Fatalf("expected ValidateRuleDomainPattern to reject %q", badPat)
+		}
+	}
+}

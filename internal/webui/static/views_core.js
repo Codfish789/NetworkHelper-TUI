@@ -1,6 +1,7 @@
 (() => {
   const W = window.NH_WEBUI;
   const {
+    MAX_CUSTOM_PRESETS,
     state,
     $,
     t,
@@ -18,6 +19,8 @@
     isValidLoopbackListen,
     isValidCustomProviderID,
     isPassthroughMode,
+    loadCustomPresets,
+    deleteCustomPreset,
     parseStrictInt,
     downloadFile,
     copyText,
@@ -1055,6 +1058,8 @@
     const rules = asArray(snap.rules);
     const subs = asArray(snap.subscriptions);
     const allEnabled = rules.length > 0 && rules.every((r) => r.enabled);
+    const hasEnabledRules = rules.some((r) => r.enabled);
+    const customPresets = loadCustomPresets();
     const hasBuiltins = rules.some((r) => r.builtin);
     const hasActiveJob = Boolean(snap.activeJob && (snap.activeJob.status === "running" || snap.activeJob.status === "queued" || snap.activeJob.status === "canceling"));
 
@@ -1102,11 +1107,18 @@
 
           ${rules.length > 0 ? `
             <div class="nh-rules-filterbar">
-              <div class="nh-flex-row" style="gap:6px;font-size:12px">
+              <div class="nh-flex-row" style="gap:6px;font-size:12px;flex-wrap:wrap">
                 <span style="color:var(--muted);margin-right:2px">${esc(t("rules.presetsLabel"))}</span>
                 ${SCENE_PRESETS.map((p) => `
                   <button type="button" class="nh-btn nh-btn-secondary nh-btn-xs" data-preset="${esc(p.id)}">${esc(t(p.labelKey))}</button>
                 `).join("")}
+                ${customPresets.map((cp) => `
+                  <span class="nh-preset-chip">
+                    <button type="button" class="nh-preset-chip-btn" data-custom-preset="${esc(cp.id)}">${esc(cp.name)}</button>
+                    <button type="button" class="nh-preset-chip-del" data-delete-preset="${esc(cp.id)}" aria-label="${esc(t("common.delete"))} ${esc(cp.name)}" title="${esc(t("common.delete"))}">${icon("x", "", 11)}</button>
+                  </span>
+                `).join("")}
+                <button type="button" class="nh-btn nh-btn-ghost nh-btn-xs" id="btnSaveCustomPreset" title="${esc(t("rules.savePresetTitle"))}" aria-label="${esc(t("rules.savePresetTitle"))}" ${customPresets.length >= MAX_CUSTOM_PRESETS || !hasEnabledRules ? "disabled" : ""}>${icon("plus", "", 12)}</button>
               </div>
               <div class="nh-flex-row" style="gap:8px">
                 <div class="nh-flex-row" style="gap:4px" role="group" aria-label="${esc(t("rules.filterStatusLabel"))}">
@@ -1308,6 +1320,57 @@
       if ($("btnRuleAdd")) {
         $("btnRuleAdd").onclick = () => W.openRuleEditorModal && W.openRuleEditorModal(null);
       }
+
+      if ($("btnSaveCustomPreset")) {
+        $("btnSaveCustomPreset").onclick = () => W.openSavePresetModal && W.openSavePresetModal();
+      }
+      root.querySelectorAll("[data-delete-preset]").forEach((btn) => {
+        btn.onclick = (e) => {
+          if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+          const pid = btn.dataset.deletePreset;
+          if (!pid) return;
+          deleteCustomPreset(pid);
+          toast(t("toast.presetDeleted"));
+          if (W.renderView) W.renderView();
+        };
+      });
+      root.querySelectorAll("[data-custom-preset]").forEach((btn) => {
+        btn.onclick = async () => {
+          const cp = loadCustomPresets().find((x) => x.id === btn.dataset.customPreset);
+          if (!cp || rules.length === 0) return;
+          const idSet = new Set(asArray(cp.ruleIds));
+          const grpSet = new Set(asArray(cp.groups));
+          try {
+            const byGroup = new Map();
+            for (const r of rules) {
+              const g = r.group || "Custom";
+              if (!byGroup.has(g)) byGroup.set(g, []);
+              byGroup.get(g).push(r);
+            }
+            for (const [gName, list] of byGroup.entries()) {
+              const wants = list.map((r) => idSet.has(r.id) || grpSet.has(gName));
+              const allWantSame = wants.every((w) => w === wants[0]);
+              if (allWantSame) {
+                const wantVal = wants[0];
+                if (list.some((r) => Boolean(r.enabled) !== wantVal)) {
+                  await api("POST", "/api/v1/rules/group-toggle", { group: gName, enabled: wantVal });
+                }
+              } else {
+                for (let i = 0; i < list.length; i++) {
+                  const r = list[i];
+                  if (Boolean(r.enabled) !== wants[i]) {
+                    await api("PATCH", `/api/v1/rules/${encodeURIComponent(r.id)}`, { enabled: wants[i] });
+                  }
+                }
+              }
+            }
+            toast(t("toast.groupUpdated"));
+            await loadSnapshot();
+          } catch (e) {
+            toast(t("toast.actionFailed", { error: e.message }), true);
+          }
+        };
+      });
 
       root.querySelectorAll("[data-preset]").forEach((btn) => {
         btn.onclick = async () => {
@@ -1607,14 +1670,17 @@
         </div>
 
         <div class="nh-card nh-card-clip" id="proxyPhase3Card">
-          <div class="nh-card-head">
-            <div>
-              <h2 class="nh-card-title">${esc(t("proxy.listenersTitle"))}</h2>
-              <p style="font-size:12px;color:var(--text-secondary);margin-top:2px">${esc(t("proxy.listenersDesc"))}</p>
+          <button type="button" class="nh-card-disclosure" id="btnToggleProxyListeners" aria-expanded="${state.proxyListenersOpen ? "true" : "false"}">
+            <div class="nh-flex-row" style="gap:8px;min-width:0;flex-wrap:wrap">
+              <span class="nh-card-title">${esc(t("proxy.listenersTitle"))}</span>
+              <span class="nh-badge ${cfgForwardListen ? "nh-badge-primary" : "nh-badge-neutral"} mono">${esc(cfgForwardListen || t("common.off"))}</span>
+              ${cfgExtraPorts.length > 0 ? `<span class="nh-badge nh-badge-neutral tabular-nums">+${cfgExtraPorts.length}</span>` : ""}
+              ${cfgBlockQuic ? `<span class="nh-badge nh-badge-success">QUIC</span>` : ""}
             </div>
-            <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="btnProxyNetSave">${icon("save", "", 13)}<span>${esc(t("common.save"))}</span></button>
-          </div>
-          <div class="nh-card-subtle nh-stack-sm" style="padding:14px 20px">
+            ${icon(state.proxyListenersOpen ? "chevronDown" : "chevronRight", "", 16)}
+          </button>
+          <div id="proxyPhase3Body" class="nh-card-subtle nh-stack-sm ${state.proxyListenersOpen ? "" : "hidden"}" style="padding:14px 20px;border-top:1px solid var(--divider)">
+            <p style="font-size:12px;color:var(--text-secondary)">${esc(t("proxy.listenersDesc"))}</p>
             <div class="nh-grid-2" style="gap:12px">
               <label class="nh-field">
                 <span class="nh-field-label">${esc(t("proxy.forwardListenLabel"))}</span>
@@ -1637,6 +1703,9 @@
               </button>
             </div>
             <div id="proxyNetError" class="nh-alert nh-alert-danger ${state.proxyNetError ? "" : "hidden"}" role="alert">${esc(state.proxyNetError)}</div>
+            <div class="nh-flex-row" style="justify-content:flex-end;padding-top:6px;border-top:1px solid var(--divider)">
+              <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="btnProxyNetSave">${icon("save", "", 13)}<span>${esc(t("common.save"))}</span></button>
+            </div>
           </div>
         </div>
 
@@ -1874,6 +1943,12 @@
     if ($("btnProxyRestartBanner")) $("btnProxyRestartBanner").onclick = doRestart;
 
     // Phase-3 Forward Proxy, Extra Ports & Block QUIC
+    if ($("btnToggleProxyListeners")) {
+      $("btnToggleProxyListeners").onclick = () => {
+        state.proxyListenersOpen = !state.proxyListenersOpen;
+        if (W.renderView) W.renderView();
+      };
+    }
     if ($("proxyBlockQuic")) {
       $("proxyBlockQuic").onclick = () => {
         const next = $("proxyBlockQuic").getAttribute("aria-checked") !== "true";

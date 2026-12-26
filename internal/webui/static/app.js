@@ -6,12 +6,15 @@
     state,
     $,
     t,
-    token,
+    isAuthenticated,
     icon,
     asArray,
     esc,
     toast,
     api,
+    login,
+    exchangeFragmentToken,
+    logout,
     isPageDirty,
     isUserEditingForm,
     updateDirtyIndicators,
@@ -162,22 +165,42 @@
         errEl.classList.add("hidden");
       }
       if (btn) btn.disabled = true;
-      sessionStorage.setItem("nh_webui_token", val);
-      // Validate against /api/v1/snapshot FIRST so an invalid token counts as one strike only.
-      const ok = await loadSnapshot();
-      if (!ok || !token()) {
+      try {
+        const res = await login(val);
+        if (res.mode === "legacy") {
+          const ok = await loadSnapshot();
+          if (!ok || !isAuthenticated()) {
+            if (errEl) {
+              errEl.textContent = t("auth.desc");
+              errEl.classList.remove("hidden");
+            }
+            if (btn) btn.disabled = false;
+            return;
+          }
+          await loadWebUIConfig();
+        } else {
+          await loadWebUIConfig();
+          const ok = await loadSnapshot();
+          if (!ok || !isAuthenticated()) {
+            if (errEl) {
+              errEl.textContent = t("auth.desc");
+              errEl.classList.remove("hidden");
+            }
+            if (btn) btn.disabled = false;
+            return;
+          }
+        }
+        renderView();
+        await connectSSE();
+        if (state.webuiCfg.autoCheckUpdates !== false) {
+          checkForUpdates({ silent: true });
+        }
+      } catch (e) {
         if (errEl) {
-          errEl.textContent = t("auth.desc");
+          errEl.textContent = e?.message || t("auth.desc");
           errEl.classList.remove("hidden");
         }
         if (btn) btn.disabled = false;
-        return;
-      }
-      await loadWebUIConfig();
-      renderView();
-      await connectSSE();
-      if (state.webuiCfg.autoCheckUpdates !== false) {
-        checkForUpdates({ silent: true });
       }
     };
 
@@ -204,7 +227,7 @@
     if ($("btnBootRetry")) {
       $("btnBootRetry").onclick = async () => {
         await loadWebUIConfig();
-        if (state.webuiCfg.authActive && !token()) {
+        if (state.webuiCfg.authActive && !isAuthenticated()) {
           renderView();
           return;
         }
@@ -222,7 +245,7 @@
     const root = $("viewContainer");
     if (!root) return;
 
-    if (state.webuiCfg.authActive && !token()) {
+    if (state.webuiCfg.authActive && !isAuthenticated()) {
       renderAuthGate(root);
       return;
     }
@@ -319,7 +342,7 @@
 
     renderView();
 
-    if (state.webuiCfg.authActive && !token()) return;
+    if (state.webuiCfg.authActive && !isAuthenticated()) return;
 
     if (nextPage === "home") {
       await loadBackups(signal);
@@ -452,6 +475,13 @@
   if ($("btnMobileNav")) $("btnMobileNav").onclick = toggleMobileDrawer;
   if ($("sidebarBackdrop")) $("sidebarBackdrop").onclick = closeMobileDrawer;
 
+  // Wire Sidebar Footer Sign Out Button
+  if ($("btnSidebarSignOut")) {
+    $("btnSidebarSignOut").onclick = async () => {
+      await logout();
+    };
+  }
+
   // Wire Sidebar Footer Theme Cycle (light -> dark -> auto -> light)
   if ($("btnTheme")) {
     $("btnTheme").onclick = () => {
@@ -505,13 +535,14 @@
     applyTheme();
     applyAccent();
     applyLocale();
+    await exchangeFragmentToken();
     await loadWebUIConfig();
-    if (state.webuiCfg.authActive && !token()) {
+    if (state.webuiCfg.authActive && !isAuthenticated()) {
       renderView();
       return;
     }
     const ok = await loadSnapshot();
-    if (!ok || (state.webuiCfg.authActive && !token())) {
+    if (!ok || (state.webuiCfg.authActive && !isAuthenticated())) {
       renderView();
       return;
     }

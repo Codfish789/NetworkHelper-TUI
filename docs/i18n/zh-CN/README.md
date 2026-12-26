@@ -11,7 +11,7 @@
 - **严格的控制平面解耦与单机数据平面**：`nhctl` 不包含任何嵌入式 DNS、hosts、代理或 CA 实现，也从不导入 `NetworkHelper-Core` 的 Go 包。所有运行状态与特权网络操作均保留在 `NetworkHelper-Core` 中，严格通过 **Control API v1** 访问（在 Linux/macOS 上优先使用带 `SO_PEERCRED` / `LOCAL_PEERCRED` 对端 UID 校验的 Unix 域套接字，在 Windows 上优先使用带服务端所有者 SID 校验的 Windows 命名管道，不可用时回退至本地回环 HTTP+SSE）。Core 的数据平面监听（`proxyListen`、`proxyHttpListen`、`forwardListen` HTTP CONNECT/SOCKS5、`extraPorts`、`loopbackIP` 与 `dnsServer.listen`）严格限定为单机本地回环，支持 `passthrough`（零 MITM ClientHello 分片）、`fragment`、`auto`、`random`、`empty` 与 `real` SNI 模式。
 - **内置 WebUI 反向代理**：提供嵌入式 5 页单页控制台（`首页`、`规则`、`代理`、`活动与诊断`、`设置`），并将 Control API v1 请求反向代理至 Core，同时将 Core 凭据严格保留在服务端。
   - 默认仅绑定 `127.0.0.1:35567` 并启用 Bearer 令牌认证（`requireAuth: true`，自动生成 192 位临时会话令牌并通过启动地址中的 `#token=...` 传递；本地回环仅在显式指定 `--webui-auth=false` 时关闭）。
-  - 支持自定义监听地址（`--webui-listen`）、可选的非回环局域网绑定（`--allow-lan`，必须配合 `--webui-auth` 使用）、本地反向代理头信任（`--webui-trust-proxy`）、Bearer 令牌鉴权（`--webui-auth`，支持长度 `>= 16` 个字符的静态令牌或临时会话令牌，并结合短时效一次性 SSE 票据）、HTTPS TLS（`--webui-tls-cert` / `--webui-tls-key` 或 `nhctl webui tls-init` 自签 ECDSA P-256 证书）、持久化配置（`nhctl webui config`）、OS 服务管理（`nhctl webui service`）以及鉴权重启（`POST /webui/restart`）。
+  - 支持自定义监听地址（`--webui-listen`）、可选的非回环局域网绑定（`--allow-lan`，必须配合 `--webui-auth` 使用）、本地反向代理头信任（`--webui-trust-proxy`）、子路径反代挂载（`--webui-base-path` / `basePath` / `X-Forwarded-Prefix`）、`HttpOnly; SameSite=Strict` Cookie 会话登录（`POST /webui/login` / `POST /webui/logout`）与 Bearer 令牌鉴权、HTTPS TLS（`nhctl webui tls-init` 自签 ECDSA P-256 证书）、持久化配置（`nhctl webui config`）、OS 服务管理（`nhctl webui service`）以及鉴权重启（`POST /webui/restart`）。
   - 始终强制执行严格的 `Content-Security-Policy`（`script-src 'self'`）、`Host` 头 DNS 重绑定校验、精确主机 `Origin` 校验、`Sec-Fetch-Site` Fetch Metadata 校验，以及针对变更类请求的 `X-NH-Control: 1` 请求头校验。
 - **Core 生命周期管理与经校验的自更新**：通过 `core-endpoint.json` 发现正在运行的 `NetworkHelper-Core` 实例，启停后台 Core 守护进程，管理操作系统服务（`systemd`、`launchd` 及以 `SYSTEM` 身份运行的 Windows 任务计划程序）并执行强化的二进制/目录所有权与 ACL 校验，同时支持针对白名单 GitHub Release 主机的故障关闭式（fail-closed）SHA-256（`SHA256SUMS.txt`）HTTPS 自更新校验（`nhctl update`）。
 
@@ -38,9 +38,9 @@
 | **状态、模式与配置** | `status`, `mode`, `config`, `version` |
 | **优化与 Hosts** | `test`, `preview`, `apply`, `hosts`, `restore`, `backups`, `state` |
 | **规则与订阅** | `rules`（`list`/`toggle`/`group`/`add`/`patch`/`rm`/`reset`/`import`/`export`）, `sub`（`list`/`add`/`edit`/`toggle`/`preview`/`rm`/`sync`/`sync-all`） |
-| **代理、CA 与 CDN 节点池** | `proxy`（`status`/`start`/`stop`/`restart`/`sni-mode`/`upstreams`/`sni-cache`/`stats`）, `redirect`, `ca`（`status`/`install`/`remove`/`rotate`/`bundle`/`firefox`/`git`）, `cf`（8 家内置 CDN + 自定义） |
+| **代理、CA 与 CDN 节点池** | `proxy`（`status`/`start`/`stop`/`restart`/`sni-mode`/`upstreams`/`sni-cache`/`stats`）, `redirect`, `ca`（`status`/`install`/`remove`/`rotate`/`bundle`/`firefox`/`git`/`devtools`）, `cf`（8 家内置 CDN + 自定义） |
 | **自动化与告警** | `scheduler`, `ip-update`, `speed-test`, `alerts`（`status`/`set`/`test`） |
-| **诊断与遥测** | `diagnose`, `history`, `dns`（`resolve`/`cache`/`server`/`system`）, `resolvers`, `health`, `doctor`, `logs`, `jobs`, `metrics`, `support-bundle`, `audit` |
+| **诊断与遥测** | `diagnose`, `history`, `dns`（`resolve`/`cache`/`server`/`system`）, `net`（`interfaces`）, `resolvers`, `health`, `doctor`, `logs`, `jobs`, `metrics`, `support-bundle`, `audit` |
 | **运行时、WebUI 与更新** | `core`, `service`, `webui`（`service`/`config`/`tls-init`）, `update`, `completion` |
 
 常用示例：

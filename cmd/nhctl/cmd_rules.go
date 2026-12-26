@@ -32,6 +32,18 @@ func splitCSV(raw string) []string {
 	return out
 }
 
+func validateRuleDomainPatterns(flagLabel string, rawList []string) ([]string, error) {
+	out := make([]string, 0, len(rawList))
+	for _, raw := range rawList {
+		norm, err := client.ValidateRuleDomainPattern(raw)
+		if err != nil {
+			return nil, fmt.Errorf("invalid %s pattern %q: %w", flagLabel, raw, err)
+		}
+		out = append(out, norm)
+	}
+	return out, nil
+}
+
 func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJSON bool) int {
 	action := "list"
 	var rest []string
@@ -142,7 +154,8 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 		id := fs.String("id", "", "Rule ID (required)")
 		name := fs.String("name", "", "Display name")
 		group := fs.String("group", "Custom", "Rule group")
-		domains := fs.String("domains", "", "Comma-separated domains (required)")
+		domains := fs.String("domains", "", "Comma-separated domain patterns (exact, *.example.com, cdn-*.example.com, or re:<expr>) (required)")
+		exclude := fs.String("exclude", "", "Comma-separated excluded domain patterns")
 		resolveDomains := fs.String("resolve-domains", "", "Comma-separated optional resolve domains")
 		staticIPs := fs.String("static-ips", "", "Comma-separated optional static candidate IPs")
 		port := fs.Int("port", 0, "Optional probe port")
@@ -159,15 +172,30 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 		}
 		domList := splitCSV(*domains)
 		if strings.TrimSpace(*id) == "" || len(domList) == 0 {
-			fmt.Fprintln(os.Stderr, "usage: nhctl rules add --id <id> --domains <d1,d2> [--name ...] [--group Custom] [--resolve-domains <d1,d2>] [--static-ips <ip1,ip2>] [--port <n>] [--probe-url <url>] [--force-cloudflare] [--note ...] [--enabled=true|false]")
+			fmt.Fprintln(os.Stderr, "usage: nhctl rules add --id <id> --domains <d1,d2> [--name ...] [--group Custom] [--exclude <d1,d2>] [--resolve-domains <d1,d2>] [--static-ips <ip1,ip2>] [--port <n>] [--probe-url <url>] [--force-cloudflare] [--note ...] [--enabled=true|false]")
 			return 2
+		}
+		validDoms, derr := validateRuleDomainPatterns("--domains", domList)
+		if derr != nil {
+			fmt.Fprintf(os.Stderr, "rules add error: %s\n", termutil.Sanitize(derr.Error()))
+			return 2
+		}
+		var validExcl []string
+		if rawExcl := splitCSV(*exclude); len(rawExcl) > 0 {
+			var eerr error
+			validExcl, eerr = validateRuleDomainPatterns("--exclude", rawExcl)
+			if eerr != nil {
+				fmt.Fprintf(os.Stderr, "rules add error: %s\n", termutil.Sanitize(eerr.Error()))
+				return 2
+			}
 		}
 		rule := client.Rule{
 			ID:              strings.TrimSpace(*id),
 			Name:            strings.TrimSpace(*name),
 			Group:           strings.TrimSpace(*group),
 			Enabled:         *enabledFlag,
-			Domains:         domList,
+			Domains:         validDoms,
+			ExcludeDomains:  validExcl,
 			ResolveDomains:  splitCSV(*resolveDomains),
 			StaticIPs:       splitCSV(*staticIPs),
 			Port:            *port,
@@ -237,7 +265,12 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 				fmt.Fprintln(os.Stderr, "rules patch error: --domains must contain at least one domain")
 				return 2
 			}
-			patch.Domains = &d
+			validDoms, derr := validateRuleDomainPatterns("--domains", d)
+			if derr != nil {
+				fmt.Fprintf(os.Stderr, "rules patch error: %s\n", termutil.Sanitize(derr.Error()))
+				return 2
+			}
+			patch.Domains = &validDoms
 			changed = true
 		}
 		if visited["resolve-domains"] {
@@ -368,7 +401,13 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 		if visited["exclude"] {
 			var list []string
 			if strings.TrimSpace(*exclude) != "-" {
-				list = splitCSV(*exclude)
+				rawList := splitCSV(*exclude)
+				validExcl, eerr := validateRuleDomainPatterns("--exclude", rawList)
+				if eerr != nil {
+					fmt.Fprintf(os.Stderr, "rules patch error: %s\n", termutil.Sanitize(eerr.Error()))
+					return 2
+				}
+				list = validExcl
 			}
 			if list == nil {
 				list = []string{}

@@ -6,7 +6,7 @@
 
 | Version | Supported |
 | :--- | :---: |
-| `1.9.x` | Yes |
+| `1.10.x` | Yes |
 
 ## Reporting a Vulnerability
 
@@ -19,7 +19,7 @@ Please report security vulnerabilities privately via GitHub Security Advisories 
   - When `passthrough` SNI mode is selected, TLS ClientHello fragmentation occurs without MITM decryption, eliminating the need to trust a local Root CA.
 - **WebUI Binding, TLS & Authentication**:
   - By default, the built-in WebUI binds strictly to loopback (`127.0.0.1:35567`) and requires Bearer token authentication (`requireAuth: true`, auto-generating a 192-bit ephemeral session token delivered via the launch URL fragment `#token=...`). Disabling authentication on loopback (`--webui-auth=false` or `requireAuth: false`) is an explicit opt-in that emits a startup warning when proxying to Core and blocks sensitive browser mutations (`POST /webui/restart`, `POST /webui/update/apply`, LAN/TLS/token changes) with `403 FORBIDDEN_UNAUTH_CHANGE`.
-  - Listen address, non-loopback LAN binding (`allowLan`, which requires `requireAuth`), loopback reverse-proxy trust (`trustProxy`), Bearer token authentication (`requireAuth`, static printable-ASCII token `>= 16` chars or ephemeral session token), and HTTPS TLS certificates can be configured via `webui.json`, `nhctl webui config`, CLI flags, TUI, or the WebUI Settings page.
+  - Listen address, non-loopback LAN binding (`allowLan`, which requires `requireAuth`), loopback reverse-proxy trust (`trustProxy`), sub-path mounting (`basePath` / `X-Forwarded-Prefix`, strictly validated against `^/[A-Za-z0-9/_-]{1,64}$`), `HttpOnly; SameSite=Strict` cookie sessions (`POST /webui/login` / `POST /webui/logout`, bounded 64-session in-memory store with 24h TTL and rate limiting), Bearer token authentication (`requireAuth`), and HTTPS TLS certificates can be configured via `webui.json`, `nhctl webui config`, CLI flags, TUI, or the WebUI Settings page.
   - `nhctl webui tls-init` generates an ECDSA P-256 self-signed certificate and private key using Go stdlib only, rejecting symlinks/reparse points and enforcing `0600` permissions (Unix) or owner/SYSTEM/Administrators DACL (Windows) on `webui-key.pem`.
   - Invalid or unknown-field `webui.json` files fail closed (exit `2`) when launching `nhctl webui` / `nhctl tui` so security settings are never silently downgraded.
   - When authentication is enabled, browser SSE connections exchange their Bearer token via `POST /webui/sse-ticket` for a short-lived single-use ticket (`30s`) rather than passing long-lived secrets in query strings.

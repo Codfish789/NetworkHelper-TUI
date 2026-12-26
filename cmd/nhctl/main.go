@@ -107,6 +107,13 @@ func loadWebUIConfigs(g globalOpts, seen map[string]bool) (persisted webui.Confi
 	if seen["webui-listen"] {
 		effective.Listen = g.webuiListen
 	}
+	if seen["webui-base-path"] {
+		bp, berr := webui.ValidateBasePath(g.webuiBasePath)
+		if berr != nil {
+			return persisted, effective, cfgPath, fmt.Errorf("flag error: invalid --webui-base-path %q: %w", g.webuiBasePath, berr)
+		}
+		effective.BasePath = bp
+	}
 	if seen["allow-lan"] {
 		effective.AllowLAN = g.allowLAN
 	}
@@ -345,6 +352,9 @@ func run(args []string) int {
 
 	case "dns":
 		return runDNSCommand(ctx, cli, subArgs, g.asJSON)
+
+	case "net", "network", "iface", "interfaces":
+		return runNetCommand(ctx, cli, subArgs, g.asJSON)
 
 	case "jobs", "job":
 		return runJobsCommand(ctx, cli, subArgs, g.asJSON)

@@ -11,9 +11,11 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -1167,6 +1169,226 @@ func (c *Client) DownloadLogFile(ctx context.Context, fileName string) ([]byte, 
 func (c *Client) ResetState(ctx context.Context) (StateResetResponse, error) {
 	var out StateResetResponse
 	return out, c.do(ctx, http.MethodPost, "/api/v1/state/reset", map[string]any{}, &out)
+}
+
+func (c *Client) ListNetworkInterfaces(ctx context.Context) (NetworkInterfacesResponse, error) {
+	var out NetworkInterfacesResponse
+	return out, c.do(ctx, http.MethodGet, "/api/v1/network/interfaces", nil, &out)
+}
+
+const (
+	// MaxOutboundInterfaceNameLen matches NetworkHelper-Core's outboundInterface byte limit.
+	MaxOutboundInterfaceNameLen = 64
+	// MaxDomainPatternLen matches RFC 1035 / Core's exact and glob pattern length cap.
+	MaxDomainPatternLen = 253
+	// MaxGlobWildcards matches Core's wildcard count cap in a single glob pattern.
+	MaxGlobWildcards = 3
+	// MaxRegexPatternLen matches Core's RE2 regex expression length cap after "re:".
+	MaxRegexPatternLen = 128
+)
+
+var ruleRegexCanaryDomains = []string{
+	"unrelated-canary-1.invalid",
+	"example.org",
+	"a.b",
+}
+
+// ValidateOutboundInterface validates an optional outbound network interface name matching Core's policy.
+// Empty/whitespace clears the override to OS default routing.
+func ValidateOutboundInterface(name string) (string, error) {
+	for i := 0; i < len(name); i++ {
+		b := name[i]
+		if b < 0x20 || b == 0x7f || b == '/' || b == '\\' {
+			return "", fmt.Errorf("invalid outboundInterface %q: must not contain control characters, path separators, or null bytes", name)
+		}
+	}
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return "", nil
+	}
+	if len(trimmed) > MaxOutboundInterfaceNameLen {
+		return "", fmt.Errorf("invalid outboundInterface %q: exceeds maximum length of %d bytes", trimmed, MaxOutboundInterfaceNameLen)
+	}
+	return trimmed, nil
+}
+
+func isReservedRuleDomain(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	return h == "localhost" ||
+		strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") ||
+		strings.HasSuffix(h, ".internal")
+}
+
+func isAllRuleDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isLegacyNumericIPv4RuleLabel(lbl string) bool {
+	if lbl == "" {
+		return false
+	}
+	if isAllRuleDigits(lbl) {
+		return true
+	}
+	if strings.HasPrefix(lbl, "0x") && len(lbl) > 2 {
+		_, err := strconv.ParseUint(lbl[2:], 16, 64)
+		return err == nil
+	}
+	return false
+}
+
+func isValidPublicRuleDNSName(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "" || len(h) > MaxDomainPatternLen || !strings.Contains(h, ".") {
+		return false
+	}
+	if strings.ContainsAny(h, " \t\r\n\x00*/\\:@") {
+		return false
+	}
+	if _, err := netip.ParseAddr(strings.Trim(h, "[]")); err == nil {
+		return false
+	}
+	labels := strings.Split(h, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	allLegacyNumeric := len(labels) <= 4
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return false
+		}
+		if lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(lbl); i++ {
+			c := lbl[i]
+			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+				return false
+			}
+		}
+		if allLegacyNumeric && !isLegacyNumericIPv4RuleLabel(lbl) {
+			allLegacyNumeric = false
+		}
+	}
+	if allLegacyNumeric {
+		return false
+	}
+	if isAllRuleDigits(labels[len(labels)-1]) {
+		return false
+	}
+	return true
+}
+
+// ValidateRuleDomainPattern validates and canonicalizes an exact domain, prefix wildcard
+// (*.example.com), mid-label glob (cdn-*.example.com), or controlled RE2 regex (re:<expr>)
+// matching NetworkHelper-Core's Phase-5 netguard.ValidateRuleDomainPattern contract.
+func ValidateRuleDomainPattern(raw string) (string, error) {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return "", fmt.Errorf("invalid domain pattern %q: control characters are not permitted", raw)
+		}
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", fmt.Errorf("invalid domain pattern %q: empty", raw)
+	}
+
+	// Controlled RE2 regex ("re:<expr>").
+	if len(s) >= 3 && strings.EqualFold(s[:3], "re:") {
+		expr := strings.TrimSpace(s[3:])
+		if expr == "" {
+			return "", fmt.Errorf("invalid regex domain pattern %q: empty expression after re:", raw)
+		}
+		if len(expr) > MaxRegexPatternLen {
+			return "", fmt.Errorf("invalid regex domain pattern %q: expression length %d exceeds maximum of %d", raw, len(expr), MaxRegexPatternLen)
+		}
+		if _, err := regexp.Compile(expr); err != nil {
+			return "", fmt.Errorf("invalid regex domain pattern %q: %w", raw, err)
+		}
+		re, err := regexp.Compile("(?i:" + expr + ")")
+		if err != nil {
+			return "", fmt.Errorf("invalid regex domain pattern %q: %w", raw, err)
+		}
+		matchedCanaries := 0
+		for _, canary := range ruleRegexCanaryDomains {
+			if re.MatchString(canary) {
+				matchedCanaries++
+			}
+		}
+		if matchedCanaries == len(ruleRegexCanaryDomains) {
+			return "", fmt.Errorf("invalid regex domain pattern %q: overly broad catch-all regex matches unrelated canary domains", raw)
+		}
+		return "re:" + expr, nil
+	}
+
+	norm := strings.TrimSuffix(strings.ToLower(s), ".")
+	if norm == "" || len(norm) > MaxDomainPatternLen {
+		return "", fmt.Errorf("invalid domain %q: empty or exceeds %d characters", raw, MaxDomainPatternLen)
+	}
+	if !strings.Contains(norm, "*") {
+		if isReservedRuleDomain(norm) {
+			return "", fmt.Errorf("invalid domain %q: reserved local/internal domains are not permitted", raw)
+		}
+		if !isValidPublicRuleDNSName(norm) {
+			return "", fmt.Errorf("invalid domain %q: must be a valid RFC 1035/1123 DNS hostname", raw)
+		}
+		return norm, nil
+	}
+
+	starCount := 0
+	for i := 0; i < len(norm); i++ {
+		c := norm[i]
+		if c == '*' {
+			starCount++
+			continue
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '-') {
+			return "", fmt.Errorf("invalid wildcard domain %q: only [a-z0-9.*-] characters are permitted", raw)
+		}
+	}
+	if starCount > MaxGlobWildcards {
+		return "", fmt.Errorf("invalid wildcard domain %q: %d wildcards exceed maximum of %d", raw, starCount, MaxGlobWildcards)
+	}
+	if strings.Contains(norm, "**") {
+		return "", fmt.Errorf("invalid wildcard domain %q: adjacent wildcards '**' are not permitted", raw)
+	}
+	if strings.HasPrefix(norm, ".") || strings.HasSuffix(norm, ".") || strings.Contains(norm, "..") {
+		return "", fmt.Errorf("invalid wildcard domain %q: empty DNS labels are not permitted", raw)
+	}
+	labels := strings.Split(norm, ".")
+	lastWildIdx := -1
+	for i, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return "", fmt.Errorf("invalid wildcard domain %q: DNS label length out of bounds", raw)
+		}
+		if lbl[0] == '-' || lbl[len(lbl)-1] == '-' {
+			return "", fmt.Errorf("invalid wildcard domain %q: labels must not start or end with '-'", raw)
+		}
+		if strings.Contains(lbl, "*") {
+			lastWildIdx = i
+		}
+	}
+	suffixLabels := labels[lastWildIdx+1:]
+	if len(suffixLabels) < 2 {
+		return "", fmt.Errorf("invalid wildcard domain %q: must end with a concrete non-wildcard suffix of at least 2 labels", raw)
+	}
+	suffix := strings.Join(suffixLabels, ".")
+	if isReservedRuleDomain(suffix) {
+		return "", fmt.Errorf("invalid wildcard domain %q: reserved local/internal suffix %q is not permitted", raw, suffix)
+	}
+	if !isValidPublicRuleDNSName(suffix) {
+		return "", fmt.Errorf("invalid wildcard domain %q: concrete suffix %q is not a valid public DNS domain", raw, suffix)
+	}
+	return norm, nil
 }
 
 func (c *Client) Metrics(ctx context.Context) (string, error) {
