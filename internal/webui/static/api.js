@@ -15,12 +15,20 @@
     ""
   );
 
-  function url(path) {
+  // Callers pass internal routes only. A mount can itself be /api or /webui.
+  function routeUrl(path) {
     const p = String(path || "");
     if (!BASE_PATH) return p;
     if (!p.startsWith("/")) return `${BASE_PATH}/${p}`;
-    if (p === BASE_PATH || p.startsWith(`${BASE_PATH}/`)) return p;
     return `${BASE_PATH}${p}`;
+  }
+
+  // Keep the exported helper usable with fully composed URLs. Internal
+  // requests always use routeUrl and cannot be mistaken for a mounted URL.
+  function url(path) {
+    const p = String(path || "");
+    if (BASE_PATH && p.startsWith(BASE_PATH + "/") && /^\/(?:api\/v1|webui)\//.test(p.slice(BASE_PATH.length))) return p;
+    return routeUrl(p);
   }
 
   // Capture optional ephemeral session token from URL fragment and strip from browser history immediately.
@@ -56,7 +64,13 @@
   };
 
   const MAX_CUSTOM_PRESETS = 16;
-  const CUSTOM_PRESETS_KEY = "nh_custom_presets";
+  const LEGACY_PRESETS_KEY = "nh_custom_presets";
+
+  // Instance IDs rotate across Core restarts. The data directory and mount do not.
+  function customPresetsKey(snapshot = state.snapshot) {
+    const paths = snapshot?.info?.paths;
+    return `${LEGACY_PRESETS_KEY}:${JSON.stringify([BASE_PATH, paths?.dataDir || paths?.rulesFile || ""])}`;
+  }
 
   const LIMITS = {
     SCHEDULER_MIN_INTERVAL_SEC: 10,
@@ -143,6 +157,8 @@
     networkInterfacesError: "",
     webuiFormDirty: false,
     webuiFormDraft: null,
+    webuiFormBase: null,
+    resolversBase: null,
     resolversDraft: null,
     resolversFallbackDraft: null,
     resolversDirty: false,
@@ -464,6 +480,27 @@
     return v4 ? isRoutablePublicIPv4(v4) : false;
   }
 
+  const DEFAULT_CDN_PROVIDERS = [
+    { id: "cloudflare", name: "Cloudflare", sample: "104.16.132.229", defaultSource: "https://www.cloudflare.com/ips-v4" },
+    { id: "fastly", name: "Fastly", sample: "151.101.1.69", defaultSource: "https://api.fastly.com/public-ip-list" },
+    { id: "cloudfront", name: "AWS CloudFront", sample: "13.32.121.1", defaultSource: "https://d7uri8nf7uskq.cloudfront.net/tools/list-cloudfront-ips" },
+    { id: "akamai", name: "Akamai", sample: "23.32.240.1" },
+    { id: "gcore", name: "Gcore", sample: "92.223.64.1", defaultSource: "https://api.gcore.com/cdn/public-ip-list" },
+    { id: "bunny", name: "Bunny CDN", sample: "185.152.64.1", defaultSource: "https://api.bunny.net/system/edgeserverlist" },
+    { id: "google-gfe", name: "Google GFE", sample: "142.250.190.46", defaultSource: "https://www.gstatic.com/ipranges/goog.json" },
+    { id: "azure-frontdoor", name: "Azure Front Door", sample: "13.107.246.40" },
+  ];
+
+  function isValidProviderIP(provider, raw) {
+    if (typeof raw !== "string" || /\s/.test(raw)) return false;
+    if (!raw.includes("/")) return isValidPublicIP(raw);
+    if (DEFAULT_CDN_PROVIDERS.some((item) => item.id === provider)) return false;
+    const [address, prefix, extra] = raw.split("/");
+    if (extra !== undefined || !/^\d{1,3}$/.test(prefix) || !isValidPublicIP(address)) return false;
+    const bits = Number(prefix);
+    return address.includes(":") ? bits >= 24 && bits <= 128 : bits >= 12 && bits <= 32;
+  }
+
   function isValidHostsIP(raw) {
     const s = String(raw ?? "").trim();
     if (!s || /\s/.test(s) || s.includes("/")) return false;
@@ -534,7 +571,14 @@
     return true;
   }
 
-  const REGEX_CATCHALL_CANARIES = ["unrelated-canary-1.invalid", "example.org", "a.b"];
+  function utf8ByteLength(value) {
+    let size = 0;
+    for (const ch of value) {
+      const cp = ch.codePointAt(0);
+      size += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+    }
+    return size;
+  }
 
   function normalizeRuleDomainToken(raw) {
     const trimmed = String(raw ?? "").trim();
@@ -573,19 +617,10 @@
 
   function isValidRegexDomain(raw) {
     const expr = String(raw ?? "").slice(3).trim();
-    if (!expr || expr.length > 128) return false;
-    if (/[\x00-\x1f\x7f\s]/.test(expr)) return false;
-    // Reject JS-only regex constructs unsupported by Go RE2
-    if (/\(\?[=!<]/.test(expr) || /\\[1-9]/.test(expr)) return false;
-    let re;
-    try {
-      re = new RegExp(expr, "i");
-    } catch {
-      return false;
-    }
-    if (REGEX_CATCHALL_CANARIES.every((c) => re.test(c))) {
-      return false;
-    }
+    if (!expr || utf8ByteLength(expr) > 128 || /[\x00-\x1f\x7f]/.test(expr)) return false;
+    // Never compile untrusted RE2 with a JS RegExp. Core validates the full
+    // grammar and catch-all policy on submit, including RE2 inline flags.
+    if (/^\^?\.[*+]\$?$/.test(expr) || /^\^?\(\?(?:[=!]|<[=!])/.test(expr)) return false;
     return true;
   }
 
@@ -597,10 +632,8 @@
     }
     const h = trimmed.toLowerCase().replace(/\.+$/, "");
     if (!h) return false;
-    if (h.startsWith("*.")) {
-      const base = h.slice(2);
-      if (!base || base.includes("*")) return false;
-      return isValidExactDomain(base);
+    if (h.startsWith("*.") && !h.slice(2).includes("*")) {
+      return isValidExactDomain(h.slice(2));
     }
     if (h.includes("*")) {
       return isValidGlobDomain(h);
@@ -611,9 +644,17 @@
   function validateOutboundInterface(raw) {
     const s = String(raw ?? "").trim();
     if (!s) return "";
-    if (s.length > 64) return t("settings.validationOutboundInterface");
+    if (utf8ByteLength(s) > 64) return t("settings.validationOutboundInterface");
     if (/[\x00-\x1f\x7f/\\]/.test(s)) return t("settings.validationOutboundInterface");
     return "";
+  }
+
+  function presetText(value) {
+    return typeof value === "string" && !/[\x00-\x1f\x7f]/.test(value) ? value.trim() : "";
+  }
+
+  function presetEntries(items) {
+    return Array.from(new Set(asArray(items).map(presetText).filter(Boolean)));
   }
 
   function sanitizeCustomPresets(raw) {
@@ -621,14 +662,13 @@
     const seen = new Set();
     for (const item of asArray(raw)) {
       if (!item || typeof item !== "object") continue;
-      const name = String(item.name || "").trim().slice(0, 48);
-      if (!name) continue;
-      let id = String(item.id || "").trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 48);
-      if (!id) id = `custom-${out.length + 1}`;
+      const name = presetText(item.name);
+      if (!name || Array.from(name).length > 48) continue;
+      const id = presetText(item.id) || `custom-${out.length + 1}`;
       if (seen.has(id)) continue;
-      const ruleIds = Array.from(new Set(asArray(item.ruleIds).map((r) => String(r || "").trim()).filter(Boolean)));
-      const groups = Array.from(new Set(asArray(item.groups).map((g) => String(g || "").trim()).filter(Boolean)));
-      if (ruleIds.length === 0 && groups.length === 0) continue;
+      const ruleIds = presetEntries(item.ruleIds);
+      const groups = presetEntries(item.groups);
+      if (groups.includes("*") || (ruleIds.length === 0 && groups.length === 0)) continue;
       seen.add(id);
       out.push({ id, name, ruleIds, groups });
       if (out.length >= MAX_CUSTOM_PRESETS) break;
@@ -636,9 +676,9 @@
     return out;
   }
 
-  function loadCustomPresets() {
+  function loadCustomPresets(key = customPresetsKey()) {
     try {
-      const raw = localStorage.getItem(CUSTOM_PRESETS_KEY);
+      const raw = localStorage.getItem(key);
       if (!raw) return [];
       return sanitizeCustomPresets(JSON.parse(raw));
     } catch {
@@ -649,8 +689,10 @@
   function saveCustomPresets(list) {
     const clean = sanitizeCustomPresets(list);
     try {
-      localStorage.setItem(CUSTOM_PRESETS_KEY, JSON.stringify(clean));
-    } catch {}
+      localStorage.setItem(customPresetsKey(), JSON.stringify(clean));
+    } catch {
+      throw new Error(t("rules.presetStorageFailed"));
+    }
     return clean;
   }
 
@@ -659,11 +701,12 @@
     if (cur.length >= MAX_CUSTOM_PRESETS) {
       throw new Error(t("rules.customPresetLimitReached", { max: MAX_CUSTOM_PRESETS }));
     }
-    const cleanName = String(name || "").trim().slice(0, 48);
+    const cleanName = presetText(name);
     if (!cleanName) throw new Error(t("rules.customPresetNameRequired"));
-    const cleanRules = Array.from(new Set(asArray(ruleIds).map((r) => String(r || "").trim()).filter(Boolean)));
-    const cleanGroups = Array.from(new Set(asArray(groups).map((g) => String(g || "").trim()).filter(Boolean)));
-    if (cleanRules.length === 0 && cleanGroups.length === 0) {
+    if (Array.from(cleanName).length > 48) throw new Error(t("rules.presetNameTooLong"));
+    const cleanRules = presetEntries(ruleIds);
+    const cleanGroups = presetEntries(groups);
+    if (cleanGroups.includes("*") || (cleanRules.length === 0 && cleanGroups.length === 0)) {
       throw new Error(t("rules.customPresetEmpty"));
     }
     const slug = cleanName.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 24) || "preset";
@@ -923,6 +966,40 @@
     return changed;
   }
 
+  // Keep the original values and version alongside the draft. Rebase only
+  // user-edited fields. A second explicit Save can confirm an overlapping edit
+  // only while the conflicting remote revision and submitted values are stable.
+  async function patchDraft(path, draft, values, readVersion, readValues, encode = (v) => v) {
+    const changed = diffFields(draft.baseValues, values);
+    if (!Object.keys(changed).length) return;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const snapshot = state.snapshot;
+      const version = readVersion(snapshot);
+      const current = readValues(snapshot);
+      if (!current || (draft.instanceId && draft.instanceId !== snapshot?.info?.instanceId)) {
+        throw new Error(t("settings.draftExpired"));
+      }
+      const conflicts = [];
+      const pending = {};
+      for (const [key, value] of Object.entries(changed)) {
+        if (valuesEqual(current[key], value)) continue;
+        pending[key] = value;
+        if (!valuesEqual(current[key], draft.baseValues[key])) conflicts.push(key);
+      }
+      if (!Object.keys(pending).length) return;
+      if (conflicts.length && !(draft.confirm?.version === version && valuesEqual(draft.confirm?.values, pending))) {
+        draft.confirm = { version, values: cloneValues(pending) };
+        throw new Error(t("settings.conflictWarning", { fields: conflicts.join(", ") }));
+      }
+      try {
+        await api("PATCH", path, { expectedVersion: version ?? draft.baseVersion, ...encode(pending) });
+        return;
+      } catch (err) {
+        if (attempt || !isVersionConflictError(err) || !(await loadSnapshot(true))) throw err;
+      }
+    }
+  }
+
   function isVersionConflictError(err) {
     if (!err) return false;
     if (err.code === "VERSION_CONFLICT") return true;
@@ -935,6 +1012,7 @@
   }
 
   function isPageDirty(page) {
+    if (page === "proxy") return Boolean(state.proxyNetDraft);
     if (page === "home") {
       return Boolean(state.hostsRawDirty);
     }
@@ -978,15 +1056,23 @@
     state.logsHydrated = false;
     resetApplyTracking();
     state.formDrafts = {};
+    state.proxyNetDraft = null;
+    state.proxyNewIp = "";
+    state.proxyIpError = "";
+    state.proxyCustomProviderId = "";
+    state.proxyCustomProviderError = "";
     state.webuiFormDirty = false;
+    state.webuiFormDraft = null;
+    state.webuiFormBase = null;
     state.resolversDirty = false;
+    state.resolversBase = null;
     state.resolversDraft = null;
     state.resolversFallbackDraft = null;
     updateDirtyIndicators();
   }
 
   function isUserEditingForm() {
-    if (state.viewFormDirty || state.hostsRawDirty || state.hostsRawStale || state.webuiFormDirty || state.resolversDirty || hasAnyDirtyForm()) {
+    if (state.proxyNetDraft || state.viewFormDirty || state.hostsRawDirty || state.hostsRawStale || state.webuiFormDirty || state.resolversDirty || hasAnyDirtyForm()) {
       return true;
     }
     const active = document.activeElement;
@@ -1131,6 +1217,8 @@
     state.proxyCustomProviderId = "";
     state.proxyCustomProviderError = "";
     state.proxyNetError = "";
+    state.proxyNewIp = "";
+    state.proxyIpError = "";
     state.proxyUpstreams = null;
     state.proxySniCache = null;
     state.logsList = [];
@@ -1145,6 +1233,8 @@
     state.viewFormDirty = false;
     state.webuiFormDirty = false;
     state.webuiFormDraft = null;
+    state.webuiFormBase = null;
+    state.resolversBase = null;
     state.resolversDraft = null;
     state.resolversFallbackDraft = null;
     state.resolversDirty = false;
@@ -1152,6 +1242,7 @@
     state.alertsTesting = false;
     state.alertsTestResult = null;
     state.formDrafts = {};
+    state.proxyNetDraft = null;
     resetApplyTracking();
     state.updateInfo = null;
     state.updateChecking = false;
@@ -1181,7 +1272,16 @@
     }, delay);
   }
 
+  function ensureCurrentSession(epoch) {
+    if (epoch !== state.sessionEpoch) {
+      const err = new Error(t("auth.sessionChanged"));
+      err.name = "AbortError";
+      throw err;
+    }
+  }
+
   async function api(method, path, body, opts = {}) {
+    const epoch = state.sessionEpoch;
     const headers = {
       Accept: opts.rawText ? "*/*" : "application/json",
       "Accept-Language": state.lang,
@@ -1194,7 +1294,7 @@
       headers["X-NH-Control"] = "1";
       headers["Content-Type"] = "application/json";
     }
-    const res = await fetch(url(path), {
+    const res = await fetch(routeUrl(path), {
       method,
       headers,
       credentials: "same-origin",
@@ -1202,6 +1302,7 @@
       signal: opts.signal,
     });
     const text = await res.text();
+    ensureCurrentSession(epoch);
     let parsed = null;
     try { parsed = text ? JSON.parse(text) : null; } catch {}
 
@@ -1217,7 +1318,7 @@
         err.status = res.status;
         err.code = parsed?.error?.code || "";
         err.details = parsed?.error?.details || null;
-        err.retryable = Boolean(parsed?.error?.retryable);
+        err.retryable = parsed?.error?.retryable === true;
         throw err;
       }
       return text;
@@ -1228,7 +1329,7 @@
       err.status = res.status;
       err.code = parsed?.error?.code || "";
       err.details = parsed?.error?.details || null;
-      err.retryable = Boolean(parsed?.error?.retryable);
+      err.retryable = parsed?.error?.retryable === true;
       throw err;
     }
     return parsed;
@@ -1239,7 +1340,8 @@
     if (!tok) {
       throw new Error(t("auth.desc"));
     }
-    const res = await fetch(url("/webui/login"), {
+    const epoch = ++state.sessionEpoch;
+    const res = await fetch(routeUrl("/webui/login"), {
       method: "POST",
       credentials: "same-origin",
       headers: {
@@ -1251,6 +1353,7 @@
       body: JSON.stringify({ token: tok }),
     });
     const text = await res.text();
+    ensureCurrentSession(epoch);
     let parsed = null;
     try { parsed = text ? JSON.parse(text) : null; } catch {}
     if (res.ok && parsed && parsed.authenticated !== false) {
@@ -1288,18 +1391,25 @@
 
   async function logout() {
     pendingFragmentToken = "";
+    const epoch = ++state.sessionEpoch;
     try {
-      await fetch(url("/webui/logout"), {
+      const res = await fetch(routeUrl("/webui/logout"), {
         method: "POST",
         credentials: "same-origin",
-        headers: {
-          Accept: "application/json",
-          "X-NH-Control": "1",
-        },
+        headers: { Accept: "application/json", "X-NH-Control": "1" },
       });
-    } catch {}
+      // A legacy bearer-only server has no session cookie to clear.
+      if (!res.ok && !(token() && (res.status === 404 || res.status === 405))) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+    } catch (err) {
+      if (epoch === state.sessionEpoch) toast(t("auth.signOutFailed", { error: err.message }), true);
+      return false;
+    }
+    if (epoch !== state.sessionEpoch) return false;
     sessionStorage.removeItem("nh_webui_token");
     clearSessionState(true);
+    return true;
   }
 
   async function listNetworkInterfaces(signal) {
@@ -1332,9 +1442,13 @@
   }
 
   async function loadWebUIConfig(signal) {
+    const epoch = state.sessionEpoch;
     try {
       const cfg = await api("GET", "/webui/config", undefined, { signal });
-      if (cfg) {
+      if (cfg && epoch === state.sessionEpoch) {
+        if (cfg.authActive && !cfg.authenticated && !token() && state.webuiCfg.authenticated) {
+          clearSessionState(true);
+        }
         state.webuiCfg = { ...DEFAULT_WEBUI_CFG, ...cfg };
         updateVersionBadge();
       }
@@ -1382,7 +1496,13 @@
   }
 
   async function restartWebUI() {
-    return api("POST", "/webui/restart", {});
+    const result = await api("POST", "/webui/restart", {});
+    const epoch = ++state.sessionEpoch;
+    // Let the listener switch over, then discover whether credentials changed.
+    setTimeout(() => {
+      if (epoch === state.sessionEpoch) loadWebUIConfig();
+    }, 1500);
+    return result;
   }
 
   async function loadBackups(signal) {
@@ -1583,7 +1703,7 @@
     } else if (action === "restore") {
       okMsg = t("toast.optimizationStopped");
     } else {
-      okMsg = t("toast.appliedSuccess", { count: out?.entryCount ?? 0 });
+      okMsg = t("toast.appliedSuccess", { count: out?.entryCount ?? 0, dynamic: out?.dynamicEntryCount ?? 0 });
     }
     if (action === "manual") {
       applyHostsRawFeedbackDOM({ msg: okMsg, level: "ok", isErr: false });
@@ -1972,7 +2092,7 @@
       }
     }
     if (seq !== state.logSseConnSeq) return;
-    const es = new EventSource(url(ssePath));
+    const es = new EventSource(routeUrl(ssePath));
     state.logSse = es;
     es.onopen = () => {
       if (seq !== state.logSseConnSeq) { es.close(); return; }
@@ -2015,7 +2135,7 @@
     }
     if (seq !== state.sseConnSeq) return;
 
-    const es = new EventSource(url(ssePath));
+    const es = new EventSource(routeUrl(ssePath));
     state.sse = es;
     es.onopen = () => {
       if (seq !== state.sseConnSeq) { es.close(); return; }
@@ -2178,6 +2298,8 @@
     parseStrictFloat,
     isValidCustomProviderID,
     isValidPublicIP,
+    DEFAULT_CDN_PROVIDERS,
+    isValidProviderIP,
     isRoutablePublicIP: isValidPublicIP,
     isValidHostsIP,
     isValidHostsDomain,
@@ -2186,8 +2308,11 @@
     isValidExactDomain,
     isValidRuleDomain,
     validateOutboundInterface,
+    utf8ByteLength,
     sanitizeCustomPresets,
     loadCustomPresets,
+    customPresetsKey,
+    loadLegacyPresets: () => loadCustomPresets(LEGACY_PRESETS_KEY),
     saveCustomPresets,
     addCustomPreset,
     deleteCustomPreset,
@@ -2205,6 +2330,7 @@
     cloneValues,
     valuesEqual,
     diffFields,
+    patchDraft,
     isVersionConflictError,
     hasAnyDirtyForm,
     isPageDirty,

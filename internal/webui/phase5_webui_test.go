@@ -90,7 +90,7 @@ func TestPhase5BasePathValidationAndRouting(t *testing.T) {
 	if recIdx.Code != http.StatusOK || !strings.Contains(body, `data-base-path="/nh"`) {
 		t.Fatalf("expected 200 index.html with data-base-path=\"/nh\", got %d", recIdx.Code)
 	}
-	for _, rel := range []string{`href="./styles.css"`, `src="./i18n.js"`, `src="./api.js"`, `src="./app.js"`, `src="./views_core.js"`, `src="./views_ops.js"`, `src="./modals.js"`} {
+	for _, rel := range []string{`href="./styles.css"`, `src="./i18n.js"`, `src="./api.js"`, `src="./backup.js"`, `src="./app.js"`, `src="./views_core.js"`, `src="./views_ops.js"`, `src="./modals.js"`} {
 		if !strings.Contains(body, rel) {
 			t.Fatalf("index.html missing relative asset %s", rel)
 		}

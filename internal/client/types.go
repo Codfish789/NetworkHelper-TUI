@@ -432,6 +432,8 @@ type Rule struct {
 }
 
 type RulePatch struct {
+	ExpectedVersion *int64    `json:"expectedVersion,omitempty"`
+	ClearTLSCheck   bool      `json:"clearTlsCheck,omitempty"`
 	Name            *string   `json:"name,omitempty"`
 	Group           *string   `json:"group,omitempty"`
 	Enabled         *bool     `json:"enabled,omitempty"`
@@ -457,6 +459,11 @@ type RuleGroup struct {
 	Enabled int    `json:"enabled"`
 }
 
+type RuleSelectionRequest struct {
+	ExpectedVersion int64    `json:"expectedVersion"`
+	EnabledRuleIDs  []string `json:"enabledRuleIds"`
+}
+
 type RulesResponse struct {
 	Version int64       `json:"version"`
 	Rules   []Rule      `json:"rules"`
@@ -467,6 +474,11 @@ type GroupToggleResponse struct {
 	Version int64 `json:"version"`
 	Changed int   `json:"changed"`
 	Total   int   `json:"total"`
+}
+
+type RuleRestoreRequest struct {
+	ExpectedVersion int64  `json:"expectedVersion"`
+	Rules           []Rule `json:"rules"`
 }
 
 type RuleImportRequest struct {
@@ -494,17 +506,18 @@ type HostsEntry struct {
 }
 
 type HostsStatus struct {
-	Path       string       `json:"path"`
-	Tag        string       `json:"tag"`
-	Mode       string       `json:"mode"`
-	LoopbackIP string       `json:"loopbackIP"`
-	Writable   bool         `json:"writable"`
-	WriteError string       `json:"writeError,omitempty"`
-	HasBackup  bool         `json:"hasBackup"`
-	Digest     string       `json:"digest"`
-	EntryCount int          `json:"entryCount"`
-	Entries    []HostsEntry `json:"entries"`
-	LockHolder string       `json:"lockHolder,omitempty"`
+	DynamicEntryCount int          `json:"dynamicEntryCount"`
+	Path              string       `json:"path"`
+	Tag               string       `json:"tag"`
+	Mode              string       `json:"mode"`
+	LoopbackIP        string       `json:"loopbackIP"`
+	Writable          bool         `json:"writable"`
+	WriteError        string       `json:"writeError,omitempty"`
+	HasBackup         bool         `json:"hasBackup"`
+	Digest            string       `json:"digest"`
+	EntryCount        int          `json:"entryCount"`
+	Entries           []HostsEntry `json:"entries"`
+	LockHolder        string       `json:"lockHolder,omitempty"`
 }
 
 type HostsRawDocument struct {
@@ -634,6 +647,7 @@ type FlushResult struct {
 }
 
 type ApplyOutcome struct {
+	DynamicEntryCount  int               `json:"dynamicEntryCount"`
 	Action             string            `json:"action"`
 	Success            bool              `json:"success"`
 	PartialSuccess     bool              `json:"partialSuccess"`
@@ -949,6 +963,7 @@ type DomainStrategyCheck struct {
 }
 
 type DomainDiagnoseReport struct {
+	AppliedIPs        []string              `json:"appliedIps,omitempty"`
 	Domain            string                `json:"domain"`
 	MatchedRuleID     string                `json:"matchedRuleId,omitempty"`
 	MatchedRuleName   string                `json:"matchedRuleName,omitempty"`

@@ -664,7 +664,7 @@ func TestWebUIAuth401VsCore502AndReadDeadlineClear(t *testing.T) {
 	baseURL := strings.TrimRight(launchURL, "/")
 
 	// Verify all modular JS assets serve 200 OK.
-	for _, asset := range []string{"/i18n.js", "/api.js", "/modals.js", "/views_core.js", "/views_ops.js", "/app.js"} {
+	for _, asset := range []string{"/i18n.js", "/api.js", "/backup.js", "/modals.js", "/views_core.js", "/views_ops.js", "/app.js"} {
 		r, err := http.Get(baseURL + asset)
 		if err != nil || r.StatusCode != http.StatusOK {
 			t.Fatalf("expected static asset %s to serve 200, got resp=%v err=%v", asset, r, err)

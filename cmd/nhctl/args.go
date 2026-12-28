@@ -244,6 +244,7 @@ var subcommandValueFlagsByScope = map[[2]string]map[string]bool{
 		"custom-sni":       true,
 		"exclude":          true,
 		"tls-check":        true,
+		"expected-version": true,
 	},
 	{"rules", "edit"}: {
 		"name":             true,
@@ -263,6 +264,7 @@ var subcommandValueFlagsByScope = map[[2]string]map[string]bool{
 		"custom-sni":       true,
 		"exclude":          true,
 		"tls-check":        true,
+		"expected-version": true,
 	},
 	{"rules", "import"}: {
 		"file":           true,

@@ -798,9 +798,28 @@ func (c *Client) ResetBuiltinRules(ctx context.Context) (RulesResponse, error) {
 	return out, c.do(ctx, http.MethodPost, "/api/v1/rules/reset-builtins", map[string]any{}, &out)
 }
 
+// ApplyRuleSelection atomically replaces the enabled set against a known rules version.
+func (c *Client) ApplyRuleSelection(ctx context.Context, req RuleSelectionRequest) (RulesResponse, error) {
+	var out RulesResponse
+	return out, c.do(ctx, http.MethodPost, "/api/v1/rules/selection", req, &out)
+}
+
 func (c *Client) ToggleGroup(ctx context.Context, group string, enabled bool) (GroupToggleResponse, error) {
 	var out GroupToggleResponse
 	return out, c.do(ctx, http.MethodPost, "/api/v1/rules/group-toggle", map[string]any{"group": group, "enabled": enabled}, &out)
+}
+
+// RestoreRules writes the complete custom rule batch against a known revision.
+// Never retry an ambiguous response as individual upserts.
+func (c *Client) RestoreRules(ctx context.Context, req RuleRestoreRequest) (RuleImportResponse, error) {
+	var out RuleImportResponse
+	if err := c.doWithTimeout(ctx, c.longRequestTimeout(), http.MethodPost, "/api/v1/rules/restore", req, &out); err != nil {
+		return out, err
+	}
+	if out.Imported != len(req.Rules) {
+		return out, fmt.Errorf("Core confirmed %d of %d restored rules", out.Imported, len(req.Rules))
+	}
+	return out, nil
 }
 
 func (c *Client) ImportRules(ctx context.Context, req RuleImportRequest) (RuleImportResponse, error) {

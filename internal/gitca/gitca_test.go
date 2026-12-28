@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -34,12 +35,12 @@ func (f *fakeGit) run(_ context.Context, args ...string) (string, string, int, e
 	}
 	if len(args) >= 4 && args[0] == "config" && args[1] == "--global" {
 		switch args[2] {
-		case "--get":
-			if v, ok := f.cfg[args[3]]; ok {
-				return v + "\n", "", 0, nil
+		case "--get-all":
+			if v, ok := f.cfg[args[5]]; ok {
+				return v + "\x00", "", 0, nil
 			}
 			return "", "", 1, errors.New("exit status 1")
-		case "--unset-all":
+		case "--unset":
 			if _, ok := f.cfg[args[3]]; !ok {
 				return "", "", 5, errors.New("exit status 5")
 			}
@@ -138,9 +139,13 @@ func TestGitCALinuxBundleApplyAndPreserveCustomCAInfo(t *testing.T) {
 	if !rem.PreservedCustomCAInfo || fg.cfg["http.sslCAInfo"] != "/etc/corp/custom-ca.pem" {
 		t.Fatalf("Remove clobbered unrelated custom http.sslCAInfo: rem=%+v cfg=%+v", rem, fg.cfg)
 	}
-	if _, err := os.Stat(expectedPath); !os.IsNotExist(err) {
-		t.Fatalf("expected managed bundle file removed, got err=%v", err)
+	if _, err := os.Stat(expectedPath); err != nil {
+		t.Fatalf("Git-only cleanup must not delete a shared bundle: %v", err)
 	}
+	if _, err := mgr.Apply(ctx, func(context.Context) ([]byte, error) { return mockPEM, nil }, ApplyOptions{}); err == nil || fg.cfg["http.sslCAInfo"] != "/etc/corp/custom-ca.pem" {
+		t.Fatal("unexpected replacement of custom Git CA")
+	}
+	delete(fg.cfg, "http.sslCAInfo")
 
 	// Re-apply and cleanly remove when managed
 	if _, err := mgr.Apply(ctx, func(context.Context) ([]byte, error) { return mockPEM, nil }, ApplyOptions{}); err != nil {
@@ -167,5 +172,95 @@ func TestGitCARejectsPrivateKeyInBundle(t *testing.T) {
 	}, ApplyOptions{})
 	if err == nil || !strings.Contains(err.Error(), "private key") {
 		t.Fatalf("expected private key rejection, got err=%v", err)
+	}
+}
+
+func TestGitMultipleValuesAndReadFailuresLeaveSettingsUntouched(t *testing.T) {
+	for _, readFailure := range []bool{false, true} {
+		fg := newFakeGit()
+		dir := t.TempDir()
+		fg.cfg["http.sslCAInfo"] = "/corp.pem\n" + filepath.Join(dir, "networkhelper", "ca-bundle.pem")
+		m := &Manager{GOOS: "linux", UserConfigDir: func() (string, error) { return dir, nil }}
+		m.RunGit = func(ctx context.Context, args ...string) (string, string, int, error) {
+			if readFailure && len(args) == 6 && args[2] == "--get-all" {
+				return "", "read failed", 1, errors.New("exit status 1")
+			}
+			return fg.run(ctx, args...)
+		}
+		if _, err := m.Remove(context.Background()); err == nil {
+			t.Fatal("ambiguous Git config accepted")
+		}
+		if _, err := m.Apply(context.Background(), nil, ApplyOptions{}); err == nil {
+			t.Fatal("ambiguous Git config accepted")
+		}
+		for _, call := range fg.calls {
+			if len(call) > 2 && call[2] != "--get-all" {
+				t.Fatal("unexpected write", call)
+			}
+		}
+	}
+}
+
+func TestGitRepeatedBundleApplyRestoresOriginalBackend(t *testing.T) {
+	fg := newFakeGit()
+	dir := t.TempDir()
+	fg.cfg["http.sslBackend"] = "schannel"
+	m := &Manager{GOOS: "windows", RunGit: fg.run, UserConfigDir: func() (string, error) { return dir, nil }}
+	fetch := func(context.Context) ([]byte, error) {
+		return []byte("-----BEGIN CERTIFICATE-----\nMOCK\n-----END CERTIFICATE-----\n"), nil
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := m.Apply(context.Background(), fetch, ApplyOptions{UseBundle: true}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.Remove(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if fg.cfg["http.sslBackend"] != "schannel" || fg.cfg["http.sslCAInfo"] != "" {
+		t.Fatalf("original settings lost: %+v", fg.cfg)
+	}
+}
+
+func TestGitRollsBackIfStateFileCannotBeSaved(t *testing.T) {
+	fg := newFakeGit()
+	dir := t.TempDir()
+	m := &Manager{GOOS: "windows", RunGit: fg.run, UserConfigDir: func() (string, error) { return dir, nil }}
+	_, _, state, err := m.paths()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(state, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Apply(context.Background(), nil, ApplyOptions{}); err == nil || len(fg.cfg) > 0 {
+		t.Fatalf("missing ownership record, err=%v cfg=%v", err, fg.cfg)
+	}
+}
+
+func TestGitIncludesAreReadWithoutTouchingHostConfig(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("Git unavailable")
+	}
+	dir := t.TempDir()
+	global := filepath.Join(dir, "gitconfig")
+	t.Setenv("GIT_CONFIG_GLOBAL", global)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	t.Setenv("GIT_CONFIG_COUNT", "0")
+	if err := os.WriteFile(filepath.Join(dir, "shared"), []byte("[http]\n\tsslCAInfo = /corp.pem\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(global, []byte("[include]\n\tpath = shared\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := Manager{UserConfigDir: func() (string, error) { return dir, nil }}
+	if st := m.Status(context.Background()); st.Error != "" || st.SSLCAInfo != "/corp.pem" {
+		t.Fatalf("missing included CA path: %+v", st)
+	}
+	if err := os.WriteFile(global, []byte("[include]\n\tpath = shared\n[http]\n\tsslCAInfo = /other.pem\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if st := m.Status(context.Background()); st.Error == "" {
+		t.Fatalf("ambiguous configuration was accepted: %+v", st)
 	}
 }

@@ -92,6 +92,19 @@ func (windowsRegistryEnvStore) Apply(vars map[string]string) ([]string, error) {
 		if strings.ContainsAny(val, "\r\n\x00") {
 			return nil, fmt.Errorf("invalid environment value for %s: contains control characters", name)
 		}
+		cur, _, err := k.GetStringValue(name)
+		if err != nil && !errors.Is(err, registry.ErrNotExist) {
+			return nil, fmt.Errorf("read HKCU\\Environment\\%s: %w", name, err)
+		}
+		if err == nil && !strings.EqualFold(strings.TrimSpace(cur), val) {
+			return nil, fmt.Errorf("refusing to overwrite existing %s in HKCU\\Environment", name)
+		}
+	}
+	for _, name := range keys {
+		val := strings.TrimSpace(vars[name])
+		if val == "" {
+			continue
+		}
 		if serr := k.SetStringValue(name, val); serr != nil {
 			return nil, fmt.Errorf("write HKCU\\Environment\\%s: %w", name, serr)
 		}

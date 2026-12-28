@@ -254,7 +254,7 @@ func run(args []string) int {
 			DataDir:              g.dataDir,
 			DataDirExplicit:      seen["data-dir"],
 			PersistCore:          persistedWebCfg.PersistCore,
-			OnPersistCoreChange:  onPersistChange,
+			OnPersistCoreCommit:  onPersistChange,
 			CorePersistStatusFn:  persistStatusFn,
 			WebUIConfig:          &effectiveWebCfg,
 			WebUIPersistedConfig: &persistedWebCfg,
@@ -384,7 +384,7 @@ func run(args []string) int {
 		return runServiceCommand(ctx, g, seen, subArgs)
 
 	case "core":
-		return runCoreCommand(ctx, cli, g, subArgs)
+		return runCoreCommand(ctx, prov, g, subArgs)
 
 	case "update", "updates":
 		return runUpdateCommand(ctx, subArgs, g.asJSON)

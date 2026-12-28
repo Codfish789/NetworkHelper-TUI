@@ -50,8 +50,8 @@ func runStatusCommand(ctx context.Context, cli *client.Client, subArgs []string,
 		termutil.Sanitize(snap.Info.ProtocolVersion))
 	fmt.Printf("Modes    : hostsOptimize=%v sniGuard=%v (effective=%s)\n",
 		snap.Modes.HostsOptimize, snap.Modes.SNIGuard, termutil.Sanitize(snap.Modes.EffectiveMode))
-	fmt.Printf("Hosts    : %s (mode=%s, entries=%d, writable=%v)\n",
-		termutil.Sanitize(snap.Hosts.Path), termutil.Sanitize(snap.Hosts.Mode), snap.Hosts.EntryCount, snap.Hosts.Writable)
+	fmt.Printf("Hosts    : %s (mode=%s, entries=%d, dynamic=%d, writable=%v)\n",
+		termutil.Sanitize(snap.Hosts.Path), termutil.Sanitize(snap.Hosts.Mode), snap.Hosts.EntryCount, snap.Hosts.DynamicEntryCount, snap.Hosts.Writable)
 	restartTag := ""
 	if snap.Proxy.RestartRequired {
 		restartTag = " [restart required]"
@@ -254,6 +254,9 @@ func runDiagnoseCommand(ctx context.Context, cli *client.Client, subArgs []strin
 		fmt.Printf("Rule       : %s (%s)\n", termutil.Sanitize(rep.MatchedRuleName), termutil.Sanitize(rep.MatchedRuleID))
 	}
 	fmt.Printf("Modes      : effective=%s, sniMode=%s\n", termutil.Sanitize(rep.EffectiveMode), termutil.Sanitize(rep.EffectiveSNIMode))
+	if len(rep.AppliedIPs) > 0 {
+		fmt.Printf("Applied IPs: %s\n", termutil.Sanitize(strings.Join(rep.AppliedIPs, ", ")))
+	}
 	if rep.HostsMappedIP != "" {
 		fmt.Printf("Hosts IP   : %s\n", termutil.Sanitize(rep.HostsMappedIP))
 	}
@@ -1257,7 +1260,7 @@ func runProbeOrApplyCommand(ctx context.Context, cli *client.Client, isApply boo
 			var out client.ApplyOutcome
 			if uerr := json.Unmarshal(raw, &out); uerr == nil {
 				if !asJSON && out.HostsCommitted {
-					fmt.Printf("Applied %d hosts entries (DNS flush=%s).\n", out.EntryCount, termutil.Sanitize(out.Flush.Status))
+					fmt.Printf("Applied %d hosts entries and %d dynamic mappings (DNS flush=%s).\n", out.EntryCount, out.DynamicEntryCount, termutil.Sanitize(out.Flush.Status))
 				}
 				return reportApplyOutcomeExitCode("apply", out)
 			}
@@ -1372,8 +1375,8 @@ func runPreviewCommand(ctx context.Context, cli *client.Client, subArgs []string
 	if asJSON {
 		printJSON(out)
 	} else {
-		fmt.Printf("Committed preview plan %s (entries=%d, DNS flush=%s)\n",
-			termutil.Sanitize(plan.PlanID), out.EntryCount, termutil.Sanitize(out.Flush.Status))
+		fmt.Printf("Committed preview plan %s (entries=%d, dynamic=%d, DNS flush=%s)\n",
+			termutil.Sanitize(plan.PlanID), out.EntryCount, out.DynamicEntryCount, termutil.Sanitize(out.Flush.Status))
 	}
 	return reportApplyOutcomeExitCode("preview commit", out)
 }
@@ -1896,9 +1899,9 @@ func runHostsCommand(ctx context.Context, cli *client.Client, args []string, asJ
 			printJSON(snap.Hosts)
 			return 0
 		}
-		fmt.Printf("Path     : %s\nWritable : %v\nMode     : %s\nDigest   : %s\nEntries  : %d\n",
+		fmt.Printf("Path     : %s\nWritable : %v\nMode     : %s\nDigest   : %s\nEntries  : %d\nDynamic  : %d\n",
 			termutil.Sanitize(snap.Hosts.Path), snap.Hosts.Writable, termutil.Sanitize(snap.Hosts.Mode),
-			termutil.Sanitize(snap.Hosts.Digest), snap.Hosts.EntryCount)
+			termutil.Sanitize(snap.Hosts.Digest), snap.Hosts.EntryCount, snap.Hosts.DynamicEntryCount)
 		return 0
 
 	case "raw":

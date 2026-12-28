@@ -19,12 +19,10 @@
     parseStrictFloat,
     extractHostname,
     isPassthroughMode,
-    redactSecretsDeep,
     isValidLoopbackListen,
     isLoopbackPort53,
     isValidPrivateDomainSuffix,
     validateOutboundInterface,
-    loadCustomPresets,
     saveCustomPresets,
     extractLogFieldEntries,
     formatLogFields,
@@ -845,11 +843,15 @@
     updateDirtyIndicators();
   }
 
-  async function fetchFreshSnapshotForRebase() {
+  async function fetchFreshSnapshotForRebase(instanceId, epoch) {
     const reqSeq = ++state.snapshotReqSeq;
     const reqEpoch = state.sessionEpoch;
     const fresh = await api("GET", "/api/v1/snapshot");
     if (!fresh) throw new Error("Empty snapshot response");
+    if (epoch !== state.sessionEpoch || instanceId !== fresh.info?.instanceId ||
+        instanceId !== state.snapshot?.info?.instanceId) {
+      throw new Error(t("settings.draftExpired"));
+    }
     normalizeSnapshot(fresh);
     if (reqEpoch === state.sessionEpoch && reqSeq >= state.snapshotAppliedSeq) {
       state.snapshotAppliedSeq = reqSeq;
@@ -864,6 +866,8 @@
   }
 
   async function saveSettingsForm(formId, opts = {}) {
+    const instanceId = state.snapshot?.info?.instanceId;
+    const epoch = state.sessionEpoch;
     const spec = SETTINGS_FORMS[formId];
     const entry = ensureFormDraft(formId, state.snapshot);
 
@@ -986,7 +990,7 @@
         }
         let freshSnap;
         try {
-          freshSnap = await fetchFreshSnapshotForRebase();
+          freshSnap = await fetchFreshSnapshotForRebase(instanceId, epoch);
         } catch (snapErr) {
           toast(t("toast.actionFailed", { error: snapErr.message }), true);
           return false;
@@ -1527,6 +1531,7 @@
                 <span><strong>${esc(t("activity.domainDiagEffective"))}:</strong> <span class="mono">${esc(domainRep.effectiveMode || "—")} / ${esc(domainRep.effectiveSniMode || "—")}</span></span>
                 ${domainRep.selectedIp ? `<span><strong>${esc(t("activity.domainDiagSelected"))}:</strong> <span class="mono">${esc(domainRep.selectedIp)}</span>${typeof domainRep.tcpLatencyMs === "number" && domainRep.tcpLatencyMs > 0 ? ` (${esc(fmtMs(domainRep.tcpLatencyMs))})` : ""}</span>` : ""}
               </div>
+              ${asArray(domainRep.appliedIps).length ? `<div class="mono">${esc(t("activity.domainDiagApplied"))} · ${esc(domainRep.appliedIps.join(", "))}</div>` : ""}
               ${asArray(domainRep.resolvedIps).length > 0 ? `
                 <div class="nh-flex-row" style="gap:6px;font-size:11.5px">
                   <span style="color:var(--muted)">${esc(t("activity.domainDiagResolved"))}:</span>
@@ -2712,6 +2717,23 @@
   /* ==========================================================================
      5. SETTINGS VIEW
      ========================================================================== */
+  function resolverValues(snap) {
+    if (!snap) return null;
+    return {
+      resolvers: asArray(snap.config?.resolvers).map((r) => {
+        const row = {
+          type: String(r?.type || "doh").toLowerCase().trim(),
+          address: String(r?.address || "").trim(),
+          enabled: r?.enabled !== false,
+        };
+        if (String(r?.name || "").trim()) row.name = String(r.name).trim();
+        if (String(r?.serverName || "").trim()) row.serverName = String(r.serverName).trim();
+        return row;
+      }),
+      fallbackToSystem: snap.config?.fallbackToSystem !== false,
+    };
+  }
+
   function renderSettingsView(root) {
     const snap = state.snapshot;
     const webuiCfg = state.webuiCfg;
@@ -2918,19 +2940,12 @@
         </section>
       `;
 
-      if (!state.resolversDirty || !Array.isArray(state.resolversDraft)) {
-        state.resolversDraft = asArray(snap.config?.resolvers).map((r) => ({
-          name: String(r?.name || ""),
-          type: String(r?.type || "doh").toLowerCase(),
-          address: String(r?.address || ""),
-          serverName: String(r?.serverName || ""),
-          enabled: r?.enabled === undefined ? true : Boolean(r.enabled),
-        }));
+      if (!state.resolversDirty || !Array.isArray(state.resolversDraft) || !state.resolversBase) {
+        const baseValues = resolverValues(snap);
+        state.resolversBase = { baseVersion: snap.configVersion, baseValues, instanceId: snap.info?.instanceId };
+        state.resolversDraft = baseValues.resolvers.map((r) => ({ name: "", serverName: "", ...r }));
+        state.resolversFallbackDraft = baseValues.fallbackToSystem;
       }
-      if (!state.resolversDirty || state.resolversFallbackDraft === null) {
-        state.resolversFallbackDraft = snap.config?.fallbackToSystem === undefined ? true : Boolean(snap.config.fallbackToSystem);
-      }
-
       resolversHtml = `
         <section class="nh-section">
           <div class="nh-card nh-card-clip" id="resolversSettingsCard">
@@ -3325,7 +3340,7 @@
     const nhctlVer = webuiCfg.version ? (webuiCfg.version.startsWith("v") ? webuiCfg.version : `v${webuiCfg.version}`) : "—";
     const coreVer = snap?.info?.version ? (String(snap.info.version).startsWith("v") ? snap.info.version : `v${snap.info.version}`) : "—";
     const platformStr = snap?.info?.os ? `${snap.info.os}/${snap.info.arch || ""}` : "—";
-    const wDraft = state.webuiFormDraft || {
+    const wBase = state.webuiFormBase || {
       listen: webuiCfg.listen || "127.0.0.1:35567",
       basePath: webuiCfg.basePath || "",
       allowLan: Boolean(webuiCfg.allowLan),
@@ -3338,17 +3353,26 @@
       token: "",
     };
 
+    const wDraft = state.webuiFormDraft || wBase;
     const cpStatus = webuiCfg.corePersistence || null;
     const isServiceCore = Boolean(
       (cpStatus && cpStatus.effectiveMode === "service") ||
       (snap?.info?.mode === "service")
     );
     const persistChecked = Boolean(webuiCfg.persistCore);
-    const persistBadgeHtml = isServiceCore
-      ? `<span class="nh-badge nh-badge-success"><span class="nh-badge-dot"></span>${esc(t("settings.prefPersistCoreServiceBadge"))}</span>`
-      : (persistChecked
-        ? `<span class="nh-badge nh-badge-success"><span class="nh-badge-dot"></span>${esc(t("settings.prefPersistCoreActiveBadge"))}</span>`
-        : `<span class="nh-badge nh-badge-neutral">${esc(t("settings.prefPersistCoreSessionBadge"))}</span>`);
+    const effectiveMode = isServiceCore ? "service" : cpStatus?.effectiveMode ||
+      (snap ? (persistChecked ? "detached" : "session") : "stopped");
+    const persistenceLabels = {
+      service: t("settings.prefPersistCoreServiceBadge"),
+      detached: t("settings.prefPersistCoreActiveBadge"),
+      session: t("settings.prefPersistCoreSessionBadge"),
+      attached: t("settings.prefPersistCoreAttachedBadge"),
+      remote: t("settings.prefPersistCoreRemoteBadge"),
+      stopped: t("settings.prefPersistCoreStoppedBadge"),
+      pending: t("settings.prefPersistCorePendingBadge"),
+    };
+    const activeBackground = ["service", "detached"].includes(effectiveMode);
+    const persistBadgeHtml = `<span class="nh-badge nh-badge-${activeBackground ? "success" : "neutral"}">${esc(persistenceLabels[effectiveMode] || persistenceLabels.stopped)}</span>`;
 
     root.innerHTML = `
       <div class="nh-page-shell max-w-680 nh-page">
@@ -3572,12 +3596,13 @@
                 <div class="nh-setting-desc">${esc(t("settings.backupDesc"))}</div>
               </div>
               <div class="nh-setting-ctrl">
+                ${snap && W.loadLegacyPresets().length ? `<button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnImportLegacyPresets">${esc(t("rules.legacyPresets"))}</button>` : ""}
                 <input id="backupImportFileInput" type="file" accept=".json,application/json" class="hidden" />
-                <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnImportFullBackup">
+                <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnImportFullBackup" ${snap ? "" : "disabled"}>
                   ${icon("upload", "", 13)}
                   <span>${esc(t("settings.backupImportBtn"))}</span>
                 </button>
-                <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnExportFullBackup">
+                <button type="button" class="nh-btn nh-btn-secondary nh-btn-sm" id="btnExportFullBackup" ${snap ? "" : "disabled"}>
                   ${icon("download", "", 13)}
                   <span>${esc(t("settings.backupExportBtn"))}</span>
                 </button>
@@ -3782,6 +3807,7 @@
       if ($("resDiscard")) {
         $("resDiscard").onclick = () => {
           state.resolversDirty = false;
+          state.resolversBase = null;
           state.resolversDraft = null;
           state.resolversFallbackDraft = null;
           state.resolversError = "";
@@ -3809,12 +3835,13 @@
             cleaned.push(item);
           }
           try {
-            await api("PATCH", "/api/v1/config", {
-              expectedVersion: state.snapshot?.configVersion,
+            if (!state.resolversBase) throw new Error(t("settings.draftExpired"));
+            await W.patchDraft("/api/v1/config", state.resolversBase, {
               resolvers: cleaned,
               fallbackToSystem: Boolean(state.resolversFallbackDraft),
-            });
+            }, (snapshot) => snapshot?.configVersion, resolverValues);
             state.resolversDirty = false;
+            state.resolversBase = null;
             state.resolversDraft = null;
             state.resolversFallbackDraft = null;
             state.resolversError = "";
@@ -3963,12 +3990,15 @@
         } catch (e) {
           toast(t("toast.actionFailed", { error: e.message }), true);
           sw.disabled = false;
+          await W.loadWebUIConfig();
+          if (W.renderView && state.activeView === "settings") W.renderView();
         }
       };
     }
 
     // Wire WebUI Server & Auth controls
     const syncWebuiDraft = () => {
+      state.webuiFormBase = wBase;
       state.webuiFormDraft = {
         listen: $("wListen")?.value ?? webuiCfg.listen,
         basePath: $("wBasePath")?.value ?? webuiCfg.basePath ?? "",
@@ -4049,13 +4079,34 @@
           if (tokVal && !payload.clearToken && !unauthLocked) {
             payload.token = tokVal;
           }
-          state.webuiCfg = { ...DEFAULT_WEBUI_CFG, ...(await api("PATCH", "/webui/config", payload)) };
+          // Retain the original base across rerenders. A concurrent CLI/WebUI
+          // edit must not be sent back as an unchanged value from this form.
+          const current = { ...DEFAULT_WEBUI_CFG, ...state.webuiCfg };
+          const conflicts = [];
+          for (const [key, value] of Object.entries(payload)) {
+            if (valuesEqual(wBase[key], value)) delete payload[key];
+            else if (key !== "token" && key !== "clearToken" &&
+                     !valuesEqual(current[key], wBase[key]) && !valuesEqual(current[key], value)) {
+              conflicts.push(key);
+            }
+          }
+          if (conflicts.length) {
+            state.webuiFormBase = { ...wBase };
+            for (const key of conflicts) state.webuiFormBase[key] = current[key];
+            if (W.renderView) W.renderView();
+            throw new Error(t("settings.conflictWarning", { fields: conflicts.join(", ") }));
+          }
+          if (Object.keys(payload).length) {
+            state.webuiCfg = { ...DEFAULT_WEBUI_CFG, ...(await api("PATCH", "/webui/config", payload)) };
+          }
           state.webuiFormDirty = false;
           state.webuiFormDraft = null;
+          state.webuiFormBase = null;
           updateDirtyIndicators();
           toast(t("toast.webuiSaved"));
           if (W.renderView) W.renderView();
         } catch (e) {
+          if (isVersionConflictError(e)) await W.loadWebUIConfig();
           toast(t("toast.actionFailed", { error: e.message }), true);
         }
       };
@@ -4104,6 +4155,22 @@
         if (W.openUpdateModal) W.openUpdateModal(state.updateInfo, "");
       };
     }
+    if ($("btnImportLegacyPresets")) {
+      $("btnImportLegacyPresets").onclick = () => {
+        const presets = W.loadLegacyPresets();
+        const target = W.customPresetsKey();
+        W.openConfirmDialog({
+          title: t("rules.legacyPresets"),
+          description: t("rules.legacyImportConfirm", { presets: presets.length }),
+          onConfirm: () => {
+            if (target !== W.customPresetsKey()) throw new Error(t("settings.draftExpired"));
+            saveCustomPresets(presets);
+            toast(t("toast.presetSaved"));
+            if (W.renderView) W.renderView();
+          },
+        });
+      };
+    }
     if ($("btnImportFullBackup")) {
       $("btnImportFullBackup").onclick = () => {
         const fi = $("backupImportFileInput");
@@ -4115,50 +4182,37 @@
         const file = e?.target?.files?.[0];
         if (!file) return;
         try {
+          if (file.size > W.MAX_BACKUP_BYTES) throw new Error(t("settings.backupImportInvalid"));
+          const snapshot = state.snapshot;
+          const epoch = state.sessionEpoch;
           const text = await file.text();
-          const parsed = JSON.parse(text);
-          if (!parsed || typeof parsed !== "object") {
-            throw new Error(t("settings.backupImportInvalid"));
-          }
-          let restoredPresets = 0;
-          if (Array.isArray(parsed.customPresets)) {
-            const saved = saveCustomPresets(parsed.customPresets);
-            restoredPresets = saved.length;
-          }
-          toast(t("toast.backupImported", { presets: restoredPresets }));
-          if (W.renderView) W.renderView();
+          if (epoch !== state.sessionEpoch || snapshot?.info?.instanceId !== state.snapshot?.info?.instanceId ||
+              W.customPresetsKey(snapshot) !== W.customPresetsKey()) throw new Error(t("settings.draftExpired"));
+          const plan = W.parseConfigBackup(text, snapshot);
+          W.openConfirmDialog({
+            title: t("settings.backupImportBtn"),
+            description: t("settings.backupPreview", plan.summary),
+            confirmLabel: t("common.apply"),
+            danger: true,
+            onConfirm: () => W.restoreConfigBackup(plan, snapshot),
+          });
         } catch (err) {
           toast(t("toast.actionFailed", { error: err.message }), true);
+        } finally {
+          e.target.value = "";
         }
       };
     }
     if ($("btnExportFullBackup")) {
       $("btnExportFullBackup").onclick = () => {
-        const cfgSnap = state.snapshot?.config || {};
-        const backupPayload = {
-          schemaVersion: 1,
-          exportedAt: new Date().toISOString(),
-          nhctlVersion: state.webuiCfg?.version || "",
-          coreVersion: state.snapshot?.info?.version || "",
-          config: redactSecretsDeep(cfgSnap),
-          rules: asArray(state.snapshot?.rules),
-          subscriptions: redactSecretsDeep(asArray(state.snapshot?.subscriptions)),
-          customPresets: loadCustomPresets(),
-          webuiConfig: redactSecretsDeep({
-            listen: state.webuiCfg?.listen || "",
-            basePath: state.webuiCfg?.basePath || "",
-            allowLan: Boolean(state.webuiCfg?.allowLan),
-            trustProxy: Boolean(state.webuiCfg?.trustProxy),
-            requireAuth: Boolean(state.webuiCfg?.requireAuth),
-            tokenConfigured: Boolean(state.webuiCfg?.tokenConfigured),
-            tlsCertFile: state.webuiCfg?.tlsCertFile || "",
-            tlsKeyFile: state.webuiCfg?.tlsKeyFile || "",
-            persistCore: Boolean(state.webuiCfg?.persistCore),
-            autoCheckUpdates: state.webuiCfg?.autoCheckUpdates !== false,
-          }),
-        };
-        downloadFile("networkhelper-backup.json", JSON.stringify(backupPayload, null, 2) + "\n", "application/json;charset=utf-8");
-        toast(t("toast.backupExported"));
+        if (!state.snapshot) return;
+        try {
+          const payload = W.serializeConfigBackup(W.buildConfigBackup(state.snapshot));
+          downloadFile("networkhelper-backup.json", payload, "application/json;charset=utf-8");
+          toast(t("toast.backupExported"));
+        } catch (err) {
+          toast(t("toast.actionFailed", { error: err.message }), true);
+        }
       };
     }
   }

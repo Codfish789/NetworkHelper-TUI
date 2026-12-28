@@ -2,11 +2,15 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/Codfish789/NetworkHelper-TUI/internal/client"
 	"github.com/Codfish789/NetworkHelper-TUI/internal/webui"
 )
 
@@ -64,5 +68,23 @@ func TestCorePersistCLIToggleAndJSONStatus(t *testing.T) {
 	cfg, err = webui.LoadConfig(filepath.Join(dir, "webui.json"))
 	if err != nil || cfg.PersistCore {
 		t.Fatalf("expected webui.json PersistCore=false, got cfg=%+v err=%v", cfg, err)
+	}
+}
+
+func TestCorePersistCLIFailedLaunchDoesNotCommit(t *testing.T) {
+	dir := t.TempDir()
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }))
+	defer mock.Close()
+	prov := client.NewProvider(client.Config{HTTPURL: mock.URL})
+	defer prov.Close()
+	g := globalOpts{dataDir: dir, coreBin: filepath.Join(dir, "missing-core")}
+	for attempt := 1; attempt <= 2; attempt++ {
+		if code := runCorePersistCommand(context.Background(), prov, g, []string{"on"}); code != 1 {
+			t.Fatalf("attempt %d: CLI exit code %d", attempt, code)
+		}
+		cfg, err := webui.LoadConfig(filepath.Join(dir, "webui.json"))
+		if err != nil || cfg.PersistCore {
+			t.Fatalf("attempt %d persisted failed launch, cfg=%+v err=%v", attempt, cfg, err)
+		}
 	}
 }

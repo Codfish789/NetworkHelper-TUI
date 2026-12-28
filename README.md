@@ -106,6 +106,15 @@ On Windows PowerShell, set `NETWORKHELPER_SECRET` via `$env:NETWORKHELPER_SECRET
 | `1` | Operation, API, or connection failure — including a failed `nhctl ip-update run` attempt (non-empty `lastError`), a busy job conflict (`409`), Core connection errors, or diagnostic/health failures. Structured output (such as `--json`) is still emitted to `stdout`, while explanatory error details are written to `stderr`. |
 | `2` | Invalid flags, unexpected arguments, or local configuration/secret input errors. |
 
+### Editing rules and moving settings
+
+- Use `nhctl rules list --json` to read the rules `version`. For example, `nhctl rules patch github --expected-version 42 --tls-check inherit` clears the TLS override if the version is still 42. In the TUI rules menu, enter `tls` and then `1 inherit` for rule 1. Explicit `true` and `false` are also supported.
+- In the WebUI, put each `re:` expression on a separate line. The CLI and TUI accept comma-separated patterns, preserving RE2 repetitions such as `{1,3}`. Escape a literal separator as `\,`.
+- WebUI presets are local to a browser, mount path and Core data directory. Fully selected groups are saved by name, partial selections by rule ID. Names are case-sensitive. Applying a preset replaces the enabled set in one versioned operation. Partial matches require confirmation and zero matches leave all rules unchanged.
+- WebUI and Desktop exchange version 1 JSON backups. Review the counts before restoring. Supported Core settings, user rules and subscriptions are applied in sequence. A supplied preset list replaces local presets. Credentials and local UI preferences stay on the target. If a step fails, earlier successful changes remain.
+- Use a matching Core build for `POST /api/v1/rules/restore`. All custom rules in a backup are saved as one versioned batch. A conflict stops the restore. Earlier settings changes remain in effect. The backup file limit is 5 MiB.
+- Restoring mappings removes managed hosts entries and dynamic mappings. The proxy, DNS and scheduler have separate controls. Exiting a non-persistent session stops only the local Core it started. With unchanged credentials, mount and TLS mode, an in-process WebUI restart preserves browser sessions.
+
 ### Built-in WebUI
 
 Start the embedded WebUI on default loopback (`127.0.0.1:35567`, authenticated with an auto-generated ephemeral Bearer session token):

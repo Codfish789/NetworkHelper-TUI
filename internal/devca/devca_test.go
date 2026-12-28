@@ -183,14 +183,14 @@ func TestManagerStatusApplyRemoveAndCustomPreservation(t *testing.T) {
 				return "git version 2.46.0\n", "", 0, nil
 			}
 			if len(args) >= 3 && args[0] == "config" && args[1] == "--global" {
-				if args[2] == "--get" && len(args) == 4 {
-					v, ok := gitCfg[args[3]]
+				if args[2] == "--get-all" && len(args) == 6 {
+					v, ok := gitCfg[args[5]]
 					if !ok {
 						return "", "", 1, fakeGitExitErr{}
 					}
-					return v + "\n", "", 0, nil
+					return v + "\x00", "", 0, nil
 				}
-				if args[2] == "--unset-all" && len(args) == 4 {
+				if args[2] == "--unset" && len(args) == 4 {
 					delete(gitCfg, args[3])
 					return "", "", 0, nil
 				}

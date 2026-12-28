@@ -189,7 +189,7 @@ func (a *App) runProbeOrPreview(ctx context.Context, withPreview bool) {
 		if err != nil {
 			a.printOpFailed(err)
 		} else {
-			a.printApplyOutcome(out, i18n.T(a.lang, "preview_committed", out.EntryCount, sanitizeTerminalText(out.Flush.Status), out.Flush.Successes, out.Flush.Attempts))
+			a.printApplyOutcome(out, i18n.T(a.lang, "preview_committed", out.EntryCount, out.DynamicEntryCount, sanitizeTerminalText(out.Flush.Status), out.Flush.Successes, out.Flush.Attempts))
 		}
 	} else {
 		fmt.Fprintln(a.out, i18n.T(a.lang, "canceled"))

@@ -335,12 +335,12 @@ func TestPhase4CLICAFirefoxBundleGitAndCompletions(t *testing.T) {
 		}
 		if len(args) >= 4 && args[0] == "config" && args[1] == "--global" {
 			switch args[2] {
-			case "--get":
-				if v, ok := gitCfg[args[3]]; ok {
-					return v + "\n", "", 0, nil
+			case "--get-all":
+				if v, ok := gitCfg[args[5]]; ok {
+					return v + "\x00", "", 0, nil
 				}
 				return "", "", 1, errors.New("exit status 1")
-			case "--unset-all":
+			case "--unset":
 				delete(gitCfg, args[3])
 				return "", "", 0, nil
 			default:

@@ -34,33 +34,16 @@ func isValidProxySNIMode(mode string) bool {
 	}
 }
 
-func initCoreSession(
-	ctx context.Context,
-	prov *client.Provider,
-	g globalOpts,
-	isRemote bool,
-	persistCore bool,
-) (
-	*coremgr.SessionController,
-	coremgr.SessionHooks,
-	func(context.Context, bool) error,
-	func(context.Context) *webui.CorePersistStatus,
-) {
-	launchOpts := coremgr.LaunchOptions{
-		CoreBinary: g.coreBin,
-		DataDir:    g.dataDir,
-		ControlIPC: g.coreIPC,
-	}
-	sess := coremgr.NewSessionController(launchOpts, isRemote, persistCore)
-	hooks := coremgr.SessionHooks{
-		ProbeMode: func(pctx context.Context) (string, int, bool) {
+func coreSessionHooks(prov *client.Provider) coremgr.SessionHooks {
+	return coremgr.SessionHooks{
+		ProbeIdentity: func(pctx context.Context) (coremgr.CoreIdentity, bool) {
 			cctx, cancel := context.WithTimeout(pctx, 1500*time.Millisecond)
 			defer cancel()
 			snap, err := prov.Current().Snapshot(cctx)
 			if err != nil {
-				return "", 0, false
+				return coremgr.CoreIdentity{}, false
 			}
-			return snap.Info.Mode, snap.Info.PID, true
+			return coremgr.CoreIdentity{Mode: snap.Info.Mode, PID: snap.Info.PID, InstanceID: snap.Info.InstanceID}, true
 		},
 		SchedulerRunning: func(pctx context.Context) bool {
 			cctx, cancel := context.WithTimeout(pctx, 1500*time.Millisecond)
@@ -81,11 +64,32 @@ func initCoreSession(
 			prov.Refresh()
 		},
 	}
+}
+
+func initCoreSession(
+	ctx context.Context,
+	prov *client.Provider,
+	g globalOpts,
+	isRemote bool,
+	persistCore bool,
+) (
+	*coremgr.SessionController,
+	coremgr.SessionHooks,
+	webui.PersistenceCommit,
+	func(context.Context) *webui.CorePersistStatus,
+) {
+	launchOpts := coremgr.LaunchOptions{
+		CoreBinary: g.coreBin,
+		DataDir:    g.dataDir,
+		ControlIPC: g.coreIPC,
+	}
+	sess := coremgr.NewSessionController(launchOpts, isRemote, persistCore)
+	hooks := coreSessionHooks(prov)
 	// Best-effort auto-start local Core when not already running (ignores missing binary on remote-only hosts).
 	_, _, _ = sess.EnsureStarted(ctx, hooks)
 
-	onPersistChange := func(pctx context.Context, enabled bool) error {
-		return sess.SetPersist(pctx, enabled, hooks)
+	onPersistChange := func(pctx context.Context, enabled bool, commit func() error) error {
+		return sess.SetPersistWithCommit(pctx, enabled, hooks, commit)
 	}
 	persistStatusFn := func(pctx context.Context) *webui.CorePersistStatus {
 		st := sess.Status(pctx, hooks)
@@ -107,7 +111,7 @@ func runWebUICommand(
 	g globalOpts,
 	persistedCfg, effectiveCfg webui.Config,
 	webCfgPath string,
-	onPersistChange func(context.Context, bool) error,
+	onPersistChange webui.PersistenceCommit,
 	persistStatusFn func(context.Context) *webui.CorePersistStatus,
 	subArgs []string,
 ) int {
@@ -134,7 +138,7 @@ func runWebUICommand(
 		PersistedConfig:     &persistedCfg,
 		ClientProvider:      prov.Current,
 		OnCoreUnauthorized:  func() { prov.Refresh() },
-		OnPersistCoreChange: onPersistChange,
+		OnPersistCoreCommit: onPersistChange,
 		CorePersistStatusFn: persistStatusFn,
 		OnRestart: func(context.Context) error {
 			select {
@@ -383,11 +387,12 @@ func runWebUIConfigCommand(g globalOpts, args []string) int {
 			fmt.Fprintf(os.Stderr, "webui config set error: %s\n", termutil.Sanitize(err.Error()))
 			return 2
 		}
-		if err := webui.SaveConfig(cfgPath, next); err != nil {
+		saved, err := webui.SaveConfigChanges(cfgPath, cfg, next)
+		if err != nil {
 			fmt.Fprintf(os.Stderr, "webui config save error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
 		}
-		printWebUICfg(next)
+		printWebUICfg(saved)
 		return 0
 
 	default:
@@ -1529,13 +1534,13 @@ func runSpeedTestCommand(ctx context.Context, cli *client.Client, args []string,
 		}
 		raw, _ := json.Marshal(final.Report)
 		var results []client.RuleProbeResult
-		var appliedEntries int
+		var appliedEntries, appliedDynamic int
 		applied := false
 		if json.Unmarshal(raw, &results) != nil {
 			var outcome client.ApplyOutcome
 			if json.Unmarshal(raw, &outcome) == nil && (len(outcome.Results) > 0 || outcome.Action != "") {
 				results = outcome.Results
-				appliedEntries = outcome.EntryCount
+				appliedEntries, appliedDynamic = outcome.EntryCount, outcome.DynamicEntryCount
 				applied = outcome.HostsCommitted
 			}
 		}
@@ -1565,7 +1570,7 @@ func runSpeedTestCommand(ctx context.Context, cli *client.Client, args []string,
 			avgKBps = sumKBps / float64(tested)
 		}
 		if applied {
-			fmt.Printf("Speed Test Summary: tested=%d avg=%.1f KB/s max=%.1f KB/s (applied=%d entries)\n", tested, avgKBps, maxKBps, appliedEntries)
+			fmt.Printf("Speed Test Summary: tested=%d avg=%.1f KB/s max=%.1f KB/s (applied=%d entries, dynamic=%d)\n", tested, avgKBps, maxKBps, appliedEntries, appliedDynamic)
 		} else {
 			fmt.Printf("Speed Test Summary: tested=%d avg=%.1f KB/s max=%.1f KB/s\n", tested, avgKBps, maxKBps)
 		}
@@ -1952,7 +1957,7 @@ func runCACommand(ctx context.Context, cli *client.Client, args []string, asJSON
 				fmt.Fprintf(os.Stderr, "unexpected ca git remove arguments: %v\n", subRest)
 				return 2
 			}
-			res, err := mgr.Remove(ctx)
+			res, err := devca.RemoveGit(ctx, mgr)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "ca git remove error: %s\n", termutil.Sanitize(err.Error()))
 				return 1
@@ -2364,7 +2369,8 @@ func runWebUIServiceCommand(ctx context.Context, g globalOpts, seen map[string]b
 	}
 }
 
-func runCoreCommand(ctx context.Context, cli *client.Client, g globalOpts, subArgs []string) int {
+func runCoreCommand(ctx context.Context, prov *client.Provider, g globalOpts, subArgs []string) int {
+	cli := prov.Current()
 	action := "status"
 	var rest []string
 	if len(subArgs) > 0 {
@@ -2375,7 +2381,7 @@ func runCoreCommand(ctx context.Context, cli *client.Client, g globalOpts, subAr
 		return runCoreUpdateCommand(ctx, cli, g, rest)
 	}
 	if action == "persist" {
-		return runCorePersistCommand(ctx, cli, g, rest)
+		return runCorePersistCommand(ctx, prov, g, rest)
 	}
 	if len(rest) > 0 {
 		fmt.Fprintf(os.Stderr, "unexpected core arguments: %v\n", rest)
@@ -2503,7 +2509,7 @@ func runCoreCommand(ctx context.Context, cli *client.Client, g globalOpts, subAr
 	return 0
 }
 
-func runCorePersistCommand(ctx context.Context, cli *client.Client, g globalOpts, rest []string) int {
+func runCorePersistCommand(ctx context.Context, prov *client.Provider, g globalOpts, rest []string) int {
 	if len(rest) > 1 {
 		fmt.Fprintf(os.Stderr, "usage: nhctl core persist [status|on|off]\n")
 		return 2
@@ -2529,28 +2535,41 @@ func runCorePersistCommand(ctx context.Context, cli *client.Client, g globalOpts
 			fmt.Fprintf(os.Stderr, "%v (use status|on|off)\n", perr)
 			return 2
 		}
-		cfg.PersistCore = desired
-		if cfgPath != "" {
-			if serr := webui.SaveConfig(cfgPath, cfg); serr != nil {
-				fmt.Fprintf(os.Stderr, "core persist save error: %s\n", termutil.Sanitize(serr.Error()))
-				return 1
+		// A CLI invocation owns only the process it started. Keep the durable
+		// write in the same transition so a failed save restores the prior state.
+		next := cfg
+		next.PersistCore = desired
+		commit := func() error {
+			if cfgPath == "" {
+				return nil
 			}
+			saved, err := webui.SaveCorePersistence(cfgPath, cfg, desired)
+			if err == nil {
+				next = saved
+			}
+			return err
 		}
 		if desired && strings.TrimSpace(g.coreURL) == "" {
-			if _, ierr := cli.Snapshot(ctx); ierr != nil {
-				if pid, serr := coremgr.StartDetached(coremgr.LaunchOptions{
-					CoreBinary: g.coreBin,
-					DataDir:    g.dataDir,
-					ControlIPC: g.coreIPC,
-				}); serr == nil {
-					startedPID = pid
-				}
+			sess := coremgr.NewSessionController(coremgr.LaunchOptions{
+				CoreBinary: g.coreBin, DataDir: g.dataDir, ControlIPC: g.coreIPC,
+			}, false, cfg.PersistCore)
+			hooks := coreSessionHooks(prov)
+			if err := sess.SetPersistWithCommit(ctx, true, hooks, commit); err != nil {
+				fmt.Fprintf(os.Stderr, "core persist error: %s\n", termutil.Sanitize(err.Error()))
+				return 1
 			}
+			if current, alive := hooks.ProbeIdentity(ctx); alive && sess.Status(ctx, hooks).EffectiveMode == "detached" {
+				startedPID = current.PID
+			}
+		} else if err := commit(); err != nil {
+			fmt.Fprintf(os.Stderr, "core persist save error: %s\n", termutil.Sanitize(err.Error()))
+			return 1
 		}
+		cfg = next
 	}
 
 	svc := coremgr.StatusService(ctx)
-	snap, ierr := cli.Snapshot(ctx)
+	snap, ierr := prov.Current().Snapshot(ctx)
 	running := ierr == nil
 	effectiveMode := "stopped"
 	active := false
@@ -2561,11 +2580,11 @@ func runCorePersistCommand(ctx context.Context, cli *client.Client, g globalOpts
 		effectiveMode = "service"
 		active = true
 	} else if running {
-		if cfg.PersistCore {
+		if startedPID != 0 && startedPID == snap.Info.PID {
 			effectiveMode = "detached"
 			active = true
 		} else {
-			effectiveMode = "session"
+			effectiveMode = "attached"
 		}
 	}
 

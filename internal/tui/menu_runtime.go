@@ -159,6 +159,9 @@ func (a *App) menuScheduler(ctx context.Context) {
 				var outcome client.ApplyOutcome
 				if json.Unmarshal(raw, &outcome) == nil {
 					results = outcome.Results
+					if outcome.HostsCommitted || outcome.Action != "" {
+						a.printApplyOutcome(outcome, i18n.T(a.lang, "mapping_counts", outcome.EntryCount, outcome.DynamicEntryCount))
+					}
 				}
 			}
 			var sumKBps, maxKBps float64
@@ -347,6 +350,10 @@ func (a *App) persistModeLabel(effectiveMode string) string {
 		return i18n.T(a.lang, "core_persist_mode_service")
 	case "detached":
 		return i18n.T(a.lang, "core_persist_mode_detached")
+	case "attached":
+		return i18n.T(a.lang, "core_persist_mode_attached")
+	case "pending":
+		return i18n.T(a.lang, "core_persist_mode_pending")
 	case "remote":
 		return i18n.T(a.lang, "core_persist_mode_remote")
 	case "stopped":
@@ -359,14 +366,13 @@ func (a *App) persistModeLabel(effectiveMode string) string {
 func (a *App) formatCorePersistSummary(snap client.Snapshot, coreOnline bool) (bool, string) {
 	if a.corePersistStatusFn != nil {
 		if st := a.corePersistStatusFn(context.Background()); st != nil {
-			a.persistCore = st.Enabled
 			return st.Enabled || st.EffectiveMode == "service", a.persistModeLabel(st.EffectiveMode)
 		}
 	}
 	if coreOnline && strings.EqualFold(strings.TrimSpace(snap.Info.Mode), "service") {
 		return true, a.persistModeLabel("service")
 	}
-	if a.persistCore {
+	if a.web.Config().PersistCore {
 		if coreOnline {
 			return true, a.persistModeLabel("detached")
 		}
@@ -380,12 +386,11 @@ func (a *App) formatCorePersistSummary(snap client.Snapshot, coreOnline bool) (b
 
 func (a *App) menuCoreAndService(ctx context.Context) {
 	svc := coremgr.StatusService(ctx)
-	persistOn := a.persistCore
+	persistOn := a.web.Config().PersistCore
 	modeKey := "session"
 	if a.corePersistStatusFn != nil {
 		if st := a.corePersistStatusFn(ctx); st != nil {
 			persistOn = st.Enabled
-			a.persistCore = st.Enabled
 			modeKey = st.EffectiveMode
 		}
 	} else if svc.Running {
@@ -444,25 +449,9 @@ func (a *App) menuCoreAndService(ctx context.Context) {
 		}
 	case "5":
 		next := !persistOn
-		if a.webCfgPath != "" {
-			cfg, err := webui.LoadConfig(a.webCfgPath)
-			if err != nil {
-				a.printOpFailed(err)
-				return
-			}
-			cfg.PersistCore = next
-			if err := webui.SaveConfig(a.webCfgPath, cfg); err != nil {
-				a.printOpFailed(err)
-				return
-			}
-		}
-		a.persistCore = next
-		a.web.SyncPersistCore(next)
-		if a.onPersistCoreChange != nil {
-			if err := a.onPersistCoreChange(ctx, next); err != nil {
-				a.printOpFailed(err)
-				return
-			}
+		if err := a.web.SetCorePersistence(ctx, next); err != nil {
+			a.printOpFailed(err)
+			return
 		}
 		if next {
 			fmt.Fprintln(a.out, i18n.T(a.lang, "core_persist_enabled"))
@@ -691,7 +680,7 @@ func (a *App) menuGitCATrust(ctx context.Context) {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "gitca_applied", sanitizeTerminalText(res.Mode), sanitizeTerminalText(res.Message)))
 			}
 		case "3":
-			res, err := mgr.Remove(ctx)
+			res, err := devca.RemoveGit(ctx, mgr)
 			if err != nil {
 				a.printOpFailed(err)
 			} else {
@@ -1451,7 +1440,7 @@ func (a *App) configureWebUI(ctx context.Context, cur webui.Config, running bool
 	} else if keyStr != "" {
 		next.TLSKeyFile = keyStr
 	}
-	if err := a.web.ApplyConfig(next); err != nil {
+	if err := a.web.ApplyConfigChanges(cur, next); err != nil {
 		a.printOpFailed(err)
 		return
 	}

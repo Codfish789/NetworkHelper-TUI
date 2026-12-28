@@ -291,13 +291,18 @@
         state.hostsRawDraft = null;
       }
       state.hostsRawFeedback = null;
+    } else if (page === "proxy") {
+      state.proxyNetDraft = null;
+      state.proxyNetError = "";
     } else if (page === "settings") {
       ["scheduler", "speedTestSchedule", "ipAutoUpdate", "probeTuning", "alerts", "advanced"].forEach((k) => {
         delete state.formDrafts[k];
       });
       state.webuiFormDirty = false;
       state.webuiFormDraft = null;
+      state.webuiFormBase = null;
       state.resolversDirty = false;
+      state.resolversBase = null;
       state.resolversDraft = null;
       state.resolversFallbackDraft = null;
       state.resolversError = "";

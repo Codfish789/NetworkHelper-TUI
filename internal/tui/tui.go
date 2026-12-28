@@ -42,8 +42,6 @@ type App struct {
 	coreIPCExplicit     bool
 	dataDir             string
 	dataDirExplicit     bool
-	persistCore         bool
-	onPersistCoreChange func(ctx context.Context, enabled bool) error
 	corePersistStatusFn func(ctx context.Context) *webui.CorePersistStatus
 
 	linesOnce sync.Once
@@ -65,6 +63,7 @@ type Options struct {
 	DataDir              string
 	DataDirExplicit      bool
 	PersistCore          bool
+	OnPersistCoreCommit  webui.PersistenceCommit
 	OnPersistCoreChange  func(ctx context.Context, enabled bool) error
 	CorePersistStatusFn  func(ctx context.Context) *webui.CorePersistStatus
 	WebUIListen          string
@@ -125,36 +124,29 @@ func New(opts Options) *App {
 		coreIPCExplicit:     opts.CoreIPCExplicit,
 		dataDir:             opts.DataDir,
 		dataDirExplicit:     opts.DataDirExplicit,
-		persistCore:         persistCore,
-		onPersistCoreChange: opts.OnPersistCoreChange,
 		corePersistStatusFn: opts.CorePersistStatusFn,
 	}
 	app.web = webui.NewServer(webui.Options{
-		Listen:             webCfg.Listen,
-		BasePath:           webCfg.BasePath,
-		AllowLAN:           webCfg.AllowLAN,
-		TrustProxy:         webCfg.TrustProxy,
-		RequireAuth:        webCfg.RequireAuth,
-		Token:              webCfg.Token,
-		TLSCertFile:        webCfg.TLSCertFile,
-		TLSKeyFile:         webCfg.TLSKeyFile,
-		PersistCore:        persistCore,
-		AutoCheckUpdates:   webCfg.AutoCheckUpdates,
-		CoreBinary:         opts.CoreBinary,
-		DataDir:            opts.DataDir,
-		CoreIPC:            opts.CoreIPC,
-		ConfigPath:         webCfgPath,
-		PersistedConfig:    opts.WebUIPersistedConfig,
-		Client:             opts.Client,
-		ClientProvider:     app.currentClient,
-		OnCoreUnauthorized: app.refreshClient,
-		OnPersistCoreChange: func(ctx context.Context, enabled bool) error {
-			app.persistCore = enabled
-			if app.onPersistCoreChange != nil {
-				return app.onPersistCoreChange(ctx, enabled)
-			}
-			return nil
-		},
+		Listen:              webCfg.Listen,
+		BasePath:            webCfg.BasePath,
+		AllowLAN:            webCfg.AllowLAN,
+		TrustProxy:          webCfg.TrustProxy,
+		RequireAuth:         webCfg.RequireAuth,
+		Token:               webCfg.Token,
+		TLSCertFile:         webCfg.TLSCertFile,
+		TLSKeyFile:          webCfg.TLSKeyFile,
+		PersistCore:         persistCore,
+		AutoCheckUpdates:    webCfg.AutoCheckUpdates,
+		CoreBinary:          opts.CoreBinary,
+		DataDir:             opts.DataDir,
+		CoreIPC:             opts.CoreIPC,
+		ConfigPath:          webCfgPath,
+		PersistedConfig:     opts.WebUIPersistedConfig,
+		Client:              opts.Client,
+		ClientProvider:      app.currentClient,
+		OnCoreUnauthorized:  app.refreshClient,
+		OnPersistCoreCommit: opts.OnPersistCoreCommit,
+		OnPersistCoreChange: opts.OnPersistCoreChange,
 		CorePersistStatusFn: opts.CorePersistStatusFn,
 	})
 	return app
@@ -408,8 +400,8 @@ func (a *App) renderDashboard(snap client.Snapshot, err error) {
 			sanitizeTerminalText(snap.Info.Version), sanitizeTerminalText(snap.Info.OS), sanitizeTerminalText(snap.Info.Arch), sanitizeTerminalText(snap.Info.Mode))
 		fmt.Fprintf(a.out, "  %-16s: Hosts Optimize [%s] · SNI Guard [%s] (%s)\n", i18n.T(a.lang, "modes_status"),
 			onOff(snap.Modes.HostsOptimize), onOff(snap.Modes.SNIGuard), sanitizeTerminalText(snap.Modes.EffectiveMode))
-		fmt.Fprintf(a.out, "  %-16s: %s [%d entries · %s · mode=%s]\n", i18n.T(a.lang, "hosts_status"),
-			sanitizeTerminalText(snap.Hosts.Path), snap.Hosts.EntryCount, hostsPerm, sanitizeTerminalText(snap.Hosts.Mode))
+		fmt.Fprintf(a.out, "  %-16s: %s [%d entries · %d dynamic · %s · mode=%s]\n", i18n.T(a.lang, "hosts_status"),
+			sanitizeTerminalText(snap.Hosts.Path), snap.Hosts.EntryCount, snap.Hosts.DynamicEntryCount, hostsPerm, sanitizeTerminalText(snap.Hosts.Mode))
 		fmt.Fprintf(a.out, "  %-16s: %d / %d (%d groups · %d subscriptions)\n", i18n.T(a.lang, "rules_status"), enabled, len(snap.Rules), len(snap.Groups), len(snap.Subscriptions))
 		fmt.Fprintf(a.out, "  %-16s: %s\n", i18n.T(a.lang, "proxy_status"), proxyState)
 		if snap.DNSServer.Enabled || snap.DNSServer.Running || snap.DNSServer.Listen != "" || snap.DNSServer.SystemDNSActive {

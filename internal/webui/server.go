@@ -95,11 +95,15 @@ type updateApplyResponse struct {
 type CorePersistStatus struct {
 	Enabled          bool   `json:"enabled"`
 	Active           bool   `json:"active"`
-	EffectiveMode    string `json:"effectiveMode"` // "service" | "detached" | "session" | "remote" | "stopped"
+	EffectiveMode    string `json:"effectiveMode"` // "service" | "detached" | "session" | "attached" | "remote" | "stopped" | "pending"
 	ServiceInstalled bool   `json:"serviceInstalled"`
 	ServiceRunning   bool   `json:"serviceRunning"`
 	ManagedPID       int    `json:"managedPid,omitempty"`
 }
+
+// PersistenceCommit joins a live Core transition to the durable write. The
+// controller owns recovery if writing fails after the process has changed.
+type PersistenceCommit func(ctx context.Context, enabled bool, commit func() error) error
 
 // Options configures the built-in WebUI server.
 // DefaultConfig() uses Listen 127.0.0.1:35567, AllowLAN false, TrustProxy false, and RequireAuth true.
@@ -122,7 +126,8 @@ type Options struct {
 	Client              *client.Client
 	ClientProvider      func() *client.Client
 	OnCoreUnauthorized  func()
-	OnPersistCoreChange func(ctx context.Context, enabled bool) error
+	OnPersistCoreCommit PersistenceCommit
+	OnPersistCoreChange func(ctx context.Context, enabled bool) error // legacy callback for embedders
 	CorePersistStatusFn func(ctx context.Context) *CorePersistStatus
 	OnRestart           func(ctx context.Context) error
 }
@@ -187,6 +192,7 @@ type Server struct {
 	cli                   *client.Client
 	cliProvider           func() *client.Client
 	onCoreUnauth          func()
+	onPersistCoreCommit   PersistenceCommit
 	onPersistCoreChange   func(ctx context.Context, enabled bool) error
 	corePersistStatusFn   func(ctx context.Context) *CorePersistStatus
 	coreBin               string
@@ -272,6 +278,7 @@ func NewServer(opts Options) *Server {
 		cli:                   opts.Client,
 		cliProvider:           opts.ClientProvider,
 		onCoreUnauth:          opts.OnCoreUnauthorized,
+		onPersistCoreCommit:   opts.OnPersistCoreCommit,
 		onPersistCoreChange:   opts.OnPersistCoreChange,
 		corePersistStatusFn:   opts.CorePersistStatusFn,
 		restartFn:             opts.OnRestart,
@@ -311,37 +318,27 @@ func (s *Server) clearUpdateCache() {
 func (s *Server) Config() Config {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.savedCfg
+	return NormalizeConfig(s.savedCfg)
 }
 
-// ApplyConfig updates the saved WebUI configuration (and persists it if ConfigPath is set).
-// Changes take effect on the next Start() call.
+// ApplyConfig updates the saved listener configuration. Changes take effect
+// on the next Start call. Long-lived forms should retain their original base.
 func (s *Server) ApplyConfig(cfg Config) error {
-	cfg = NormalizeConfig(cfg)
-	if err := ValidateConfig(cfg); err != nil {
-		return err
-	}
+	return s.ApplyConfigChanges(s.Config(), cfg)
+}
+
+// ApplyConfigChanges merges listener edits without reverting changes from a
+// concurrent WebUI request or a separate nhctl process.
+func (s *Server) ApplyConfigChanges(base, edit Config) error {
+	base, edit = NormalizeConfig(base), NormalizeConfig(edit)
+	edit.PersistCore = base.PersistCore
 	s.cfgMu.Lock()
 	defer s.cfgMu.Unlock()
-
-	s.mu.Lock()
-	configPath := s.configPath
-	s.mu.Unlock()
-
-	if configPath != "" {
-		if err := SaveConfig(configPath, cfg); err != nil {
-			return err
-		}
+	next, err := mergeConfig(base, edit, s.Config())
+	if err != nil {
+		return err
 	}
-	s.mu.Lock()
-	tokenChanged := subtle.ConstantTimeCompare([]byte(s.savedCfg.Token), []byte(cfg.Token)) != 1 || s.savedCfg.RequireAuth != cfg.RequireAuth
-	s.savedCfg = cfg
-	s.overrideCfg = nil
-	s.mu.Unlock()
-	if tokenChanged {
-		s.clearSessions()
-	}
-	return nil
+	return s.commitConfig(context.Background(), next, false, true)
 }
 
 // SessionToken returns the active authentication token (empty when auth is disabled).
@@ -437,6 +434,10 @@ func (s *Server) acquireSSESlotForKey(key string) (func(), bool) {
 
 // Start binds the WebUI listener and begins serving in the background.
 func (s *Server) Start() (string, error) {
+	return s.start(Config{}, "")
+}
+
+func (s *Server) start(previous Config, previousToken string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.running {
@@ -478,6 +479,9 @@ func (s *Server) Start() (string, error) {
 	if cfg.RequireAuth {
 		if cfg.Token != "" {
 			token = cfg.Token
+		} else if previous.RequireAuth && previous.Token == "" && previousToken != "" {
+			token = previousToken
+			ephemeralToken = true
 		} else {
 			var rnd [24]byte
 			if _, err := rand.Read(rnd[:]); err != nil {
@@ -547,7 +551,12 @@ func (s *Server) Start() (string, error) {
 	}
 
 	s.authLimiter.reset()
-	s.clearSessions()
+	// Config edits are staged. Invalidate sessions only when a new listener
+	// actually takes over with a different credential, path, or TLS policy.
+	if previousToken == "" || !cfg.RequireAuth || subtle.ConstantTimeCompare([]byte(previousToken), []byte(token)) != 1 ||
+		previous.BasePath != cfg.BasePath || (previous.TLSCertFile != "") != (cfg.TLSCertFile != "") {
+		s.clearSessions()
+	}
 
 	doneCh := make(chan struct{})
 	s.ln = ln
@@ -584,6 +593,10 @@ func (s *Server) Start() (string, error) {
 
 // Stop gracefully shuts down the embedded WebUI server, canceling long-lived SSE streams immediately.
 func (s *Server) Stop() error {
+	return s.stop(false)
+}
+
+func (s *Server) stop(restarting bool) error {
 	s.mu.Lock()
 	if !s.running {
 		s.mu.Unlock()
@@ -603,7 +616,9 @@ func (s *Server) Stop() error {
 	s.ticketMu.Lock()
 	clear(s.tickets)
 	s.ticketMu.Unlock()
-	s.clearSessions()
+	if !restarting {
+		s.clearSessions()
+	}
 	s.authLimiter.reset()
 	s.clearUpdateCache()
 
@@ -648,44 +663,103 @@ func (s *Server) Running() (bool, string) {
 // the previous session token is preserved so existing authenticated browser tabs do not lose access.
 func (s *Server) Restart() (string, error) {
 	s.mu.Lock()
-	prevToken := s.sessionToken
-	preserveEphemeral := s.running && s.activeCfg.RequireAuth && s.activeCfg.Token == "" &&
-		s.savedCfg.RequireAuth && s.savedCfg.Token == "" && s.overrideCfg == nil && prevToken != ""
+	previous, token := s.activeCfg, s.sessionToken
 	s.mu.Unlock()
-
-	_ = s.Stop()
-
-	if preserveEphemeral {
-		s.mu.Lock()
-		saved := s.savedCfg
-		cp := saved
-		cp.Token = prevToken
-		s.overrideCfg = &cp
-		s.mu.Unlock()
-		u, err := s.Start()
-		s.mu.Lock()
-		if err == nil {
-			// Restore savedCfg clean state (empty static Token) while keeping activeCfg aligned.
-			s.overrideCfg = nil
-			s.activeCfg.Token = ""
-		} else {
-			s.overrideCfg = nil
-		}
-		s.mu.Unlock()
-		return u, err
+	if err := s.stop(true); err != nil {
+		s.clearSessions()
+		return "", err
 	}
-	return s.Start()
+	u, err := s.start(previous, token)
+	if err != nil {
+		s.clearSessions()
+	}
+	return u, err
 }
 
-// SyncPersistCore updates the in-memory saved PersistCore flag when changed externally (e.g. via TUI menu).
-func (s *Server) SyncPersistCore(enabled bool) {
-	if s == nil {
-		return
+// SetCorePersistence and PATCH /webui/config share a single serialized commit.
+func (s *Server) SetCorePersistence(ctx context.Context, enabled bool) error {
+	s.cfgMu.Lock()
+	defer s.cfgMu.Unlock()
+	next := s.Config()
+	next.PersistCore = enabled
+	return s.commitConfig(ctx, next, true, false)
+}
+
+var errPersistenceTransition = errors.New("Core persistence transition failed")
+
+// commitConfig runs with cfgMu held. An explicit persistence request always
+// reconciles the live state, including retries with the same saved value.
+func (s *Server) commitConfig(ctx context.Context, next Config, reconcile, resetOverrides bool) error {
+	s.mu.Lock()
+	prev, path, change, transaction := s.savedCfg, s.configPath, s.onPersistCoreChange, s.onPersistCoreCommit
+	s.mu.Unlock()
+	if path != "" && reconcile {
+		// Reject a known invalid destination before attempting a process change.
+		if _, err := LoadConfig(path); err != nil {
+			return err
+		}
+	}
+	var saveErr error
+	defer func() {
+		// Make the next GET or TUI prompt reflect the competing disk revision.
+		// Re-reading here keeps controller commit callbacks free of server locks.
+		if errors.Is(saveErr, errConfigConflict) {
+			if current, err := LoadConfig(path); err == nil {
+				s.mu.Lock()
+				s.savedCfg = current
+				s.mu.Unlock()
+			}
+		}
+	}()
+	commit := func() error {
+		if path == "" {
+			return nil
+		}
+		var saved Config
+		saved, saveErr = saveConfigChanges(path, prev, next, reconcile)
+		if saveErr == nil {
+			next = saved
+		}
+		return saveErr
+	}
+	if reconcile && transaction != nil {
+		if err := transaction(ctx, next.PersistCore, commit); err != nil {
+			if saveErr != nil && errors.Is(err, saveErr) {
+				return err
+			}
+			return fmt.Errorf("%w: %w", errPersistenceTransition, err)
+		}
+	} else {
+		if reconcile && change != nil {
+			if err := change(ctx, next.PersistCore); err != nil {
+				return fmt.Errorf("%w: %w", errPersistenceTransition, err)
+			}
+		}
+		if err := commit(); err != nil {
+			if reconcile && change != nil && prev.PersistCore != next.PersistCore {
+				rollbackCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+				defer cancel()
+				if undoErr := change(rollbackCtx, prev.PersistCore); undoErr != nil {
+					return fmt.Errorf("%w: failed to persist WebUI configuration and restore live state: %v", errPersistenceTransition, undoErr)
+				}
+			}
+			return err
+		}
 	}
 	s.mu.Lock()
-	s.savedCfg.PersistCore = enabled
-	s.activeCfg.PersistCore = enabled
-	s.mu.Unlock()
+	defer s.mu.Unlock()
+	s.savedCfg = next
+	if reconcile {
+		s.activeCfg.PersistCore = next.PersistCore
+	}
+	s.activeCfg.AutoCheckUpdates = next.AutoCheckUpdates
+	if resetOverrides {
+		s.overrideCfg = nil
+	} else if s.overrideCfg != nil {
+		s.overrideCfg.PersistCore = next.PersistCore
+		s.overrideCfg.AutoCheckUpdates = next.AutoCheckUpdates
+	}
+	return nil
 }
 
 func (s *Server) publicConfigLocked() PublicConfig {
@@ -1210,7 +1284,22 @@ func (s *Server) buildHandler(activeCfg Config, sessionToken string) (http.Handl
 						return
 					}
 				} else if strings.HasPrefix(r.URL.Path, fwdPrefix+"/") {
-					r = stripBasePathFromRequest(r, fwdPrefix)
+					// Proxies may have stripped the mount already. A remaining internal
+					// route must not lose another segment when the mount is /api or /webui.
+					rest := strings.TrimPrefix(r.URL.Path, fwdPrefix)
+					internal := func(path string) bool {
+						return strings.HasPrefix(path, "/api/v1/") || strings.HasPrefix(path, "/webui/")
+					}
+					// Match the embedded asset itself. An API resource ID can
+					// legitimately end in ".js" or ".css".
+					strip := !internal(r.URL.Path) || internal(rest) || rest == "/"
+					if !strip {
+						file, statErr := fs.Stat(staticSub, strings.TrimPrefix(rest, "/"))
+						strip = statErr == nil && !file.IsDir()
+					}
+					if strip {
+						r = stripBasePathFromRequest(r, fwdPrefix)
+					}
 				}
 			}
 		}
@@ -1418,17 +1507,8 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 				if s.validateSessionCookie(r) {
 					s.authLimiter.recordSuccess(key)
 				} else {
-					if _, cerr := r.Cookie(sessionCookieName); cerr == nil {
-						http.SetCookie(w, &http.Cookie{
-							Name:     sessionCookieName,
-							Value:    "",
-							Path:     sessionCookiePath(effectiveBasePath),
-							MaxAge:   -1,
-							HttpOnly: true,
-							Secure:   isRequestSecure(r, trustProxy),
-							SameSite: http.SameSiteStrictMode,
-						})
-					}
+					// Discovery is read-only. A delayed response deleting an old
+					// cookie could otherwise erase a newer successful login.
 					// Minimal unauthenticated discovery response so SPA knows to prompt for token
 					// without exposing local bind addresses or filesystem TLS paths.
 					writeJSON(w, http.StatusOK, PublicConfig{
@@ -1505,7 +1585,6 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 
 		s.mu.Lock()
 		next := s.savedCfg
-		configPath := s.configPath
 		s.mu.Unlock()
 
 		// When running in unauthenticated loopback mode (e.g. explicit requireAuth=false or temporary
@@ -1581,9 +1660,7 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 		if patch.TLSKeyFile != nil {
 			next.TLSKeyFile = strings.TrimSpace(*patch.TLSKeyFile)
 		}
-		persistChanged := false
 		if patch.PersistCore != nil {
-			persistChanged = *patch.PersistCore != next.PersistCore
 			next.PersistCore = *patch.PersistCore
 		}
 		if patch.AutoCheckUpdates != nil {
@@ -1596,41 +1673,21 @@ func (s *Server) handleWebUIConfig(w http.ResponseWriter, r *http.Request, requi
 			writeJSONError(w, http.StatusBadRequest, "INVALID_CONFIG", err.Error())
 			return
 		}
-		if configPath != "" {
-			if err := SaveConfig(configPath, next); err != nil {
-				writeJSONError(w, http.StatusInternalServerError, "SAVE_FAILED", "failed to persist WebUI configuration")
-				return
-			}
-		}
-
-		s.mu.Lock()
-		s.savedCfg = next
-		s.activeCfg.PersistCore = next.PersistCore
-		if next.AutoCheckUpdates != nil {
-			v := *next.AutoCheckUpdates
-			s.activeCfg.AutoCheckUpdates = &v
-		} else {
-			s.activeCfg.AutoCheckUpdates = nil
-		}
-		if patch.Listen != nil || patch.AllowLAN != nil || patch.TrustProxy != nil || patch.BasePath != nil || patch.RequireAuth != nil || patch.Token != nil || patch.ClearToken || patch.TLSCertFile != nil || patch.TLSKeyFile != nil {
-			s.overrideCfg = nil
-		}
-		if patch.Token != nil || patch.ClearToken {
-			s.clearSessions()
-		}
-		onPersistChange := s.onPersistCoreChange
-		statusFn := s.corePersistStatusFn
-		s.mu.Unlock()
-
-		if persistChanged && onPersistChange != nil {
-			if err := onPersistChange(r.Context(), next.PersistCore); err != nil {
+		changesListener := patch.Listen != nil || patch.AllowLAN != nil || patch.TrustProxy != nil || patch.BasePath != nil ||
+			patch.RequireAuth != nil || patch.Token != nil || patch.ClearToken || patch.TLSCertFile != nil || patch.TLSKeyFile != nil
+		if err := s.commitConfig(r.Context(), next, patch.PersistCore != nil, changesListener); err != nil {
+			if errors.Is(err, errConfigConflict) {
+				writeJSONError(w, http.StatusConflict, "VERSION_CONFLICT", err.Error())
+			} else if errors.Is(err, errPersistenceTransition) {
 				writeJSONError(w, http.StatusInternalServerError, "PERSIST_TRANSITION_FAILED", err.Error())
-				return
+			} else {
+				writeJSONError(w, http.StatusInternalServerError, "SAVE_FAILED", "failed to persist WebUI configuration")
 			}
+			return
 		}
-
 		s.mu.Lock()
 		pub := s.publicConfigLocked()
+		statusFn := s.corePersistStatusFn
 		s.mu.Unlock()
 		if statusFn != nil {
 			pub.CorePersistence = statusFn(r.Context())

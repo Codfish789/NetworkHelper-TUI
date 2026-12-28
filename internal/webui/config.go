@@ -9,8 +9,10 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/Codfish789/NetworkHelper-TUI/internal/safefs"
 )
@@ -220,8 +222,133 @@ func LoadConfig(path string) (Config, error) {
 	return cfg, nil
 }
 
+var errConfigConflict = errors.New("WebUI configuration changed in another session, reload before saving")
+
+// Keep the lock on a stable companion file: the config itself is replaced by
+// rename. Closing the handle releases the lock even if a writer exits early.
+func lockConfig(path string) (*os.File, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("WebUI config path is not configured")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return nil, err
+	}
+	f, err := safefs.OpenAppendRegularNoFollow(path+".lock", 0600)
+	if err != nil {
+		return nil, err
+	}
+	// The append-only Windows handle cannot take an exclusive byte-range lock.
+	if err := f.Close(); err != nil {
+		return nil, err
+	}
+	f, err = safefs.OpenRegularFileNoFollow(path + ".lock")
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		ok, lockErr := tryConfigLock(f)
+		if ok {
+			return f, nil
+		}
+		if lockErr != nil || time.Now().After(deadline) {
+			_ = f.Close()
+			if lockErr != nil {
+				return nil, lockErr
+			}
+			return nil, errors.New("another process is saving the WebUI configuration")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func mergeField[T comparable](base, edit T, current *T) bool {
+	if base == edit || *current == edit {
+		return true
+	}
+	if *current != base {
+		return false
+	}
+	*current = edit
+	return true
+}
+
+func mergeConfig(base, edit, current Config) (Config, error) {
+	if !mergeField(base.Listen, edit.Listen, &current.Listen) ||
+		!mergeField(base.AllowLAN, edit.AllowLAN, &current.AllowLAN) ||
+		!mergeField(base.TrustProxy, edit.TrustProxy, &current.TrustProxy) ||
+		!mergeField(base.BasePath, edit.BasePath, &current.BasePath) ||
+		!mergeField(base.RequireAuth, edit.RequireAuth, &current.RequireAuth) ||
+		!mergeField(base.Token, edit.Token, &current.Token) ||
+		!mergeField(base.TLSCertFile, edit.TLSCertFile, &current.TLSCertFile) ||
+		!mergeField(base.TLSKeyFile, edit.TLSKeyFile, &current.TLSKeyFile) ||
+		!mergeField(base.PersistCore, edit.PersistCore, &current.PersistCore) {
+		return Config{}, errConfigConflict
+	}
+	if base.AutoCheckUpdatesEnabled() != edit.AutoCheckUpdatesEnabled() || (base.AutoCheckUpdates == nil && edit.AutoCheckUpdates != nil && current.AutoCheckUpdates == nil) {
+		current.AutoCheckUpdates = edit.AutoCheckUpdates
+	}
+	current = NormalizeConfig(current)
+	if err := ValidateConfig(current); err != nil {
+		return Config{}, err
+	}
+	return current, nil
+}
+
+// SaveConfigChanges merges only the fields changed since base. Both reads and
+// the atomic replacement share one lock with other CLI/TUI/WebUI writers.
+func SaveConfigChanges(path string, base, edited Config) (Config, error) {
+	return saveConfigChanges(path, base, edited, false)
+}
+
+// SaveCorePersistence explicitly sets the background preference, even on a
+// same-value retry. It preserves all other fields written in another process.
+func SaveCorePersistence(path string, base Config, enabled bool) (Config, error) {
+	edited := base
+	edited.PersistCore = enabled
+	return saveConfigChanges(path, base, edited, true)
+}
+
+func saveConfigChanges(path string, base, edited Config, forcePersist bool) (Config, error) {
+	lock, err := lockConfig(path)
+	if err != nil {
+		return Config{}, err
+	}
+	defer lock.Close()
+	current := base
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		if err != nil {
+			return Config{}, err
+		}
+		current, err = LoadConfig(path)
+		if err != nil {
+			return Config{}, err
+		}
+	}
+	next, err := mergeConfig(base, edited, current)
+	if err != nil {
+		return Config{}, err
+	}
+	if forcePersist {
+		next.PersistCore = edited.PersistCore
+	}
+	if err := saveConfigLocked(path, next); err != nil {
+		return Config{}, err
+	}
+	return next, nil
+}
+
 // SaveConfig validates and atomically persists WebUI configuration with owner-only permissions.
 func SaveConfig(path string, cfg Config) error {
+	lock, err := lockConfig(path)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	return saveConfigLocked(path, cfg)
+}
+
+func saveConfigLocked(path string, cfg Config) error {
 	if strings.TrimSpace(path) == "" {
 		return errors.New("WebUI config path is not configured")
 	}

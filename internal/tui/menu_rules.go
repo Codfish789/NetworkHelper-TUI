@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -53,7 +54,7 @@ func (a *App) menuRules(ctx context.Context) {
 		if idx, err := strconv.Atoi(cmd); err == nil && idx >= 1 && idx <= len(resp.Rules) {
 			r := resp.Rules[idx-1]
 			next := !r.Enabled
-			if _, err := a.currentClient().PatchRule(ctx, r.ID, client.RulePatch{Enabled: &next}); err != nil {
+			if _, err := a.currentClient().PatchRule(ctx, r.ID, client.RulePatch{Enabled: &next, ExpectedVersion: &resp.Version}); err != nil {
 				a.printOpFailed(err)
 			} else {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "rules_toggle_ok", sanitizeTerminalText(r.ID), next))
@@ -104,6 +105,9 @@ func (a *App) menuRules(ctx context.Context) {
 					continue
 				}
 				grpName = resp.Groups[gi-1].Name
+				if grpName == "*" {
+					continue
+				}
 			}
 			res, err := a.currentClient().ToggleGroup(ctx, grpName, en)
 			if err != nil {
@@ -155,7 +159,7 @@ func (a *App) menuRules(ctx context.Context) {
 			if id == "" || domsRaw == "" {
 				continue
 			}
-			doms := splitCSVTrimmed(domsRaw)
+			doms := client.SplitRulePatterns(domsRaw)
 			if len(doms) == 0 {
 				continue
 			}
@@ -253,41 +257,47 @@ func (a *App) menuRules(ctx context.Context) {
 			if !ok {
 				return
 			}
-			patch := client.RulePatch{}
-			if nameIn != "" {
-				v := nameIn
-				patch.Name = &v
-			}
-			if groupIn != "" {
-				v := groupIn
-				patch.Group = &v
-			}
-			if domsIn != "" {
-				d := splitCSVTrimmed(domsIn)
-				if len(d) > 0 {
-					patch.Domains = &d
+			// Blank keeps the current value, "-" explicitly clears optional
+			// fields. Skip unchanged input even when a value was retyped.
+			changedText := func(raw, old string) *string {
+				if raw == "" {
+					return nil
 				}
+				if raw == "-" {
+					raw = ""
+				}
+				if raw == old {
+					return nil
+				}
+				return &raw
 			}
-			if staticIn == "-" {
-				empty := []string{}
-				patch.StaticIPs = &empty
-			} else if staticIn != "" {
-				ips := splitCSVTrimmed(staticIn)
-				patch.StaticIPs = &ips
+			changedList := func(raw string, old []string) *[]string {
+				if raw == "" {
+					return nil
+				}
+				next := []string{}
+				if raw != "-" {
+					next = splitCSVTrimmed(raw)
+				}
+				if slices.Equal(next, old) {
+					return nil
+				}
+				return &next
 			}
-			if noteIn == "-" {
-				empty := ""
-				patch.Note = &empty
-			} else if noteIn != "" {
-				v := noteIn
-				patch.Note = &v
+			patch := client.RulePatch{
+				StaticIPs:      changedList(staticIn, target.StaticIPs),
+				Note:           changedText(noteIn, target.Note),
+				ResolveDomains: changedList(resolveIn, target.ResolveDomains),
+				ProbeURL:       changedText(probeURLIn, target.ProbeURL),
 			}
-			if resolveIn == "-" {
-				empty := []string{}
-				patch.ResolveDomains = &empty
-			} else if resolveIn != "" {
-				rd := splitCSVTrimmed(resolveIn)
-				patch.ResolveDomains = &rd
+			if nameIn != "" && nameIn != target.Name {
+				patch.Name = &nameIn
+			}
+			if groupIn != "" && groupIn != target.Group {
+				patch.Group = &groupIn
+			}
+			if domains := client.SplitRulePatterns(domsIn); len(domains) > 0 && !slices.Equal(domains, target.Domains) {
+				patch.Domains = &domains
 			}
 			if forceCFIn != "" {
 				v, valid := parseBoolInput(forceCFIn)
@@ -295,14 +305,9 @@ func (a *App) menuRules(ctx context.Context) {
 					fmt.Fprintf(a.out, "Invalid boolean for forceCloudflare: %q\n", sanitizeTerminalText(forceCFIn))
 					continue
 				}
-				patch.ForceCloudflare = &v
-			}
-			if probeURLIn == "-" {
-				empty := ""
-				patch.ProbeURL = &empty
-			} else if probeURLIn != "" {
-				v := strings.TrimSpace(probeURLIn)
-				patch.ProbeURL = &v
+				if v != target.ForceCloudflare {
+					patch.ForceCloudflare = &v
+				}
 			}
 			if portIn != "" {
 				p, perr := strconv.Atoi(strings.TrimSpace(portIn))
@@ -310,12 +315,51 @@ func (a *App) menuRules(ctx context.Context) {
 					fmt.Fprintf(a.out, "Invalid port: %q (must be 0-65535)\n", sanitizeTerminalText(portIn))
 					continue
 				}
-				patch.Port = &p
+				if p != target.Port {
+					patch.Port = &p
+				}
 			}
+			if patch == (client.RulePatch{}) {
+				continue
+			}
+			patch.ExpectedVersion = &resp.Version
 			if _, err := a.currentClient().PatchRule(ctx, target.ID, patch); err != nil {
 				a.printOpFailed(err)
 			} else {
 				fmt.Fprintln(a.out, i18n.T(a.lang, "rules_saved", sanitizeTerminalText(target.ID)))
+			}
+		case "tls":
+			line, ok := a.prompt(ctx, i18n.T(a.lang, "rules_tls_prompt"))
+			if !ok {
+				return
+			}
+			parts := strings.Fields(line)
+			if len(parts) != 2 {
+				continue
+			}
+			idx, err := strconv.Atoi(parts[0])
+			if err != nil || idx < 1 || idx > len(resp.Rules) {
+				continue
+			}
+			current := resp.Rules[idx-1].TLSCheck
+			patch := client.RulePatch{ExpectedVersion: &resp.Version}
+			if strings.EqualFold(parts[1], "inherit") {
+				if current == nil {
+					continue
+				}
+				patch.ClearTLSCheck = true
+			} else {
+				check, valid := parseBoolInput(parts[1])
+				if !valid || (current != nil && check == *current) {
+					continue
+				}
+				patch.TLSCheck = &check
+			}
+			id := resp.Rules[idx-1].ID
+			if _, err := a.currentClient().PatchRule(ctx, id, patch); err != nil {
+				a.printOpFailed(err)
+			} else {
+				fmt.Fprintln(a.out, i18n.T(a.lang, "rules_saved", sanitizeTerminalText(id)))
 			}
 		case "r", "reset":
 			pick, ok := a.prompt(ctx, i18n.T(a.lang, "rules_reset_prompt"))

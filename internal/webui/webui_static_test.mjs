@@ -332,6 +332,7 @@ function createMockEnv({
   const ctx = vm.createContext(ctxObj);
   loadStaticScript(ctx, "i18n.js");
   loadStaticScript(ctx, "api.js");
+  loadStaticScript(ctx, "backup.js");
   loadStaticScript(ctx, "modals.js");
   loadStaticScript(ctx, "views_core.js");
   loadStaticScript(ctx, "views_ops.js");
@@ -365,6 +366,7 @@ function createMockEnv({
 function makeBaseSnapshot(overrides = {}) {
   return {
     configVersion: 3,
+    rulesVersion: 6,
     info: { version: "1.3.0", os: "linux", arch: "amd64", instanceId: "inst-1" },
     modes: { hostsOptimize: true, sniGuard: false, effectiveMode: "hosts_optimize" },
     config: {
@@ -432,7 +434,7 @@ function makeBaseSnapshot(overrides = {}) {
 // ---------------------------------------------------------------------------
 test("all WebUI static JS files pass node --check syntax validation", () => {
   const files = fs.readdirSync(staticDir).filter((f) => f.endsWith(".js")).sort();
-  assert.deepEqual(files, ["api.js", "app.js", "i18n.js", "modals.js", "views_core.js", "views_ops.js"]);
+  assert.deepEqual(files, ["api.js", "app.js", "backup.js", "i18n.js", "modals.js", "views_core.js", "views_ops.js"]);
   for (const file of files) {
     execFileSync(process.execPath, ["--check", path.join(staticDir, file)], { stdio: "pipe" });
   }
@@ -480,7 +482,7 @@ test("4-locale WebUI i18n catalog has 100% key parity, non-empty strings, and ze
       assert.ok(msgs[loc][k].trim().length > 0, `empty translation for ${loc}.${k}`);
     }
   }
-  const jsFiles = ["api.js", "modals.js", "views_core.js", "views_ops.js", "app.js"];
+  const jsFiles = ["api.js", "backup.js", "modals.js", "views_core.js", "views_ops.js", "app.js"];
   for (const file of jsFiles) {
     const src = fs.readFileSync(path.join(staticDir, file), "utf8");
     for (const m of src.matchAll(/\bt\(\s*["']([a-zA-Z0-9_.-]+)["']/g)) {
@@ -1379,7 +1381,7 @@ test("Activity Audit & Jobs tabs, Logs resync_required replacement, and Settings
   await elements.get("btnSaveWebUI").onclick();
   const webuiPatch = calls.find((c) => c.method === "PATCH" && c.url === "/webui/config");
   assert.ok(webuiPatch, "expected PATCH /webui/config");
-  assert.equal(webuiPatch.body.trustProxy, true);
+  assert.deepEqual(webuiPatch.body, { trustProxy: true });
 });
 
 // ---------------------------------------------------------------------------
@@ -1550,7 +1552,9 @@ test("Phase-2 Parity: passthrough strategy, disabled rule probe, RuleEditor over
   assert.ok(exportedBlob, "expected Blob passed to URL.createObjectURL");
   const backupText = await exportedBlob.text();
   const backupObj = JSON.parse(backupText);
-  assert.equal(backupObj.schemaVersion, 1);
+  assert.equal(backupObj.formatVersion, 1);
+  assert.equal(backupObj.source, "webui");
+  assert.ok(Array.isArray(backupObj.customRules));
   assert.ok(!backupText.includes("super-secret-token"), "exported backup must redact secrets");
 
   // 5. UpdateModal: authenticated Update Now triggers POST /webui/update/apply
@@ -2143,7 +2147,7 @@ test("Phase-5 Parity: BASE_PATH prefixing, cookie login/logout, custom presets, 
   const html = fs.readFileSync(path.join(staticDir, "index.html"), "utf8");
   assert.ok(html.includes('data-base-path=""'), "index.html must carry CSP-safe data-base-path attribute on <html>");
   assert.ok(html.includes('href="./styles.css"'), "styles.css must use relative ./ path");
-  for (const js of ["./i18n.js", "./api.js", "./modals.js", "./views_core.js", "./views_ops.js", "./app.js"]) {
+  for (const js of ["./i18n.js", "./api.js", "./backup.js", "./modals.js", "./views_core.js", "./views_ops.js", "./app.js"]) {
     assert.ok(html.includes(`src="${js}"`), `index.html must load ${js} via relative path`);
   }
   assert.ok(html.includes('id="btnSidebarSignOut"'), "sidebar footer must include Sign Out button");
@@ -2372,11 +2376,13 @@ test("Phase-5 Parity: BASE_PATH prefixing, cookie login/logout, custom presets, 
   assert.equal(exported.customPresets[0].name, "My Dev");
   assert.equal(exported.webuiConfig.basePath, "/nh");
 
-  localMap.set("nh_custom_presets", "[]");
+  localMap.set(W.customPresetsKey(), "[]");
   assert.equal(W.loadCustomPresets().length, 0);
   await elements.get("backupImportFileInput").onchange({
-    target: { files: [{ text: async () => JSON.stringify({ customPresets: [{ id: "imp-1", name: "Restored", ruleIds: ["github"], groups: [] }] }) }] },
+    target: { files: [{ text: async () => JSON.stringify({ formatVersion: 1, source: "desktop", customPresets: [{ id: "imp-1", name: "Restored", ruleIds: ["github"], groups: [] }] }) }] },
   });
+  assert.equal(W.loadCustomPresets().length, 0, "preview does not mutate storage");
+  await elements.get("btnConfirmOk").onclick();
   assert.equal(W.loadCustomPresets().length, 1);
   assert.equal(W.loadCustomPresets()[0].name, "Restored");
 
@@ -2393,4 +2399,667 @@ test("Phase-5 Parity: BASE_PATH prefixing, cookie login/logout, custom presets, 
   W.renderHomeView(root);
   assert.ok(!root.innerHTML.includes("Preview Changes"), "Home must never render a Preview Changes button");
   assert.ok(W.t("home.modeDescBoth").length <= 50, "decluttered mode copy must stay concise");
+});
+
+
+function mockJSON(status, value) {
+  return { status, ok: status >= 200 && status < 300, text: async () => JSON.stringify(value) };
+}
+
+test("internal routes work under /api, /api/v1 and /webui including cookie, ticket, SSE and download", async () => {
+  for (const basePath of ["/api", "/api/v1", "/webui", "/nh"]) {
+    const calls = [];
+    const { window, eventSources } = createMockEnv({ basePath, fetchImpl: async (path) => {
+      calls.push(path);
+      if (path.endsWith("/login")) return mockJSON(200, { authenticated: true });
+      if (path.endsWith("/sse-ticket")) return mockJSON(200, { ticket: "mock" });
+      if (path.endsWith("/snapshot")) return mockJSON(200, makeBaseSnapshot());
+      return mockJSON(200, {});
+    }});
+    const W = window.NH_WEBUI;
+    W.state.activeView = "rules";
+    W.state.webuiCfg.authActive = true;
+    await W.login("mock-token");
+    await W.loadSnapshot();
+    await W.connectSSE();
+    await W.api("GET", W.caBundleUrl, undefined, { rawText: true });
+    await W.logout();
+    assert.deepEqual(calls, ["/webui/login", "/api/v1/snapshot", "/webui/sse-ticket", "/api/v1/ca/bundle", "/webui/logout"].map((path) => basePath + path));
+    assert.ok(eventSources[0].url.startsWith(basePath + "/api/v1/events?"));
+  }
+});
+
+test("late 401/config replies cannot replace a newer login or a confirmed logout", async () => {
+  const auth = { authActive: true, requireAuth: true, authenticated: true };
+  let finishSnapshot, finishConfig;
+  const { window } = createMockEnv({ fetchImpl: async (path) => {
+    if (path === "/api/v1/snapshot") return new Promise((resolve) => { finishSnapshot = resolve; });
+    if (path === "/webui/config") return new Promise((resolve) => { finishConfig = resolve; });
+    if (path === "/webui/logout") return mockJSON(200, { authenticated: false });
+    if (path === "/webui/login") return mockJSON(200, auth);
+    throw Error("unexpected route " + path);
+  }});
+  const W = window.NH_WEBUI;
+  W.state.webuiCfg = { ...auth };
+  const oldSnapshot = W.loadSnapshot();
+  await W.logout();
+  await W.login("new-token");
+  finishSnapshot(mockJSON(401, { error: { code: "WEBUI_UNAUTHORIZED" } }));
+  await oldSnapshot;
+  assert.equal(W.isAuthenticated(), true);
+  const oldConfig = W.loadWebUIConfig();
+  await W.logout();
+  finishConfig(mockJSON(200, auth));
+  await oldConfig;
+  assert.equal(W.isAuthenticated(), false);
+});
+
+test("offline and HTTP 503 logout leave current session intact for retry", async () => {
+  for (const mode of ["offline", "503"]) {
+    let attempts = 0;
+    const { window } = createMockEnv({ fetchImpl: async () => {
+      if (++attempts > 1) return mockJSON(200, { authenticated: false });
+      if (mode === "offline") throw Error("offline");
+      return mockJSON(503, {});
+    }});
+    const W = window.NH_WEBUI;
+    W.state.webuiCfg = { authActive: true, authenticated: true };
+    assert.equal(await W.logout(), false);
+    assert.equal(W.isAuthenticated(), true);
+    assert.equal(await W.logout(), true);
+    assert.equal(W.isAuthenticated(), false);
+  }
+});
+
+test("proxy draft survives disclosure and applies sparse, rebased patches including explicit conflict confirmation", async () => {
+  for (const overlap of [false, true]) {
+    const initial = makeBaseSnapshot({ configVersion: 7 });
+    initial.config.proxy.forwardListen = "127.0.0.1:10808";
+    initial.config.proxy.extraPorts = [10443];
+    const fresh = structuredClone(initial);
+    fresh.configVersion++;
+    fresh.config.proxy.extraPorts = [11443];
+    if (overlap) fresh.config.proxy.forwardListen = "127.0.0.1:12999";
+    const patches = [];
+    const { window, elements } = createMockEnv({ fetchImpl: async (path, init) => {
+      if (path === "/api/v1/config") patches.push(JSON.parse(init.body));
+      return mockJSON(200, path.endsWith("/snapshot") ? fresh : {});
+    }});
+    const W = window.NH_WEBUI;
+    W.state.activeView = "proxy";
+    W.state.snapshot = initial;
+    W.state.proxyListenersOpen = true;
+    W.renderView = () => W.renderProxyView(elements.get("viewContainer"));
+    W.renderView();
+    const input = elements.get("proxyForwardListen");
+    input.value = "127.0.0.1:11999";
+    input.dispatchEvent("input");
+    elements.get("btnToggleProxyListeners").onclick();
+    elements.get("btnToggleProxyListeners").onclick();
+    assert.equal(elements.get("proxyForwardListen").value, input.value);
+    assert.equal(W.isPageDirty("proxy"), true);
+    elements.get("proxyForwardListen").focus();
+    await W.loadSnapshot(true);
+    assert.equal(W.state.snapshot.configVersion, 8);
+    await elements.get("btnProxyNetSave").onclick();
+    if (overlap) {
+      assert.equal(patches.length, 0);
+      assert.match(elements.get("proxyNetError").textContent, /proxyForwardListen/);
+      await elements.get("btnProxyNetSave").onclick();
+    }
+    assert.deepEqual(patches, [{ expectedVersion: 8, proxyForwardListen: input.value }]);
+    assert.equal(W.isPageDirty("proxy"), false);
+  }
+});
+
+test("rule edits keep RE2, TLS inheritance and the other client's enabled flag after a version conflict", async () => {
+  const regex = String.raw`re:(?i)^cdn-[0-9]{1,3}\.example\.test$`;
+  const rule = { id: "custom", name: "Old", group: "Custom", enabled: true, domains: [regex, "*.img-*.example.test"], tlsCheck: false };
+  const initial = makeBaseSnapshot({ rules: [rule], rulesVersion: 42 });
+  const changed = makeBaseSnapshot({ rules: [{ ...rule, enabled: false }], rulesVersion: 43 });
+  const patches = [];
+  const { window, elements } = createMockEnv({ fetchImpl: async (path, init) => {
+    if (path === "/api/v1/rules/custom") {
+      patches.push(JSON.parse(init.body));
+      if (patches.length === 1) return mockJSON(409, { error: { code: "VERSION_CONFLICT" } });
+    }
+    return mockJSON(200, changed);
+  }});
+  const W = window.NH_WEBUI;
+  W.state.activeView = "rules";
+  W.state.snapshot = initial;
+  W.openRuleEditorModal(rule);
+  assert.equal(elements.get("rmTlsCheck").value, "false");
+  elements.get("rmTlsCheck").value = "";
+  elements.get("rmName").value = "New";
+  const withComma = String.raw`re:^(foo,bar|cdn)\.example\.test$`;
+  elements.get("rmExcludeDomains").value = [regex, withComma].join("\n");
+  await elements.get("btnRuleModalSave").onclick();
+  assert.deepEqual(patches, [42, 43].map((expectedVersion) => ({
+    expectedVersion, name: "New", clearTlsCheck: true, excludeDomains: [regex, withComma],
+  })));
+  assert.equal(W.validateOutboundInterface("网".repeat(21)), "");
+  assert.ok(W.validateOutboundInterface("网".repeat(22)));
+  assert.equal(W.isValidRuleDomain("re:(?P<host>abc)\\.example\\.test$"), true);
+});
+
+test("presets stay scoped, preview missing entries, and replace rule selection in one versioned request", async () => {
+  const source = createMockEnv({ basePath: "/work" });
+  const first = source.window.NH_WEBUI;
+  first.state.snapshot = makeBaseSnapshot();
+  first.state.snapshot.info.paths = { dataDir: "/example" };
+  first.addCustomPreset({ name: "Work", ruleIds: ["github"] });
+  const calls = [];
+  const snapshot = makeBaseSnapshot({ rulesVersion: 33 });
+  snapshot.info.paths = { dataDir: "/example" };
+  const { window, elements } = createMockEnv({ basePath: "/home", localInit: Object.fromEntries(source.localMap), fetchImpl: async (url, init) => {
+    if (init.method === "POST") calls.push([url, JSON.parse(init.body)]);
+    return mockJSON(200, snapshot);
+  }});
+  const W = window.NH_WEBUI;
+  W.state.snapshot = snapshot;
+  W.state.activeView = "rules";
+  assert.equal(W.loadCustomPresets().length, 0);
+  W.addCustomPreset({ name: "Expired", ruleIds: ["deleted"] });
+  W.addCustomPreset({ name: "Mixed", groups: ["Steam", "Missing"] });
+  W.addCustomPreset({ name: "Fresh", groups: ["Steam"] });
+  snapshot.info.paths.dataDir = "/another";
+  assert.equal(W.loadCustomPresets().length, 0);
+  snapshot.info.paths.dataDir = "/example";
+  const root = elements.get("viewContainer");
+  W.renderRulesPageView(root);
+  const choices = root.querySelectorAll("[data-custom-preset]");
+  await choices[0].onclick();
+  assert.equal(calls.length, 0);
+  await choices[1].onclick();
+  assert.equal(calls.length, 0);
+  assert.match(elements.get("confirmDesc").textContent, /1/);
+  await elements.get("btnConfirmOk").onclick();
+  const expected = [["/home/api/v1/rules/selection", { expectedVersion: 33, enabledRuleIds: ["steam"] }]];
+  assert.deepEqual(calls, expected);
+  calls.length = 0;
+  await choices[2].onclick();
+  assert.deepEqual(calls, expected, "a fully matched preset should not prompt");
+
+});
+
+test("preset storage errors surface, 48 Unicode characters survive and partial groups store exact IDs", () => {
+  const { window, elements } = createMockEnv();
+  const W = window.NH_WEBUI;
+  const snap = makeBaseSnapshot();
+  snap.rules[1].group = snap.rules[0].group;
+  W.state.snapshot = snap;
+  const name = "🚀".repeat(48);
+  W.openSavePresetModal();
+  elements.get("presetNameInput").value = name;
+  elements.get("btnPresetModalSave").onclick();
+  const saved = W.loadCustomPresets()[0];
+  assert.equal(saved.name, name);
+  assert.deepEqual([...saved.ruleIds], ["github"]);
+  assert.deepEqual([...saved.groups], []);
+  assert.throws(() => W.addCustomPreset({ name: name + "X", groups: ["Steam"] }));
+  window.localStorage.setItem = () => { throw Error("quota"); };
+  assert.throws(() => W.addCustomPreset({ name: "Full", groups: ["Steam"] }), /storage/);
+});
+
+test("dynamic-only mappings are visible and offer restoration independently of proxy and DNS", () => {
+  const { window, elements } = createMockEnv();
+  const W = window.NH_WEBUI;
+  W.state.snapshot = makeBaseSnapshot({ hosts: { entryCount: 0, dynamicEntryCount: 2, writable: true } });
+  W.renderHomeView(elements.get("viewContainer"));
+  assert.ok(elements.get("btnHomeStop"));
+  assert.match(elements.get("viewContainer").innerHTML, /2 dynamic/);
+  assert.match(elements.get("viewContainer").innerHTML, /Restore mappings/);
+  assert.match(elements.get("viewContainer").innerHTML, /DNS/);
+});
+
+test("Desktop and legacy WebUI backups restore allowlisted settings, owned rules, subscriptions and presets", async () => {
+  const calls = [];
+  const snapshot = makeBaseSnapshot();
+  const { window } = createMockEnv({ fetchImpl: async (path, opts) => {
+    if (opts.method !== "GET") calls.push([opts.method, path, JSON.parse(opts.body)]);
+    if (path === "/api/v1/rules/restore") return mockJSON(200, { version: 7, imported: 1 });
+    return mockJSON(200, snapshot);
+  }});
+  const W = window.NH_WEBUI;
+  W.state.snapshot = snapshot;
+  W.state.activeView = "settings";
+  const config = {
+    outboundInterface: "Ethernet 2", control: { secret: "do-not-forward" }, alerts: { token: "[REDACTED]" },
+    hosts: { dualStackLoopback: true }, proxy: { forwardListen: "127.0.0.1:10808", extraPorts: [8443], blockQuic: true, allowAll: true },
+  };
+  const rule = { id: "mine", name: "Mine", group: "Custom", enabled: true, domains: [String.raw`re:(?i)^cdn-[0-9]{1,3}\.example\.test$`] };
+  const sub = { id: "fresh", name: "Fresh", url: "https://example.com/sub.yaml", enabled: true };
+  const presets = [{ id: "preset", name: "Test", groups: [], ruleIds: ["mine"] }];
+  const legacy = { schemaVersion: 1, config, rules: [...snapshot.rules, rule], subscriptions: [sub], customPresets: presets };
+  const desktop = { formatVersion: 1, source: "desktop", coreConfig: config, customRules: [rule], subscriptions: [sub], desktopPrefs: { customPresets: presets } };
+  for (const backup of [desktop, legacy]) {
+    calls.length = 0;
+    const plan = W.parseConfigBackup(JSON.stringify(backup), snapshot);
+    assert.ok(plan.summary.skipped >= 2);
+    await W.restoreConfigBackup(plan, snapshot);
+    assert.deepEqual(calls, [
+      ["PATCH", "/api/v1/config", { expectedVersion: 3, outboundInterface: "Ethernet 2", hosts: { dualStackLoopback: true },
+        proxyForwardListen: "127.0.0.1:10808", proxyExtraPorts: [8443], proxyBlockQuic: true }],
+      ["POST", "/api/v1/rules/restore", { expectedVersion: 6, rules: [rule] }],
+      ["POST", "/api/v1/subscriptions", sub],
+    ]);
+    assert.equal(W.loadCustomPresets()[0].name, "Test");
+  }
+  const roundTrip = W.buildConfigBackup({ ...snapshot, config, rules: [...snapshot.rules, rule] });
+  assert.equal(roundTrip.customRules.length, 1);
+  assert.equal(roundTrip.coreConfig.proxy.blockQuic, true);
+  assert.equal(JSON.stringify(roundTrip).includes("do-not-forward"), false);
+  for (const invalid of [{}, { customPresets: [] }, { formatVersion: 2 }, { formatVersion: 1, customRules: {} }, { formatVersion: 1, source: "other", coreConfig: {} }]) {
+    assert.throws(() => W.parseConfigBackup(JSON.stringify(invalid), snapshot));
+  }
+});
+
+test("backup round-trip preserves off, empty forwarding, and custom provider CIDRs while excluding redacted URLs", () => {
+  const { window } = createMockEnv();
+  const W = window.NH_WEBUI;
+  const snapshot = makeBaseSnapshot();
+  W.state.snapshot = snapshot;
+  const cdnCustomIPs = { fastly: ["151.101.1.69"], "custom-edge": ["104.16.0.0/16", "2606:4700::/32"] };
+  const config = {
+    probe: { cdnCustomIPs }, proxy: { httpListen: "off", forwardListen: "" },
+    speed: { probeUrl: "https://example.com/path?redacted" },
+  };
+  const bundle = W.buildConfigBackup({ ...snapshot, config, subscriptions: [
+    { id: "hidden", name: "Hidden", url: "https://example.com/path?key=[redacted]" },
+  ] });
+  const plan = W.parseConfigBackup(JSON.stringify(bundle), snapshot);
+  assert.equal(plan.config.proxyHttpListen, "off");
+  assert.equal(plan.config.proxyForwardListen, "");
+  assert.deepEqual(JSON.parse(JSON.stringify(plan.config.cdnCustomIPs)), cdnCustomIPs);
+  assert.equal(plan.config.speed, undefined);
+  assert.equal(bundle.subscriptions.length, 0);
+  assert.equal(W.isValidProviderIP("cloudflare", "104.16.0.0/16"), false);
+  assert.equal(W.isValidProviderIP("custom-edge", "104.16.0.0/8"), false);
+  assert.equal(W.isValidProviderIP("custom-edge", "10.0.0.0/16"), false);
+});
+
+test("persistence badges follow the running process and failed transition retries without changing the preference", async () => {
+  const snapshot = makeBaseSnapshot();
+  const attempts = [];
+  const { window, elements } = createMockEnv({fetchImpl: async (path, opts) => {
+    if (path === "/webui/config") {
+      if (opts.method === "PATCH") {
+        attempts.push(JSON.parse(opts.body));
+        if (attempts.length === 1) return mockJSON(500, { error: { code: "PERSIST_TRANSITION_FAILED" } });
+      }
+      return mockJSON(200, {
+        persistCore: attempts.length > 1,
+        corePersistence: { effectiveMode: attempts.length === 1 ? "pending" : "detached" },
+      });
+    }
+    return mockJSON(200, snapshot);
+  }});
+  const W = window.NH_WEBUI;
+  const root = elements.get("viewContainer");
+  W.state.snapshot = snapshot;
+  W.state.activeView = "settings";
+  W.state.webuiCfg = { ...W.state.webuiCfg, persistCore: false, corePersistence: { effectiveMode: "attached" } };
+  W.renderView = () => W.renderSettingsView(root);
+  W.renderView();
+  assert.match(root.innerHTML, /Managed elsewhere/);
+  await elements.get("wPersistCore").onclick();
+  assert.equal(W.state.webuiCfg.persistCore, false);
+  assert.match(root.innerHTML, /Scheduler needs retry/);
+  await elements.get("wPersistCore").onclick();
+  assert.deepEqual(attempts, [{ persistCore: true }, { persistCore: true }]);
+  assert.equal(W.state.webuiCfg.persistCore, true);
+  assert.match(root.innerHTML, /Background/);
+});
+
+test("CDN operations retain concurrent provider edits on focus, rebase a 409 and reject a new instance", async () => {
+  const initial = makeBaseSnapshot({ configVersion: 7 });
+  initial.config.probe.cdnCustomIPs.bunny = ["185.152.64.2"];
+  const changed = structuredClone(initial);
+  changed.configVersion = 8;
+  changed.config.probe.cdnCustomIPs.fastly = ["151.101.1.69"];
+  changed.cloudflare.providers.find((p) => p.id === "fastly").customIps = ["151.101.1.69"];
+  const patches = [];
+  const { window, elements } = createMockEnv({ fetchImpl: async (url, init) => {
+    if (init.method === "PATCH") {
+      patches.push(JSON.parse(init.body));
+      if (patches.length === 1) {
+        changed.configVersion = 9;
+        changed.config.probe.cdnCustomIPs["custom-edge"] = ["104.16.0.0/16"];
+        return mockJSON(409, { error: { code: "VERSION_CONFLICT" } });
+      }
+      changed.config.probe.cdnCustomIPs = patches.at(-1).cdnCustomIPs;
+    }
+    return mockJSON(200, changed);
+  }});
+  const W = window.NH_WEBUI;
+  W.state.activeView = "proxy";
+  W.state.snapshot = initial;
+  W.state.cdnProviderTab = "bunny";
+  const root = elements.get("viewContainer");
+  W.renderView = () => W.renderProxyView(root);
+  W.renderView();
+  const input = elements.get("proxyEdgeIpInput");
+  input.value = "185.152.64.1";
+  input.oninput();
+  input.focus();
+  await W.loadSnapshot(true);
+  await elements.get("btnProxyEdgeIpAdd").onclick();
+  const expected = { cloudflare: ["104.16.0.1"], fastly: ["151.101.1.69"], bunny: ["185.152.64.2", "185.152.64.1"] };
+  assert.deepEqual(patches[0], { expectedVersion: 8, cdnCustomIPs: expected });
+  assert.deepEqual(patches[1], { expectedVersion: 9, cdnCustomIPs: { ...expected, "custom-edge": ["104.16.0.0/16"] } });
+  const remove = root.querySelectorAll("[data-remove-edge-ip]")[0];
+  W.state.snapshot.configVersion = 10;
+  W.state.snapshot.config.probe.cdnCustomIPs.bunny.push("185.152.64.4");
+  await remove.onclick();
+  assert.equal(patches.length, 2, "a changed provider requires review");
+  await root.querySelectorAll("[data-remove-edge-ip]")[0].onclick();
+  assert.equal(patches[2].expectedVersion, 10);
+  assert.deepEqual(patches[2].cdnCustomIPs.bunny, ["185.152.64.1", "185.152.64.4"]);
+  const freshInput = elements.get("proxyEdgeIpInput");
+  freshInput.value = "185.152.64.5";
+  freshInput.oninput();
+  W.state.snapshot.config.probe.cdnCustomIPs.bunny.push("185.152.64.6");
+  await elements.get("btnProxyEdgeIpAdd").onclick();
+  assert.equal(patches.length, 3);
+  assert.equal(elements.get("proxyEdgeIpInput").value, "185.152.64.5");
+  W.state.snapshot = structuredClone(changed);
+  W.state.snapshot.info.instanceId = "replacement";
+  await remove.onclick();
+  assert.equal(patches.length, 3);
+});
+
+test("resolver drafts merge separate fallback edits and require confirmation for overlapping list edits", async () => {
+  const initial = makeBaseSnapshot({ configVersion: 7 });
+  initial.config.resolvers = [{ type: "udp", address: "1.1.1.1", enabled: true }];
+  initial.config.fallbackToSystem = true;
+  const changed = structuredClone(initial);
+  changed.configVersion = 8;
+  changed.config.resolvers[0].address = "1.0.0.1";
+  const patches = [];
+  const { window, elements } = createMockEnv({ fetchImpl: async (url, init) => {
+    if (init.method === "PATCH") patches.push(JSON.parse(init.body));
+    return mockJSON(200, changed);
+  }});
+  const W = window.NH_WEBUI;
+  W.state.activeView = "settings";
+  W.state.snapshot = initial;
+  const root = elements.get("viewContainer");
+  W.renderView = () => W.renderSettingsView(root);
+  W.renderView();
+  elements.get("resFallbackSystem").onclick();
+  await W.loadSnapshot(true);
+  await elements.get("resSave").onclick();
+  assert.deepEqual(patches, [{ expectedVersion: 8, fallbackToSystem: false }]);
+  const address = root.querySelectorAll('[data-res-field="address"]')[0];
+  address.value = "8.8.8.8";
+  address.dispatchEvent("input");
+  changed.configVersion = 9;
+  changed.config.resolvers[0].address = "8.8.4.4";
+  changed.config.fallbackToSystem = false;
+  await W.loadSnapshot(true);
+  await elements.get("resSave").onclick();
+  assert.equal(patches.length, 1);
+  assert.ok(W.state.resolversError.includes("resolvers"));
+  await elements.get("resSave").onclick();
+  assert.deepEqual(patches[1], { expectedVersion: 9, resolvers: [{ type: "udp", address: "8.8.8.8", enabled: true }] });
+});
+
+test("backup restores omitted Core lists, Cloudflare aliases and the builtin source without partial clears", () => {
+  const { window } = createMockEnv();
+  const W = window.NH_WEBUI;
+  const snapshot = makeBaseSnapshot();
+  W.state.snapshot = snapshot;
+  const source = { probe: { cloudflareSource: "builtin" }, ipAutoUpdate: {}, dnsServer: {} };
+  const target = { config: {
+    probe: { cloudflareCustomIPs: ["104.16.0.1"], cdnCustomIPs: { cloudflare: ["104.16.0.1"] },
+      cloudflareSource: "https://mirror.example.com/cf", cdnSources: { bunny: "https://mirror.example.com/b" } },
+    ipAutoUpdate: { customFeedUrls: ["https://mirror.example.com/feed"] },
+    dnsServer: { privateDomains: ["private.test"] },
+  } };
+  const bundle = W.buildConfigBackup({ ...snapshot, config: source });
+  const plan = W.parseConfigBackup(W.serializeConfigBackup(bundle), target);
+  assert.equal(plan.config.probe.cloudflareSource, "builtin");
+  for (const value of [plan.config.cloudflareCustomIPs, plan.config.ipAutoUpdate.customFeedUrls, plan.config.dnsServer.privateDomains]) {
+    assert.equal(JSON.stringify(value), "[]");
+  }
+  for (const value of [plan.config.cdnCustomIPs, plan.config.cdnSources]) assert.equal(JSON.stringify(value), "{}");
+  source.probe.cdnCustomIPs = { cloudflare: ["104.16.0.2"] };
+  const populated = W.buildConfigBackup({ ...snapshot, config: source });
+  assert.equal(JSON.stringify(populated.coreConfig.probe.cloudflareCustomIPs), '["104.16.0.2"]');
+  populated.coreConfig.probe.cdnCustomIPs.bunny = ["invalid"];
+  const bad = W.parseConfigBackup(JSON.stringify(populated), target);
+  assert.equal(bad.config.cdnCustomIPs, undefined);
+  assert.equal(bad.config.cloudflareCustomIPs, undefined);
+  assert.ok(bad.summary.skipped >= 2);
+});
+
+test("backup export falls back to compact JSON and refuses oversize UTF-8 data", () => {
+  const { window } = createMockEnv();
+  const W = window.NH_WEBUI;
+  const borderline = { value: "a".repeat(W.MAX_BACKUP_BYTES - 12) };
+  const output = W.serializeConfigBackup(borderline);
+  assert.equal(output, JSON.stringify(borderline));
+  assert.equal(Buffer.byteLength(output), W.MAX_BACKUP_BYTES);
+  assert.throws(() => W.serializeConfigBackup({ value: "测".repeat(1800000) }), /5 MiB/);
+});
+
+test("WebUI listener form saves only edited fields and reviews concurrent edits across renders", async () => {
+  const writes = [];
+  const { window, elements } = createMockEnv({ fetchImpl: async (url, init) => {
+    if (init.method === "PATCH") writes.push(JSON.parse(init.body));
+    return mockJSON(200, { ...window.NH_WEBUI.state.webuiCfg, ...writes.at(-1) });
+  }});
+  const W = window.NH_WEBUI;
+  W.state.snapshot = makeBaseSnapshot();
+  W.state.activeView = "settings";
+  W.state.webuiCfg = { ...W.DEFAULT_WEBUI_CFG, authActive: true, authenticated: true };
+  W.renderView = () => W.renderSettingsView(elements.get("viewContainer"));
+  W.renderView();
+  const input = elements.get("wListen");
+  input.value = "127.0.0.1:40001";
+  input.dispatchEvent("input");
+  W.state.webuiCfg = { ...W.state.webuiCfg, autoCheckUpdates: false, listen: "127.0.0.1:40002" };
+  W.renderView();
+  await elements.get("btnSaveWebUI").onclick();
+  assert.equal(writes.length, 0);
+  assert.equal(W.state.webuiFormDraft.listen, "127.0.0.1:40001");
+  await elements.get("btnSaveWebUI").onclick();
+  assert.deepEqual(writes, [{ listen: "127.0.0.1:40001" }]);
+  assert.equal(W.state.webuiCfg.autoCheckUpdates, false);
+  assert.equal(W.state.webuiFormBase, null);
+});
+
+test("legacy CDN alias survives a map-only diff and conflicting listener fields are skipped", () => {
+  const { window } = createMockEnv();
+  const W = window.NH_WEBUI;
+  const legacy = ["104.16.0.1"];
+  const snapshot = { config: { probe: { cloudflareCustomIPs: legacy } } };
+  const config = {
+    probe: { cloudflareCustomIPs: legacy, cdnCustomIPs: { fastly: ["151.101.1.69"] } },
+    proxy: { listen: "127.0.0.1:443", forwardListen: "127.0.0.1:443", extraPorts: [443, 8443] },
+  };
+  const parse = () => W.parseConfigBackup(JSON.stringify({ schemaVersion: 1, config, rules: [] }), snapshot);
+  const parsed = parse();
+  assert.equal(parsed.config.cloudflareCustomIPs, undefined);
+  assert.deepEqual([...parsed.config.cdnCustomIPs.cloudflare], legacy);
+  assert.equal(parsed.config.proxyForwardListen, undefined);
+  assert.equal(parsed.config.proxyExtraPorts, undefined);
+  config.probe.cdnCustomIPs.cloudflare = ["104.16.0.2"];
+  config.proxy.extraPorts = [8443, 8443];
+  const invalid = parse();
+  assert.equal(invalid.config.cdnCustomIPs, undefined);
+  assert.equal(invalid.config.cloudflareCustomIPs, undefined);
+  assert.equal(invalid.config.proxyExtraPorts, undefined);
+  assert.ok(invalid.summary.skipped >= 4);
+});
+
+function backupRestoreEnv({ onWrite, onWait, onRead } = {}) {
+  const snapshot = makeBaseSnapshot();
+  const writes = [], waits = [], reads = [];
+  const { window, elements } = createMockEnv({ fetchImpl: async (path, opts) => {
+    if (opts.method === "GET") {
+      reads.push(path);
+      return mockJSON(200, onRead?.(W, reads.length) ?? snapshot);
+    }
+    const request = { path, method: opts.method, body: JSON.parse(opts.body) };
+    writes.push(request);
+    return onWrite?.(request, W, writes.length) ?? mockJSON(200, { imported: request.body.rules?.length });
+  }});
+  const W = window.NH_WEBUI;
+  W.state.snapshot = snapshot;
+  W.state.activeView = "settings";
+  const timer = window.setTimeout;
+  window.setTimeout = (fn, ms) => {
+    if (ms === 3900 || ms < 1000) return timer(fn, ms);
+    waits.push(ms);
+    onWait?.(W);
+    queueMicrotask(fn);
+  };
+  const preview = (data) => W.parseConfigBackup(JSON.stringify({ formatVersion: 1, source: "desktop", ...data }), snapshot);
+  const restore = (data) => W.restoreConfigBackup(preview(data), snapshot);
+  const toast = () => elements.get("toastStack").children.at(-1);
+  return { W, snapshot, writes, waits, reads, elements, preview, restore, toast };
+}
+
+const sampleRestoreRules = Array.from({ length: 41 }, (_, i) => ({
+  id: `mine-${i}`, name: `Local ${i}`, group: "Custom", enabled: i % 2 === 0, domains: [`r${i}.example.com`],
+}));
+const sampleRestoreData = {
+  coreConfig: { outboundInterface: "Ethernet 2" },
+  customRules: sampleRestoreRules,
+  subscriptions: [{ id: "mine", name: "Primary", url: "https://example.com/sub.yaml", enabled: true }],
+  customPresets: [{ id: "restore", name: "Restored", groups: ["Custom"], ruleIds: [] }],
+};
+const quotaResponse = (retryAfterSec) => mockJSON(429, {
+  error: { code: "RATE_LIMITED", retryable: true, details: { retryAfterSec } },
+});
+
+test("restoring more than 30 rules sends one atomic write against the preview version", async () => {
+  const env = backupRestoreEnv();
+  await env.restore({ customRules: sampleRestoreRules });
+  assert.deepEqual(env.writes, [{
+    path: "/api/v1/rules/restore", method: "POST", body: { expectedVersion: 6, rules: sampleRestoreRules },
+  }]);
+  assert.match(env.toast().className, /is-success/);
+});
+
+test("a rule conflict, unsupported endpoint or unconfirmed count stops import and preserves partial totals", async () => {
+  for (const [reply, confirmed] of [
+    [mockJSON(409, { error: { code: "VERSION_CONFLICT" } }), 0],
+    [mockJSON(404, { error: { code: "NOT_FOUND" } }), 0],
+    [mockJSON(200, { imported: 9 }), 9], [mockJSON(200, { imported: "41" }), 0],
+    [mockJSON(200, { imported: 42 }), 0], [mockJSON(200, {}), 0],
+  ]) {
+    const env = backupRestoreEnv({ onWrite: ({ path }) => path.endsWith("/restore") ? reply : undefined });
+    await env.restore(sampleRestoreData);
+    assert.deepEqual(env.writes.map((w) => w.path), ["/api/v1/config", "/api/v1/rules/restore"]);
+    assert.deepEqual(env.waits, []);
+    assert.equal(env.W.loadCustomPresets().length, 0);
+    assert.match(env.toast().className, /is-error/);
+    const expected = env.W.t("toast.backupImported", {
+      settings: 1, rules: confirmed, subs: 0, presets: 0, skipped: 43 - confirmed,
+    });
+    assert.ok(env.toast().children[1].textContent.startsWith(expected), env.toast().children[1].textContent);
+  }
+});
+
+test("explicit quota errors retry each backup write at most twice after checking the live target", async () => {
+  const live = makeBaseSnapshot();
+  const env = backupRestoreEnv({
+    onWrite: ({ path }, W, number) => {
+      if (number % 3 !== 0) return quotaResponse(number % 3 === 1 ? 1 : 5);
+      if (path.endsWith("/config")) live.configVersion++;
+      if (path.endsWith("/restore")) live.rulesVersion++;
+    },
+    onRead: () => live,
+  });
+  await env.restore(sampleRestoreData);
+  assert.deepEqual(env.waits, [1000, 5000, 1000, 5000, 1000, 5000]);
+  assert.equal(env.reads.filter((path) => path === "/api/v1/snapshot").length, 7);
+  assert.equal(env.writes.length, 9);
+  for (let i = 0; i < env.writes.length; i += 3) {
+    assert.deepEqual(env.writes[i], env.writes[i + 1]);
+    assert.deepEqual(env.writes[i], env.writes[i + 2]);
+  }
+  assert.equal(env.W.loadCustomPresets()[0].id, "restore");
+  const limited = backupRestoreEnv({ onWrite: ({ body }) => body.id === "secondary" ? quotaResponse(2) : undefined });
+  const second = { ...sampleRestoreData.subscriptions[0], id: "secondary", name: "Secondary" };
+  await limited.restore({ ...sampleRestoreData, subscriptions: [...sampleRestoreData.subscriptions, second] });
+  assert.deepEqual(limited.waits, [2000, 2000]);
+  assert.equal(limited.writes.filter((item) => item.body.id === "secondary").length, 3);
+  assert.equal(limited.W.loadCustomPresets().length, 0);
+  const message = limited.W.t("toast.backupImported", { settings: 1, rules: 41, subs: 1, presets: 0, skipped: 2 });
+  assert.ok(limited.toast().children[1].textContent.startsWith(message));
+});
+
+test("backup restore never retries ambiguous failures or incomplete quota metadata", async () => {
+  const valid = { code: "RATE_LIMITED", retryable: true, details: { retryAfterSec: 1 } };
+  for (const reply of [
+    ...[undefined, 0, -1, 1.5, "1", 6].map(quotaResponse),
+    mockJSON(503, { error: valid }), mockJSON(429, { error: { ...valid, code: "OTHER" } }),
+    mockJSON(429, { error: { ...valid, retryable: "true" } }),
+    mockJSON(429, { error: { ...valid, retryable: false } }), null,
+  ]) {
+    const env = backupRestoreEnv({ onWrite: () => {
+      if (!reply) throw new TypeError("connection closed after write");
+      return reply;
+    }});
+    await env.restore(sampleRestoreData);
+    assert.equal(env.writes.length, 1);
+    assert.deepEqual(env.waits, []);
+    assert.match(env.toast().className, /is-error/);
+  }
+});
+
+test("backup preview and retry cancel on sign-in, target switches or stale versions", async () => {
+  for (const change of ["login", "instance", "rulesVersion", "directory"]) {
+    const env = backupRestoreEnv();
+    const plan = env.preview(sampleRestoreData);
+    if (change === "login") env.W.state.sessionEpoch++;
+    if (change === "instance") env.snapshot.info.instanceId = "new";
+    if (change === "directory") env.snapshot.info.paths = { dataDir: "/other" };
+    if (change === "rulesVersion") env.snapshot.rulesVersion++;
+    await env.W.restoreConfigBackup(plan, env.snapshot);
+    assert.equal(env.writes.length, 0, change);
+    assert.equal(env.W.loadCustomPresets().length, 0);
+  }
+  for (const change of ["login", "instance", "remote instance", "configVersion", "rulesVersion"]) {
+    const live = makeBaseSnapshot();
+    const env = backupRestoreEnv({
+      onWrite: () => quotaResponse(1),
+      onWait: (W) => {
+        if (change === "login") W.state.sessionEpoch++;
+        if (change === "instance") W.state.snapshot = makeBaseSnapshot({ info: { instanceId: "other" } });
+        if (change === "remote instance") live.info.instanceId = "other";
+        if (change.includes("Version")) live[change]++;
+      },
+      onRead: () => live,
+    });
+    await env.restore(change === "rulesVersion" ? { customRules: sampleRestoreRules } : sampleRestoreData);
+    assert.equal(env.writes.length, 1, change);
+    assert.deepEqual(env.waits, [1000]);
+    assert.equal(env.W.loadCustomPresets().length, 0);
+  }
+  const mid = backupRestoreEnv({ onWrite: (_request, W) => {
+    W.state.snapshot = makeBaseSnapshot({ info: { instanceId: "replaced" } });
+  }});
+  await mid.restore(sampleRestoreData);
+  assert.deepEqual(mid.writes.map((item) => item.path), ["/api/v1/config"]);
+});
+
+test("backup files above 5 MiB are rejected before file.text and a login during file reading cancels preview", async () => {
+  const env = backupRestoreEnv();
+  const { W, elements } = env;
+  W.renderSettingsView(elements.get("viewContainer"));
+  let reads = 0, previews = 0;
+  W.openConfirmDialog = () => { previews++; };
+  const read = async () => { reads++; W.state.sessionEpoch++; return JSON.stringify({ formatVersion: 1, customRules: sampleRestoreRules }); };
+  const input = elements.get("backupImportFileInput");
+  await input.onchange({ target: { files: [{ size: 5 * 1024 * 1024 + 1, text: read }] } });
+  assert.equal(reads, 0);
+  await input.onchange({ target: { files: [{ size: 1234, text: read }] } });
+  assert.equal(reads, 1);
+  assert.equal(previews, 0);
+  assert.equal(env.writes.length, 0);
 });

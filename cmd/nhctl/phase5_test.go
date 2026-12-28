@@ -182,6 +182,18 @@ func TestPhase5CLINetInterfacesConfigOutboundAndFlexibleRulePatterns(t *testing.
 		t.Fatalf("rules patch flexible patterns failed: code=%d patch=%#v", code, lastPatch)
 	}
 
+	const pattern = `re:(?i)^cdn-[0-9]{1,3}\.example\.com$`
+	_ = captureStdout(t, func() {
+		code = run(append(append([]string{}, base...), "rules", "patch", "flex-rule", "--domains", pattern+",*.img-*.example.com", "--exclude", pattern, "--expected-version", "42", "--tls-check", "inherit"))
+	})
+	if code != 0 || lastPatch["expectedVersion"] != float64(42) || lastPatch["clearTlsCheck"] != true || lastPatch["tlsCheck"] != nil {
+		t.Fatalf("expected guarded TLS inheritance patch: %#v", lastPatch)
+	}
+	ds := lastPatch["domains"].([]any)
+	ex := lastPatch["excludeDomains"].([]any)
+	if len(ds) != 2 || ds[0] != pattern || len(ex) != 1 || ex[0] != pattern {
+		t.Fatalf("RE2 changed: %#v", lastPatch)
+	}
 	if badCode := run(append(append([]string{}, base...), "rules", "add", "--id", "bad1", "--domains", "re:.*")); badCode != 2 {
 		t.Fatalf("expected exit 2 for catch-all regex, got %d", badCode)
 	}
@@ -215,9 +227,9 @@ func TestPhase5CLICADevToolsWebUIBasePathAndCompletions(t *testing.T) {
 			}
 			if len(args) >= 3 && args[0] == "config" && args[1] == "--global" {
 				switch args[2] {
-				case "--get":
-					if v, ok := fakeGitCfg[args[3]]; ok {
-						return v, "", 0, nil
+				case "--get-all":
+					if v, ok := fakeGitCfg[args[5]]; ok {
+						return v + "\x00", "", 0, nil
 					}
 					return "", "", 1, os.ErrNotExist
 				case "--unset":

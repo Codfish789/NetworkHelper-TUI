@@ -10,9 +10,11 @@ func TestSessionControllerEnsureStartedAndExitHonorsPersist(t *testing.T) {
 
 	// 1. persist = true: spawns detached and does NOT shut down on exit.
 	var detachedStarts, managedStarts, shutdowns int
+	alive := false
 	scPersist := NewSessionController(LaunchOptions{DataDir: t.TempDir()}, false, true)
 	scPersist.startDetachedFn = func(LaunchOptions) (int, error) {
 		detachedStarts++
+		alive = true
 		return 4242, nil
 	}
 	scPersist.startManagedFn = func(LaunchOptions) (*ManagedProcess, error) {
@@ -23,13 +25,9 @@ func TestSessionControllerEnsureStartedAndExitHonorsPersist(t *testing.T) {
 		return ServiceStatus{Installed: false, Running: false}
 	}
 
-	alive := false
 	hooks := SessionHooks{
-		ProbeMode: func(context.Context) (string, int, bool) {
-			if alive {
-				return "user", 4242, true
-			}
-			return "", 0, false
+		ProbeIdentity: func(context.Context) (CoreIdentity, bool) {
+			return CoreIdentity{"user", 4242, "child"}, alive
 		},
 		ShutdownCore: func(context.Context) error {
 			shutdowns++
@@ -42,7 +40,6 @@ func TestSessionControllerEnsureStartedAndExitHonorsPersist(t *testing.T) {
 	if err != nil || !started || pid != 4242 {
 		t.Fatalf("EnsureStarted(persist=true) = (%v, %d, %v), want (true, 4242, nil)", started, pid, err)
 	}
-	alive = true
 	if detachedStarts != 1 || managedStarts != 0 {
 		t.Fatalf("expected 1 detached start and 0 managed starts, got %d / %d", detachedStarts, managedStarts)
 	}
@@ -56,7 +53,7 @@ func TestSessionControllerEnsureStartedAndExitHonorsPersist(t *testing.T) {
 		t.Fatalf("persist=true MUST NOT shut down Core on session exit, got %d shutdowns", shutdowns)
 	}
 
-	// 2. Switching persist to false and exiting MUST gracefully shut down re-attached user-mode Core.
+	// 2. Switching persist to false and exiting MUST gracefully shut down our own detached user-mode Core.
 	if err := scPersist.SetPersist(ctx, false, hooks); err != nil {
 		t.Fatalf("SetPersist(false): %v", err)
 	}
@@ -111,11 +108,14 @@ func TestSessionControllerTransitionFromSessionToDetachedPreservesScheduler(t *t
 	}
 
 	hooks := SessionHooks{
-		ProbeMode: func(context.Context) (string, int, bool) {
+		ProbeIdentity: func(context.Context) (CoreIdentity, bool) {
 			if alive {
-				return "user", 8888, true
+				if detachedStarts == 0 {
+					return CoreIdentity{"user", 7777, "managed"}, true
+				}
+				return CoreIdentity{"user", 8888, "detached"}, true
 			}
-			return "", 0, false
+			return CoreIdentity{}, false
 		},
 		SchedulerRunning: func(context.Context) bool { return schedRunning },
 		StartScheduler: func(context.Context) error {

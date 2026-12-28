@@ -1197,3 +1197,69 @@ func TestClientIPCAuthoritativeNoTCPDowngradeAndUnverifiedDefaultSecretFailClose
 		t.Fatalf("expected cli.Err() == nil when falling back to default endpoint without Secret, got %v", cliNoSecret.Err())
 	}
 }
+
+func TestApplyRuleSelectionUsesOneVersionedRequest(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/v1/rules/selection" {
+			t.Errorf("%s %s", r.Method, r.URL.Path)
+		}
+		var body struct {
+			Expected int64    `json:"expectedVersion"`
+			IDs      []string `json:"enabledRuleIds"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Expected != 109 || len(body.IDs) != 2 || body.IDs[0] != "Review" || body.IDs[1] != "review" {
+			t.Errorf("selection body=%+v err=%v", body, err)
+		}
+		_ = json.NewEncoder(w).Encode(RulesResponse{Version: 110})
+	}))
+	defer server.Close()
+	cli := New(Config{HTTPURL: server.URL})
+	defer cli.Close()
+	got, err := cli.ApplyRuleSelection(context.Background(), RuleSelectionRequest{ExpectedVersion: 109, EnabledRuleIDs: []string{"Review", "review"}})
+	if err != nil || got.Version != 110 {
+		t.Fatalf("reply=%+v err=%v", got, err)
+	}
+}
+
+func TestRestoreRulesSingleVersionedBatch(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		reply   string
+		wantErr bool
+	}{
+		{"complete", 200, `{"version":19,"imported":2,"total":21}`, false},
+		{"unconfirmed", 200, `{"version":19,"imported":1,"total":21}`, true},
+		{"conflict", 409, `{"error":{"code":"VERSION_CONFLICT","message":"stale"}}`, true},
+		{"legacy Core", 404, `{"error":{"code":"NOT_FOUND","message":"unsupported"}}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.Method != http.MethodPost || r.URL.Path != "/api/v1/rules/restore" {
+					t.Errorf("%s %s", r.Method, r.URL.Path)
+				}
+				var body struct {
+					Expected int64  `json:"expectedVersion"`
+					Rules    []Rule `json:"rules"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Expected != 18 || len(body.Rules) != 2 ||
+					body.Rules[0].ID != "custom-1" || body.Rules[1].ID != "custom-2" || body.Rules[1].TLSCheck == nil || *body.Rules[1].TLSCheck {
+					t.Errorf("body=%+v err=%v", body, err)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.reply)
+			}))
+			defer server.Close()
+			cli := New(Config{HTTPURL: server.URL})
+			defer cli.Close()
+			got, err := cli.RestoreRules(context.Background(), RuleRestoreRequest{
+				ExpectedVersion: 18, Rules: []Rule{{ID: "custom-1", Domains: []string{"one.example"}}, {ID: "custom-2", TLSCheck: new(bool), Domains: []string{"two.example"}}},
+			})
+			if (err != nil) != tc.wantErr || calls.Load() != 1 || (!tc.wantErr && (got.Imported != 2 || got.Version != 19)) {
+				t.Fatalf("reply=%+v err=%v requests=%d", got, err, calls.Load())
+			}
+		})
+	}
+}

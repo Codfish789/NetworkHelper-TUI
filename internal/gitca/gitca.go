@@ -154,19 +154,25 @@ func (m *Manager) samePath(a, b string) bool {
 }
 
 func (m *Manager) gitGetGlobal(ctx context.Context, key string) (string, bool, error) {
-	stdout, stderr, exitCode, err := m.runGit(ctx, "config", "--global", "--get", key)
+	stdout, stderr, exitCode, err := m.runGit(ctx, "config", "--global", "--get-all", "--includes", "--null", key)
 	if err == nil {
-		return strings.TrimSpace(stdout), true, nil
+		// Include referenced config files and retain empty values. A second
+		// separator indicates more than one owner of this Git setting.
+		value := strings.TrimSuffix(stdout, "\x00")
+		if strings.ContainsAny(value, "\r\n\x00") {
+			return "", false, fmt.Errorf("multiple or multiline Git values for %s; existing settings preserved", key)
+		}
+		return strings.TrimSpace(value), true, nil
 	}
 	// Exit code 1 means section/key not found in git config.
-	if exitCode == 1 {
+	if exitCode == 1 && strings.TrimSpace(stderr) == "" && stdout == "" {
 		return "", false, nil
 	}
 	msg := strings.TrimSpace(stderr)
 	if msg == "" {
 		msg = err.Error()
 	}
-	return "", false, fmt.Errorf("git config --global --get %s: %s", key, msg)
+	return "", false, fmt.Errorf("git config --global --get-all %s: %s", key, msg)
 }
 
 func (m *Manager) gitSetGlobal(ctx context.Context, key, val string) error {
@@ -182,15 +188,15 @@ func (m *Manager) gitSetGlobal(ctx context.Context, key, val string) error {
 }
 
 func (m *Manager) gitUnsetGlobal(ctx context.Context, key string) error {
-	_, stderr, exitCode, err := m.runGit(ctx, "config", "--global", "--unset-all", key)
-	if err == nil || exitCode == 5 {
+	_, stderr, _, err := m.runGit(ctx, "config", "--global", "--unset", key)
+	if err == nil {
 		return nil
 	}
 	msg := strings.TrimSpace(stderr)
 	if msg == "" {
 		msg = err.Error()
 	}
-	return fmt.Errorf("git config --global --unset-all %s: %s", key, msg)
+	return fmt.Errorf("git config --global --unset %s: %s", key, msg)
 }
 
 func readStateFile(path string) (managedState, bool) {
@@ -368,7 +374,7 @@ func (m *Manager) Apply(ctx context.Context, fetchBundle func(context.Context) (
 	useSchannel := m.goos() == "windows" && !opts.UseBundle
 
 	nextState := managedState{}
-	if hasPrevState && prevState.BackendSetByNH != "" {
+	if hasPrevState && prevState.BackendSetByNH != "" && strings.EqualFold(curBackend, prevState.BackendSetByNH) {
 		nextState.HadPreviousBackend = prevState.HadPreviousBackend
 		nextState.PreviousBackend = prevState.PreviousBackend
 	} else {
@@ -376,29 +382,69 @@ func (m *Manager) Apply(ctx context.Context, fetchBundle func(context.Context) (
 		nextState.PreviousBackend = curBackend
 	}
 
-	if useSchannel {
-		if err := m.gitSetGlobal(ctx, "http.sslBackend", "schannel"); err != nil {
-			return ApplyResult{}, err
-		}
-		// If http.sslCAInfo was previously set to our managed bundle path, unset it cleanly;
-		// never touch unrelated custom user http.sslCAInfo.
-		if curCAInfo != "" && (m.samePath(curCAInfo, bundlePath) || (hasPrevState && prevState.BundlePath != "" && m.samePath(curCAInfo, prevState.BundlePath))) {
-			if err := m.gitUnsetGlobal(ctx, "http.sslCAInfo"); err != nil {
-				return ApplyResult{}, err
+	managedCA := curCAInfo != "" && (m.samePath(curCAInfo, bundlePath) ||
+		(hasPrevState && prevState.BundlePath != "" && m.samePath(curCAInfo, prevState.BundlePath)))
+	if curCAInfo != "" && !managedCA {
+		return ApplyResult{}, errors.New("Git http.sslCAInfo is already configured outside NetworkHelper; existing value preserved")
+	}
+	// Roll back only the changes we made if a later Git operation or the
+	// ownership record fails. Never claim a pre-existing user backend.
+	save := func(backend, caInfo string) error {
+		var undo []func() error
+		rollback := func(cause error) error {
+			for i := len(undo) - 1; i >= 0; i-- {
+				cause = errors.Join(cause, undo[i]())
 			}
-			curCAInfo = ""
+			return cause
 		}
+		for _, change := range []struct{ key, before, after string }{
+			{"http.sslBackend", curBackend, backend}, {"http.sslCAInfo", curCAInfo, caInfo},
+		} {
+			if change.before == change.after {
+				continue
+			}
+			current, _, err := m.gitGetGlobal(ctx, change.key)
+			if err != nil {
+				return rollback(err)
+			}
+			if current != change.before {
+				return rollback(fmt.Errorf("Git %s changed during apply", change.key))
+			}
+			write := func(value string) error {
+				if value == "" {
+					return m.gitUnsetGlobal(ctx, change.key)
+				}
+				return m.gitSetGlobal(ctx, change.key, value)
+			}
+			if err := write(change.after); err != nil {
+				return rollback(err)
+			}
+			undo = append(undo, func() error {
+				current, _, err := m.gitGetGlobal(ctx, change.key)
+				if err != nil || current != change.after {
+					return err
+				}
+				return write(change.before)
+			})
+		}
+		raw, err := json.MarshalIndent(nextState, "", "  ")
+		if err == nil {
+			err = atomicWriteFileNoFollow(statePath, append(raw, '\n'), 0600)
+		}
+		if err != nil {
+			return rollback(fmt.Errorf("save Git CA ownership state: %w", err))
+		}
+		return nil
+	}
+	if useSchannel {
 		nextState.Mode = "schannel"
 		nextState.BackendSetByNH = "schannel"
-		if raw, merr := json.MarshalIndent(nextState, "", "  "); merr == nil {
-			_ = atomicWriteFileNoFollow(statePath, append(raw, '\n'), 0o600)
+		if err := save("schannel", ""); err != nil {
+			return ApplyResult{}, err
 		}
 		return ApplyResult{
-			Applied:    true,
-			Mode:       "schannel",
-			SSLBackend: "schannel",
-			SSLCAInfo:  curCAInfo,
-			Message:    "Configured Git global http.sslBackend=schannel (uses Windows system certificate store).",
+			Applied: true, Mode: "schannel", SSLBackend: "schannel",
+			Message: "Configured Git global http.sslBackend=schannel (uses Windows system certificate store).",
 		}, nil
 	}
 
@@ -422,25 +468,16 @@ func (m *Manager) Apply(ctx context.Context, fetchBundle func(context.Context) (
 
 	effectiveBackend := curBackend
 	if m.goos() == "windows" && strings.EqualFold(curBackend, "schannel") {
-		if err := m.gitSetGlobal(ctx, "http.sslBackend", "openssl"); err != nil {
-			return ApplyResult{}, err
-		}
 		effectiveBackend = "openssl"
 		nextState.BackendSetByNH = "openssl"
-	} else {
-		nextState.BackendSetByNH = ""
-		nextState.HadPreviousBackend = false
-		nextState.PreviousBackend = ""
+	} else if hasPrevState && strings.EqualFold(prevState.BackendSetByNH, curBackend) {
+		// Reapplying bundle mode must preserve the original backend for removal.
+		nextState.BackendSetByNH = prevState.BackendSetByNH
 	}
-
-	if err := m.gitSetGlobal(ctx, "http.sslCAInfo", bundlePath); err != nil {
-		return ApplyResult{}, err
-	}
-
 	nextState.Mode = "bundle"
 	nextState.BundlePath = bundlePath
-	if raw, merr := json.MarshalIndent(nextState, "", "  "); merr == nil {
-		_ = atomicWriteFileNoFollow(statePath, append(raw, '\n'), 0o600)
+	if err := save(effectiveBackend, bundlePath); err != nil {
+		return ApplyResult{}, err
 	}
 
 	return ApplyResult{
@@ -511,14 +548,8 @@ func (m *Manager) Remove(ctx context.Context) (RemoveResult, error) {
 		removedAny = true
 	}
 
-	// 3. Remove managed bundle & state files safely (never following symlinks).
-	if info, serr := os.Lstat(bundlePath); serr == nil && info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
-		removeRegularFileIfSafe(bundlePath)
-		removedAny = true
-	}
-	if hasSaved && saved.BundlePath != "" && !m.samePath(saved.BundlePath, bundlePath) {
-		removeRegularFileIfSafe(saved.BundlePath)
-	}
+	// This manager owns only the Git state. The shared bundle is collected by
+	// devca after checking Git and every developer tool, never from a saved path.
 	removeRegularFileIfSafe(statePath)
 
 	msg := "No NetworkHelper-managed Git CA configuration found."

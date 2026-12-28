@@ -274,7 +274,7 @@
       const val = ($("authTokenInput")?.value || "").trim();
       const errEl = $("authModalErr");
       const btn = $("btnAuthSubmit");
-      if (!val) return;
+      if (!val || btn?.disabled) return;
       if (errEl) {
         errEl.textContent = "";
         errEl.classList.add("hidden");
@@ -310,6 +310,8 @@
   }
 
   function openSavePresetModal() {
+    const presetTarget = W.customPresetsKey();
+    const sessionEpoch = state.sessionEpoch;
     const rules = asArray(state.snapshot?.rules);
     const enabledRules = rules.filter((r) => r.enabled);
     const groupTotals = new Map();
@@ -331,7 +333,7 @@
         <div id="presetModalError" class="nh-alert nh-alert-danger hidden" role="alert"></div>
         <label class="nh-field">
           <span class="nh-field-label">${esc(t("rules.presetNameLabel"))}</span>
-          <input id="presetNameInput" class="nh-input" maxlength="48" placeholder="${esc(t("rules.presetNamePlaceholder"))}" />
+          <input id="presetNameInput" class="nh-input" placeholder="${esc(t("rules.presetNamePlaceholder"))}" />
         </label>
       </div>
     `;
@@ -345,9 +347,10 @@
       const errBox = $("presetModalError");
       const name = String($("presetNameInput")?.value || "").trim();
       try {
+        if (presetTarget !== W.customPresetsKey() || sessionEpoch !== state.sessionEpoch) throw new Error(t("settings.draftExpired"));
         addCustomPreset({
           name,
-          ruleIds: enabledRules.map((r) => r.id),
+          ruleIds: enabledRules.filter((r) => !fullGroups.includes(r.group || "Custom")).map((r) => r.id),
           groups: fullGroups,
         });
         closeModal(true);
@@ -389,10 +392,22 @@
     return String(raw || "").split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
   }
 
+  // A regex owns the rest of its line. This preserves every literal comma,
+  // RE2 repetition and character class without parsing the grammar in JS.
+  function domainTokens(raw) {
+    return String(raw || "").split(/\r?\n/).flatMap((line) => {
+      const firstRegex = line.search(/(?:^|,)\s*re:/i);
+      const plain = firstRegex < 0 ? line : line.slice(0, firstRegex);
+      const items = plain.split(",");
+      if (firstRegex >= 0) items.push(line.slice(firstRegex).replace(/^,/, ""));
+      return items;
+    });
+  }
+
   function normalizeDomainTokenList(raw) {
     const out = [];
     const seen = new Set();
-    for (const tok of parseTokenList(raw)) {
+    for (const tok of domainTokens(raw)) {
       const norm = normalizeRuleDomainToken(tok);
       if (norm && !seen.has(norm)) {
         seen.add(norm);
@@ -402,9 +417,27 @@
     return out;
   }
 
+  function editableRuleValues(rule) {
+    if (!rule) return null;
+    return {
+      name: rule.name || "", group: rule.group || "Custom",
+      domains: asArray(rule.domains), staticIPs: asArray(rule.staticIPs),
+      resolveDomains: asArray(rule.resolveDomains), probeUrl: rule.probeUrl || "",
+      port: rule.port || 0, forceCloudflare: Boolean(rule.forceCloudflare),
+      mode: rule.mode || "", sniMode: rule.sniMode || "", cdnProvider: rule.cdnProvider || "",
+      preferFamily: rule.preferFamily || "", customSni: rule.customSni || "",
+      excludeDomains: asArray(rule.excludeDomains), note: rule.note || "",
+      tlsCheck: rule.tlsCheck ?? null,
+    };
+  }
+
   function openRuleEditorModal(initialRule = null) {
+    const draft = {
+      baseVersion: state.snapshot?.rulesVersion,
+      baseValues: W.cloneValues(editableRuleValues(initialRule)),
+      instanceId: state.snapshot?.info?.instanceId,
+    };
     const isEdit = Boolean(initialRule);
-    const existingIds = asArray(state.snapshot?.rules).map((r) => String(r.id || "").trim().toLowerCase());
     let showAdv = Boolean(
       initialRule && (
         initialRule.port ||
@@ -412,6 +445,7 @@
         asArray(initialRule.resolveDomains).length > 0 ||
         initialRule.note ||
         initialRule.forceCloudflare ||
+        initialRule.tlsCheck != null ||
         initialRule.mode ||
         initialRule.sniMode ||
         initialRule.cdnProvider ||
@@ -429,16 +463,7 @@
       "Custom",
       ...asArray(state.snapshot?.rules).map((r) => String(r.group || "").trim()).filter(Boolean),
     ])).sort((a, b) => a.localeCompare(b));
-    const builtinProviderOpts = [
-      { id: "cloudflare", name: "Cloudflare" },
-      { id: "fastly", name: "Fastly" },
-      { id: "cloudfront", name: "AWS CloudFront" },
-      { id: "akamai", name: "Akamai" },
-      { id: "gcore", name: "Gcore" },
-      { id: "bunny", name: "Bunny CDN" },
-      { id: "google-gfe", name: "Google GFE" },
-      { id: "azure-frontdoor", name: "Azure Front Door" },
-    ];
+    const builtinProviderOpts = W.DEFAULT_CDN_PROVIDERS;
     const seenProvIds = new Set(builtinProviderOpts.map((p) => p.id));
     const customProviderOpts = [];
     const cfgCdnMap = state.snapshot?.config?.probe?.cdnCustomIPs || {};
@@ -490,6 +515,14 @@
             <span>${esc(t("rules.advancedToggle"))}</span>
           </button>
           <div id="rmAdvPanel" class="nh-stack-sm ${showAdv ? "" : "hidden"}" style="margin-top:10px;padding-top:10px;border-top:1px solid var(--divider)">
+            <label class="nh-field">
+              <span class="nh-field-label">${esc(t("rules.fieldTlsCheck"))}</span>
+              <select id="rmTlsCheck" class="nh-select">
+                <option value="">${esc(t("rules.optionInherit"))}</option>
+                <option value="true">${esc(t("rules.tlsOn"))}</option>
+                <option value="false">${esc(t("common.off"))}</option>
+              </select>
+            </label>
             <div class="nh-grid-2" style="gap:10px">
               <label class="nh-field">
                 <span class="nh-field-label">${esc(t("rules.fieldMode"))}</span>
@@ -576,6 +609,7 @@
     `;
     showMainModal({ size: "md" });
 
+    $("rmTlsCheck").value = initialRule?.tlsCheck == null ? "" : String(initialRule.tlsCheck);
     if ($("rmDomains")) {
       $("rmDomains").onblur = () => {
         const cleaned = normalizeDomainTokenList($("rmDomains").value || "");
@@ -629,7 +663,11 @@
         showErr(t("rules.invalidRequired"));
         return;
       }
-      if (!isEdit && existingIds.includes(cleanId.toLowerCase())) {
+      if (cleanGroup === "*") {
+        showErr(t("rules.reservedGroup"));
+        return;
+      }
+      if (!isEdit && asArray(state.snapshot?.rules).some((r) => r.id === cleanId)) {
         showErr(t("rules.duplicateId"));
         return;
       }
@@ -678,14 +716,25 @@
         customSni: cleanCustomSni,
         excludeDomains: cleanExcludeDomains,
         note: ($("rmNote")?.value || "").trim(),
+        tlsCheck: $("rmTlsCheck").value === "" ? null : $("rmTlsCheck").value === "true",
       };
       const saveBtn = $("btnRuleModalSave");
       if (saveBtn) saveBtn.disabled = true;
       modalState.mainDisableClose = true;
       try {
         if (isEdit) {
-          await api("PATCH", `/api/v1/rules/${encodeURIComponent(cleanId)}`, payload);
+          await W.patchDraft(`/api/v1/rules/${encodeURIComponent(cleanId)}`, draft, payload,
+            (snap) => snap?.rulesVersion,
+            (snap) => editableRuleValues(asArray(snap?.rules).find((r) => r.id === cleanId)),
+            (patch) => {
+              if (patch.tlsCheck === null) {
+                delete patch.tlsCheck;
+                patch.clearTlsCheck = true;
+              }
+              return patch;
+            });
         } else {
+          if (payload.tlsCheck === null) delete payload.tlsCheck;
           await api("POST", "/api/v1/rules", { id: cleanId, enabled: true, ...payload });
         }
         modalState.mainDisableClose = false;

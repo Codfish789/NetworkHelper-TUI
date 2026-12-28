@@ -338,11 +338,13 @@ func (m *Manager) Status(ctx context.Context, tools []string) (StatusReport, err
 			ts := ToolStatus{
 				Tool:       ToolGit,
 				Managed:    gst.Managed,
-				Configured: gst.Managed || gst.SSLCAInfo != "" || strings.EqualFold(gst.SSLBackend, "schannel"),
+				Configured: gst.Error == "" && (gst.ManagedMode != "bundle" || gst.BundleExists) && (gst.Managed || gst.SSLCAInfo != "" || strings.EqualFold(gst.SSLBackend, "schannel")),
 				Error:      gst.Error,
 				GitStatus:  &gst,
 			}
-			if gst.Managed {
+			if gst.ManagedMode == "bundle" && !gst.BundleExists {
+				ts.Detail = "managed (bundle missing)"
+			} else if gst.Managed {
 				ts.Detail = fmt.Sprintf("managed (%s)", gst.ManagedMode)
 			} else if gst.SSLCAInfo != "" {
 				ts.Detail = fmt.Sprintf("custom sslCAInfo=%s", gst.SSLCAInfo)
@@ -381,13 +383,16 @@ func (m *Manager) Status(ctx context.Context, tools []string) (StatusReport, err
 		if len(vals) > 0 {
 			ts.Values = vals
 		}
-		ts.Configured = configuredCount == len(vars) && len(vars) > 0
+		ts.Configured = configuredCount == len(vars) && len(vars) > 0 && (managedCount == 0 || managedCount == len(vars) && rep.BundleExists)
 		ts.Managed = managedCount == len(vars) && len(vars) > 0
 		switch {
 		case ts.Managed && rep.BundleExists:
 			ts.Detail = "managed"
 		case ts.Managed && !rep.BundleExists:
 			ts.Detail = "managed (bundle missing)"
+		case managedCount > 0:
+			ts.Detail = "partial"
+			ts.PreservedCustom = configuredCount > managedCount
 		case configuredCount > 0:
 			ts.Detail = "custom"
 		default:
@@ -431,6 +436,15 @@ func (m *Manager) Apply(ctx context.Context, tools []string, fetchBundle func(co
 	}
 
 	if len(envNames) > 0 {
+		current, err := m.envStore().Read(envNames)
+		if err != nil {
+			return ApplyReport{}, fmt.Errorf("read CA settings before applying: %w", err)
+		}
+		for _, name := range envNames {
+			if v, exists := current[name]; exists && !m.samePath(v, bundlePath) {
+				return ApplyReport{}, fmt.Errorf("%s has a custom value; no CA variables were changed", name)
+			}
+		}
 		pemBytes, ferr := fetchOnce(ctx)
 		if ferr != nil {
 			return ApplyReport{}, ferr
@@ -586,25 +600,11 @@ func (m *Manager) Remove(ctx context.Context, tools []string) (RemoveReport, err
 		})
 	}
 
-	// Only delete ca-bundle.pem if NO other managed env var (or Git bundle config) still references it.
-	if bundleExistsRegular(bundlePath) {
-		stillInUse := false
-		if envMap, rerr := m.envStore().Read(allEnvVarNames(AllTools)); rerr == nil {
-			for _, v := range envMap {
-				if m.samePath(v, bundlePath) {
-					stillInUse = true
-					break
-				}
-			}
-		}
-		if !stillInUse {
-			if gst := m.gitMgr().Status(ctx); gst.Managed && gst.ManagedMode == "bundle" && m.samePath(gst.SSLCAInfo, bundlePath) {
-				stillInUse = true
-			}
-		}
-		if !stillInUse {
-			_ = os.Remove(bundlePath)
-			removedAny = true
+	if len(errs) == 0 {
+		deleted, releaseErr := m.releaseUnusedBundle(ctx, bundlePath)
+		removedAny = removedAny || deleted
+		if releaseErr != nil {
+			errs = append(errs, releaseErr.Error())
 		}
 	}
 
@@ -618,4 +618,47 @@ func (m *Manager) Remove(ctx context.Context, tools []string) (RemoveReport, err
 		rep.Message = "No NetworkHelper-managed dev-tool CA configuration found."
 	}
 	return rep, nil
+}
+
+// The only owner allowed to unlink the bundle is the component that can
+// inspect all consumers. An incomplete inspection never implies zero references.
+func (m *Manager) releaseUnusedBundle(ctx context.Context, path string) (bool, error) {
+	if !bundleExistsRegular(path) {
+		return false, nil
+	}
+	values, err := m.envStore().Read(allEnvVarNames(AllTools))
+	if err != nil {
+		return false, fmt.Errorf("preserved CA bundle; cannot verify tool references: %w", err)
+	}
+	for _, value := range values {
+		if m.samePath(value, path) {
+			return false, nil
+		}
+	}
+	git := m.gitMgr().Status(ctx)
+	if git.Error != "" || !git.GitAvailable {
+		return false, nil
+	}
+	if m.samePath(git.SSLCAInfo, path) {
+		return false, nil
+	}
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return false, fmt.Errorf("remove unused CA bundle: %w", err)
+	}
+	return true, nil
+}
+
+// RemoveGit is the Git-only CLI/TUI entry point. Preserve its existing result format.
+func RemoveGit(ctx context.Context, gm *gitca.Manager) (gitca.RemoveResult, error) {
+	res, err := gm.Remove(ctx)
+	if err != nil {
+		return res, err
+	}
+	m := &Manager{GitManager: gm, UserConfigDir: gm.UserConfigDir, GOOS: gm.GOOS}
+	path, err := m.BundlePath()
+	if err != nil {
+		return res, err
+	}
+	_, err = m.releaseUnusedBundle(ctx, path)
+	return res, err
 }

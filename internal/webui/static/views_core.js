@@ -13,7 +13,6 @@
     fmtBytes,
     formatShortTime,
     pickEarliestNextTime,
-    isValidPublicIP,
     isValidHostsIP,
     isValidHostsDomain,
     isValidLoopbackListen,
@@ -66,16 +65,7 @@
     },
   ];
 
-  const DEFAULT_CDN_PROVIDERS = [
-    { id: "cloudflare", name: "Cloudflare", sample: "104.16.132.229", defaultSource: "https://www.cloudflare.com/ips-v4" },
-    { id: "fastly", name: "Fastly", sample: "151.101.1.69", defaultSource: "https://api.fastly.com/public-ip-list" },
-    { id: "cloudfront", name: "AWS CloudFront", sample: "13.32.121.1", defaultSource: "https://d7uri8nf7uskq.cloudfront.net/tools/list-cloudfront-ips" },
-    { id: "akamai", name: "Akamai", sample: "23.32.240.1" },
-    { id: "gcore", name: "Gcore", sample: "92.223.64.1", defaultSource: "https://api.gcore.com/cdn/public-ip-list" },
-    { id: "bunny", name: "Bunny CDN", sample: "185.152.64.1", defaultSource: "https://api.bunny.net/system/edgeserverlist" },
-    { id: "google-gfe", name: "Google GFE", sample: "142.250.190.46", defaultSource: "https://www.gstatic.com/ipranges/goog.json" },
-    { id: "azure-frontdoor", name: "Azure Front Door", sample: "13.107.246.40" },
-  ];
+  const { DEFAULT_CDN_PROVIDERS } = W;
 
   function renderJobCardHtml(job) {
     if (!job || (job.status !== "running" && job.status !== "queued" && job.status !== "canceling")) {
@@ -223,7 +213,9 @@
     const rules = asArray(snap.rules);
     const enabledRules = rules.filter((r) => r.enabled).length;
     const safeBackups = asArray(state.backupsList);
-    const isActivated = Number(snap.hosts?.entryCount || 0) > 0;
+    const staticCount = Number(snap.hosts?.entryCount || 0);
+    const dynamicCount = Number(snap.hosts?.dynamicEntryCount || 0);
+    const isActivated = staticCount + dynamicCount > 0;
     const activeJob = snap.activeJob;
     const isWorking = activeJob && (activeJob.kind === "preview" || activeJob.kind === "apply");
     const hasActiveJob = Boolean(activeJob && (activeJob.status === "running" || activeJob.status === "queued" || activeJob.status === "canceling"));
@@ -397,9 +389,10 @@
               <div class="nh-flex-row" style="gap:10px">
                 ${statusBadgeHtml}
                 <span class="tabular-nums" style="font-size:12px;color:var(--muted)">${esc(snap.hosts?.writable ? t("home.writable") : t("home.readOnly"))}</span>
-                ${isActivated ? `<span class="tabular-nums nh-chip-in" style="font-size:12px;font-weight:500;color:var(--success)">· ${esc(t("home.entriesCount", { count: snap.hosts.entryCount }))}</span>` : ""}
+                ${isActivated ? `<span class="tabular-nums nh-chip-in" style="font-size:12px;font-weight:500;color:var(--success)">· ${esc(t("home.mappingCounts", { count: staticCount, dynamic: dynamicCount }))}</span>` : ""}
               </div>
               <p style="font-size:13.5px;color:var(--text-secondary);max-width:540px">${esc(modeDesc)}</p>
+              ${isActivated ? `<p style="font-size:12px;color:var(--muted)">${esc(t("home.restoreHint"))}</p>` : ""}
             </div>
             <div class="nh-flex-row" style="flex-shrink:0">${heroActionsHtml}</div>
           </div>
@@ -418,7 +411,7 @@
               <button type="button" class="nh-link-btn" id="btnHomeGoRules">${esc(t("home.viewAll"))}${icon("arrowUpRight", "", 12)}</button>
             </div>
             <div class="nh-metric-bottom">
-              <span class="nh-metric-num tabular-nums">${esc(snap.hosts?.entryCount || 0)}</span>
+              <span class="nh-metric-num tabular-nums">${esc(staticCount + dynamicCount)}</span>
               <span class="nh-metric-sub tabular-nums">${esc(t("home.rulesSummary", { enabled: enabledRules, total: rules.length }))}</span>
             </div>
           </div>
@@ -959,7 +952,7 @@
     `;
   }
 
-  function wireRulesDrawerEvents(container, rules) {
+  function wireRulesDrawerEvents(container, rules, rulesVersion) {
     container.querySelectorAll("[data-drawer-group]").forEach((btn) => {
       btn.onclick = () => {
         const name = btn.dataset.drawerGroup;
@@ -972,6 +965,7 @@
       cb.onclick = async (e) => {
         if (e && typeof e.stopPropagation === "function") e.stopPropagation();
         const group = cb.dataset.toggleGroup;
+        if (group === "*") return toast(t("rules.reservedGroup"), true);
         const enabled = cb.dataset.groupNext === "true";
         try {
           await api("POST", "/api/v1/rules/group-toggle", { group, enabled });
@@ -987,7 +981,7 @@
         const id = sw.dataset.toggleRule;
         const next = sw.getAttribute("aria-checked") !== "true";
         try {
-          await api("PATCH", `/api/v1/rules/${encodeURIComponent(id)}`, { enabled: next });
+          await api("PATCH", `/api/v1/rules/${encodeURIComponent(id)}`, { expectedVersion: rulesVersion, enabled: next });
           await loadSnapshot();
         } catch (err) {
           toast(t("toast.actionFailed", { error: err.message }), true);
@@ -1049,6 +1043,53 @@
         });
       };
     });
+  }
+
+  async function applyPreset(snap, preset, isBuiltin = false) {
+    const rules = asArray(snap?.rules);
+    if (!rules.length || !preset) return;
+    const ids = new Set(asArray(preset.ruleIds));
+    const groups = new Set(preset.groups || []);
+    const enabledRuleIds = [];
+    let enable = 0, disable = 0;
+    const matchedGroups = new Set();
+    const matchedIds = new Set();
+    for (const rule of rules) {
+      const group = rule.group || "Custom";
+      if (groups.has(group)) matchedGroups.add(group);
+      if (ids.has(rule.id)) matchedIds.add(rule.id);
+      const want = groups.has(group) || ids.has(rule.id);
+      if (want) enabledRuleIds.push(rule.id);
+      if (want && !rule.enabled) enable++;
+      if (!want && rule.enabled) disable++;
+    }
+    if (!enabledRuleIds.length) {
+      toast(t("rules.presetNoMatches"), true);
+      return;
+    }
+    const missing = isBuiltin ? 0 : groups.size - matchedGroups.size + ids.size - matchedIds.size;
+    const apply = async () => {
+      if (snap.info?.instanceId !== state.snapshot?.info?.instanceId || snap.rulesVersion !== state.snapshot?.rulesVersion) {
+        throw new Error(t("settings.draftExpired"));
+      }
+      if (enable || disable) {
+        if (!Number.isSafeInteger(snap.rulesVersion)) throw new Error(t("settings.draftExpired"));
+        await api("POST", "/api/v1/rules/selection", { expectedVersion: snap.rulesVersion, enabledRuleIds });
+        toast(t("toast.groupUpdated"));
+      }
+      await loadSnapshot();
+      return true;
+    };
+    if (missing) {
+      W.openConfirmDialog({
+        title: isBuiltin ? t(preset.labelKey) : preset.name,
+        description: t("rules.presetPreview", { enable, disable, missing }),
+        confirmLabel: t("common.apply"), cancelLabel: t("common.cancel"),
+        danger: Boolean(disable), onConfirm: apply,
+      });
+      return;
+    }
+    await apply();
   }
 
   function renderRulesPageView(root) {
@@ -1225,14 +1266,14 @@
 
     if (!isSubs) {
       const drawersHost = $("rulesDrawersHost");
-      if (drawersHost) wireRulesDrawerEvents(drawersHost, rules);
+      if (drawersHost) wireRulesDrawerEvents(drawersHost, rules, snap.rulesVersion);
 
       if ($("rulesSearchInput")) {
         $("rulesSearchInput").oninput = (e) => {
           state.rulesSearch = String(e?.target?.value ?? $("rulesSearchInput").value ?? "");
           if (drawersHost) {
             drawersHost.innerHTML = renderRulesListContent(snap);
-            wireRulesDrawerEvents(drawersHost, rules);
+            wireRulesDrawerEvents(drawersHost, rules, snap.rulesVersion);
           }
         };
       }
@@ -1252,7 +1293,7 @@
           });
           if (drawersHost) {
             drawersHost.innerHTML = renderRulesListContent(snap);
-            wireRulesDrawerEvents(drawersHost, rules);
+            wireRulesDrawerEvents(drawersHost, rules, snap.rulesVersion);
           }
         };
       });
@@ -1261,7 +1302,7 @@
           state.rulesSort = $("rulesSortSelect").value || "default";
           if (drawersHost) {
             drawersHost.innerHTML = renderRulesListContent(snap);
-            wireRulesDrawerEvents(drawersHost, rules);
+            wireRulesDrawerEvents(drawersHost, rules, snap.rulesVersion);
           }
         };
       }
@@ -1329,7 +1370,8 @@
           if (e && typeof e.stopPropagation === "function") e.stopPropagation();
           const pid = btn.dataset.deletePreset;
           if (!pid) return;
-          deleteCustomPreset(pid);
+          try { deleteCustomPreset(pid); }
+          catch (err) { toast(err.message, true); return; }
           toast(t("toast.presetDeleted"));
           if (W.renderView) W.renderView();
         };
@@ -1338,34 +1380,8 @@
         btn.onclick = async () => {
           const cp = loadCustomPresets().find((x) => x.id === btn.dataset.customPreset);
           if (!cp || rules.length === 0) return;
-          const idSet = new Set(asArray(cp.ruleIds));
-          const grpSet = new Set(asArray(cp.groups));
           try {
-            const byGroup = new Map();
-            for (const r of rules) {
-              const g = r.group || "Custom";
-              if (!byGroup.has(g)) byGroup.set(g, []);
-              byGroup.get(g).push(r);
-            }
-            for (const [gName, list] of byGroup.entries()) {
-              const wants = list.map((r) => idSet.has(r.id) || grpSet.has(gName));
-              const allWantSame = wants.every((w) => w === wants[0]);
-              if (allWantSame) {
-                const wantVal = wants[0];
-                if (list.some((r) => Boolean(r.enabled) !== wantVal)) {
-                  await api("POST", "/api/v1/rules/group-toggle", { group: gName, enabled: wantVal });
-                }
-              } else {
-                for (let i = 0; i < list.length; i++) {
-                  const r = list[i];
-                  if (Boolean(r.enabled) !== wants[i]) {
-                    await api("PATCH", `/api/v1/rules/${encodeURIComponent(r.id)}`, { enabled: wants[i] });
-                  }
-                }
-              }
-            }
-            toast(t("toast.groupUpdated"));
-            await loadSnapshot();
+            await applyPreset(snap, cp);
           } catch (e) {
             toast(t("toast.actionFailed", { error: e.message }), true);
           }
@@ -1380,22 +1396,8 @@
             if (preset.id === "all") {
               await api("POST", "/api/v1/rules/group-toggle", { group: "*", enabled: true });
             } else {
-              const groupStates = new Map();
-              for (const r of rules) {
-                const g = r.group || "Custom";
-                const st = groupStates.get(g) || { total: 0, enabled: 0 };
-                st.total += 1;
-                if (r.enabled) st.enabled += 1;
-                groupStates.set(g, st);
-              }
-              for (const [gName, st] of groupStates.entries()) {
-                const want = preset.groups.has(gName);
-                if (want && st.enabled < st.total) {
-                  await api("POST", "/api/v1/rules/group-toggle", { group: gName, enabled: true });
-                } else if (!want && st.enabled > 0) {
-                  await api("POST", "/api/v1/rules/group-toggle", { group: gName, enabled: false });
-                }
-              }
+              await applyPreset(snap, preset, true);
+              return;
             }
             toast(t("toast.groupUpdated"));
             await loadSnapshot();
@@ -1475,12 +1477,24 @@
   /* ==========================================================================
      3. PROXY VIEW
      ========================================================================== */
+  function configuredProviderIPs(snap) {
+    const probe = snap?.config?.probe;
+    const configured = { ...(probe?.cdnCustomIPs || {}) };
+    if (!probe) {
+      // Older snapshots exposed the custom lists only through runtime status.
+      for (const p of asArray(snap?.cloudflare?.providers)) {
+        if (p.customIps?.length) configured[p.id] = p.customIps;
+      }
+    }
+    const cloudflare = probe ? probe.cloudflareCustomIPs : snap?.cloudflare?.customIps;
+    if (!configured.cloudflare && cloudflare?.length) configured.cloudflare = cloudflare;
+    return configured;
+  }
+
   function buildProviderList(snap) {
     const cf = snap.cloudflare || {};
     const fromCore = asArray(cf.providers);
-    const cfgCdnMap = (snap.config?.probe?.cdnCustomIPs && typeof snap.config.probe.cdnCustomIPs === "object")
-      ? snap.config.probe.cdnCustomIPs
-      : {};
+    const cfgCdnMap = configuredProviderIPs(snap);
     let list;
     if (fromCore.length > 0) {
       list = fromCore.map((p) => {
@@ -1489,7 +1503,7 @@
           ...p,
           source: typeof p.source === "string" ? p.source : (meta?.defaultSource || ""),
           origin: typeof p.origin === "string" ? p.origin : "builtin",
-          customIps: Array.isArray(p.customIps) ? p.customIps : asArray(cfgCdnMap[p.id]),
+          customIps: asArray(cfgCdnMap[p.id]),
           sampleIps: asArray(p.sampleIps),
         };
       });
@@ -1502,7 +1516,7 @@
               source: cf.source || meta.defaultSource || "",
               origin: cf.origin || "builtin",
               poolSize: cf.poolSize || 0,
-              customIps: asArray(cf.customIps).length ? asArray(cf.customIps) : asArray(cfgCdnMap.cloudflare),
+              customIps: asArray(cfgCdnMap.cloudflare),
               sampleIps: asArray(cf.sampleIps),
               updatedAt: cf.updatedAt,
               lastError: cf.lastError,
@@ -1579,7 +1593,7 @@
 
     const providers = buildProviderList(snap);
     const activeProvider = providers.find((item) => item.id === state.cdnProviderTab) || providers[0];
-    const customIps = asArray(activeProvider.customIps);
+    const customIps = [...asArray(activeProvider.customIps)];
     const metaSample = DEFAULT_CDN_PROVIDERS.find((m) => m.id === activeProvider.id)?.sample || "104.16.132.229";
     const sampleIp = activeProvider.sampleIps?.[0] || metaSample;
     const providerOrigin = String(activeProvider.origin || "builtin").toLowerCase();
@@ -1587,9 +1601,21 @@
     const originLabel = providerOrigin === "remote" ? t("proxy.originRemote") : (providerOrigin === "cache" ? t("proxy.originCache") : t("proxy.originBuiltin"));
     const providerSource = String(activeProvider.source || "").trim();
     const providerUpdated = formatShortTime(activeProvider.updatedAt);
-    const cfgForwardListen = String(snap.config?.proxy?.forwardListen ?? p.forwardListen ?? "").trim();
-    const cfgExtraPorts = asArray(snap.config?.proxy?.extraPorts ?? p.extraPorts).filter((n) => Number.isInteger(Number(n)) && Number(n) > 0);
-    const cfgBlockQuic = typeof snap.config?.proxy?.blockQuic === "boolean" ? snap.config.proxy.blockQuic : Boolean(p.blockQuic);
+    const listenerValues = (snapshot) => {
+      if (!snapshot) return null;
+      const cfg = snapshot.config?.proxy || snapshot.proxy || {};
+      return {
+        proxyForwardListen: String(cfg.forwardListen || "").trim(),
+        proxyExtraPorts: asArray(cfg.extraPorts).map(Number).filter((n) => Number.isInteger(n) && n > 0),
+        proxyBlockQuic: Boolean(cfg.blockQuic),
+      };
+    };
+    const listenerDraft = state.proxyNetDraft || {
+      baseVersion: snap.configVersion, baseValues: listenerValues(snap), instanceId: snap.info?.instanceId,
+    };
+    const cfgForwardListen = listenerDraft.raw?.forward ?? listenerDraft.baseValues.proxyForwardListen;
+    const cfgExtraPorts = listenerDraft.baseValues.proxyExtraPorts;
+    const cfgBlockQuic = listenerDraft.raw?.quic ?? listenerDraft.baseValues.proxyBlockQuic;
     const ffPolicy = state.firefoxPolicy;
 
     const caHints = [
@@ -1689,7 +1715,7 @@
               </label>
               <label class="nh-field">
                 <span class="nh-field-label">${esc(t("proxy.extraPortsLabel"))}</span>
-                <input id="proxyExtraPorts" class="nh-input nh-input-sm mono" value="${esc(cfgExtraPorts.join(", "))}" placeholder="8443, 9443" />
+                <input id="proxyExtraPorts" class="nh-input nh-input-sm mono" value="${esc(listenerDraft.raw?.extra ?? cfgExtraPorts.join(", "))}" placeholder="8443, 9443" />
                 <span style="font-size:11px;color:var(--muted)">${esc(t("proxy.extraPortsHint"))}</span>
               </label>
             </div>
@@ -1704,6 +1730,7 @@
             </div>
             <div id="proxyNetError" class="nh-alert nh-alert-danger ${state.proxyNetError ? "" : "hidden"}" role="alert">${esc(state.proxyNetError)}</div>
             <div class="nh-flex-row" style="justify-content:flex-end;padding-top:6px;border-top:1px solid var(--divider)">
+              <button type="button" class="nh-btn nh-btn-ghost nh-btn-sm" id="btnProxyNetDiscard">${esc(t("common.discard"))}</button>
               <button type="button" class="nh-btn nh-btn-primary nh-btn-sm" id="btnProxyNetSave">${icon("save", "", 13)}<span>${esc(t("common.save"))}</span></button>
             </div>
           </div>
@@ -1943,8 +1970,30 @@
     if ($("btnProxyRestartBanner")) $("btnProxyRestartBanner").onclick = doRestart;
 
     // Phase-3 Forward Proxy, Extra Ports & Block QUIC
+    const captureListenerDraft = () => {
+      const raw = {
+        forward: $("proxyForwardListen").value,
+        extra: $("proxyExtraPorts").value,
+        quic: $("proxyBlockQuic").getAttribute("aria-checked") === "true",
+      };
+      const base = listenerDraft.baseValues;
+      listenerDraft.raw = raw;
+      const dirty = raw.forward !== base.proxyForwardListen || raw.extra !== base.proxyExtraPorts.join(", ") || raw.quic !== base.proxyBlockQuic;
+      state.proxyNetDraft = dirty ? listenerDraft : null;
+      W.updateDirtyIndicators();
+    };
+    for (const id of ["proxyForwardListen", "proxyExtraPorts"]) {
+      if ($(id)) $(id).addEventListener("input", captureListenerDraft);
+    }
+    if ($("btnProxyNetDiscard")) $("btnProxyNetDiscard").onclick = () => {
+      state.proxyNetDraft = null;
+      state.proxyNetError = "";
+      W.updateDirtyIndicators();
+      if (W.renderView) W.renderView();
+    };
     if ($("btnToggleProxyListeners")) {
       $("btnToggleProxyListeners").onclick = () => {
+        if (state.proxyListenersOpen) captureListenerDraft();
         state.proxyListenersOpen = !state.proxyListenersOpen;
         if (W.renderView) W.renderView();
       };
@@ -1953,6 +2002,7 @@
       $("proxyBlockQuic").onclick = () => {
         const next = $("proxyBlockQuic").getAttribute("aria-checked") !== "true";
         $("proxyBlockQuic").setAttribute("aria-checked", next ? "true" : "false");
+        captureListenerDraft();
       };
     }
     if ($("btnProxyNetSave")) {
@@ -1994,12 +2044,12 @@
         const blockQuic = $("proxyBlockQuic")?.getAttribute("aria-checked") === "true";
         showErr("");
         try {
-          await api("PATCH", "/api/v1/config", {
-            expectedVersion: state.snapshot?.configVersion,
-            proxyForwardListen: fwdVal,
-            proxyExtraPorts: extraPorts,
-            proxyBlockQuic: blockQuic,
-          });
+          captureListenerDraft();
+          await W.patchDraft("/api/v1/config", listenerDraft, {
+            proxyForwardListen: fwdVal, proxyExtraPorts: extraPorts, proxyBlockQuic: blockQuic,
+          }, (snapshot) => snapshot?.configVersion, listenerValues);
+          state.proxyNetDraft = null;
+          W.updateDirtyIndicators();
           toast(t("toast.proxyUpdated"));
           await loadSnapshot();
         } catch (e) {
@@ -2216,22 +2266,41 @@
     }
 
     // CDN Edge IP provider tabs & mutation
-    const saveProviderIps = async (nextList) => {
-      const nextMap = {};
-      for (const prov of providers) {
-        const list = prov.id === activeProvider.id ? nextList : asArray(prov.customIps);
-        if (list.length > 0) nextMap[prov.id] = [...list];
+    const saveProviderIp = async (ip, remove = false) => {
+      const id = activeProvider.id;
+      // Core replaces the entire map. Derive both the map and its version from
+      // one current snapshot, then replay only this single add/remove on 409.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const current = state.snapshot;
+        if (snap.info?.instanceId !== current?.info?.instanceId || !Number.isSafeInteger(current?.configVersion)) {
+          throw new Error(t("settings.draftExpired"));
+        }
+        const nextMap = configuredProviderIPs(current);
+        const ips = asArray(nextMap[id]);
+        if (ips.includes(ip) !== remove) {
+          if (remove) await loadSnapshot();
+          return remove;
+        }
+        if (!W.valuesEqual(customIps, ips)) {
+          // Other providers are independent. A changed target must be shown to
+          // the user before retrying the operation, preserving the typed IP.
+          if (W.renderView) W.renderView();
+          throw new Error(t("proxy.edgeIpsChanged", { provider: activeProvider.name }));
+        }
+        const nextList = remove ? ips.filter((item) => item !== ip) : [...ips, ip];
+        if (nextList.length) nextMap[id] = nextList;
+        else delete nextMap[id];
+        const patch = { expectedVersion: current.configVersion, cdnCustomIPs: nextMap };
+        if (id === "cloudflare") patch.cloudflareCustomIPs = nextList;
+        try {
+          await api("PATCH", "/api/v1/config", patch);
+          toast(t("toast.edgeIpsUpdated", { provider: activeProvider.name }));
+          await loadSnapshot();
+          return true;
+        } catch (err) {
+          if (attempt || !W.isVersionConflictError(err) || !(await loadSnapshot(true))) throw err;
+        }
       }
-      const patch = {
-        expectedVersion: state.snapshot?.configVersion,
-        cdnCustomIPs: nextMap,
-      };
-      if (activeProvider.id === "cloudflare") {
-        patch.cloudflareCustomIPs = nextList;
-      }
-      await api("PATCH", "/api/v1/config", patch);
-      toast(t("toast.edgeIpsUpdated", { provider: activeProvider.name }));
-      await loadSnapshot();
     };
 
     root.querySelectorAll("[data-cdn-tab]").forEach((btn) => {
@@ -2248,16 +2317,8 @@
       const raw = String(inp?.value ?? state.proxyNewIp ?? "").trim();
       state.proxyNewIp = raw;
       if (!raw) return;
-      if (!isValidPublicIP(raw)) {
+      if (!W.isValidProviderIP(activeProvider.id, raw)) {
         state.proxyIpError = t("proxy.edgeIpInvalid");
-        if ($("proxyEdgeIpError")) {
-          $("proxyEdgeIpError").textContent = state.proxyIpError;
-          $("proxyEdgeIpError").classList.remove("hidden");
-        }
-        return;
-      }
-      if (customIps.includes(raw)) {
-        state.proxyIpError = t("proxy.edgeIpDuplicate");
         if ($("proxyEdgeIpError")) {
           $("proxyEdgeIpError").textContent = state.proxyIpError;
           $("proxyEdgeIpError").classList.remove("hidden");
@@ -2267,7 +2328,14 @@
       state.proxyIpError = "";
       if ($("proxyEdgeIpError")) $("proxyEdgeIpError").classList.add("hidden");
       try {
-        await saveProviderIps([...customIps, raw]);
+        if (!(await saveProviderIp(raw))) {
+          state.proxyIpError = t("proxy.edgeIpDuplicate");
+          if ($("proxyEdgeIpError")) {
+            $("proxyEdgeIpError").textContent = state.proxyIpError;
+            $("proxyEdgeIpError").classList.remove("hidden");
+          }
+          return;
+        }
         state.proxyNewIp = "";
         if (W.renderView) W.renderView();
       } catch (e) {
@@ -2292,7 +2360,7 @@
       btn.onclick = async () => {
         const ip = btn.dataset.removeEdgeIp;
         try {
-          await saveProviderIps(customIps.filter((x) => x !== ip));
+          await saveProviderIp(ip, true);
         } catch (e) {
           toast(t("toast.actionFailed", { error: e.message }), true);
         }

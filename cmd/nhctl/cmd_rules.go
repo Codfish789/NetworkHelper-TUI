@@ -89,6 +89,7 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 		}
 		id := rest[0]
 		var target bool
+		var expected *int64
 		if len(rest) == 2 {
 			v, berr := parseBoolStrict("enabled", rest[1])
 			if berr != nil {
@@ -102,6 +103,7 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 				fmt.Fprintf(os.Stderr, "rules toggle error: %s\n", termutil.Sanitize(err.Error()))
 				return 1
 			}
+			expected = &cur.Version
 			found := false
 			for _, r := range cur.Rules {
 				if r.ID == id {
@@ -115,7 +117,7 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 				return 1
 			}
 		}
-		resp, err := cli.PatchRule(ctx, id, client.RulePatch{Enabled: &target})
+		resp, err := cli.PatchRule(ctx, id, client.RulePatch{Enabled: &target, ExpectedVersion: expected})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "rules toggle error: %s\n", termutil.Sanitize(err.Error()))
 			return 1
@@ -170,7 +172,7 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 			fmt.Fprintf(os.Stderr, "unexpected rules add arguments: %v\n", fs.Args())
 			return 2
 		}
-		domList := splitCSV(*domains)
+		domList := client.SplitRulePatterns(*domains)
 		if strings.TrimSpace(*id) == "" || len(domList) == 0 {
 			fmt.Fprintln(os.Stderr, "usage: nhctl rules add --id <id> --domains <d1,d2> [--name ...] [--group Custom] [--exclude <d1,d2>] [--resolve-domains <d1,d2>] [--static-ips <ip1,ip2>] [--port <n>] [--probe-url <url>] [--force-cloudflare] [--note ...] [--enabled=true|false]")
 			return 2
@@ -181,7 +183,7 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 			return 2
 		}
 		var validExcl []string
-		if rawExcl := splitCSV(*exclude); len(rawExcl) > 0 {
+		if rawExcl := client.SplitRulePatterns(*exclude); len(rawExcl) > 0 {
 			var eerr error
 			validExcl, eerr = validateRuleDomainPatterns("--exclude", rawExcl)
 			if eerr != nil {
@@ -234,7 +236,8 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 		cdnProvider := fs.String("cdn-provider", "", "CDN provider override ('-' to clear)")
 		customSNI := fs.String("custom-sni", "", "Custom SNI hostname ('-' to clear)")
 		exclude := fs.String("exclude", "", "Comma-separated excluded domains ('-' to clear)")
-		tlsCheckStr := fs.String("tls-check", "", "Override TLS check (true|false)")
+		tlsCheckStr := fs.String("tls-check", "", "Override TLS check (true|false|inherit)")
+		expectedVersion := fs.Int64("expected-version", 0, "Reject edits against a different rules version")
 		if err := fs.Parse(flagArgs); err != nil {
 			return 2
 		}
@@ -242,12 +245,19 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 		if id == "" && fs.NArg() == 1 {
 			id = strings.TrimSpace(fs.Arg(0))
 		} else if (id != "" && fs.NArg() > 0) || (id == "" && fs.NArg() != 1) {
-			fmt.Fprintln(os.Stderr, "usage: nhctl rules patch <id> [--sni-mode M] [--mode M] [--prefer-family F] [--cdn-provider P] [--custom-sni S] [--exclude DOMAINS] [--tls-check true|false] [--port N]")
+			fmt.Fprintln(os.Stderr, "usage: nhctl rules patch <id> [--sni-mode M] [--mode M] [--prefer-family F] [--cdn-provider P] [--custom-sni S] [--exclude DOMAINS] [--tls-check true|false|inherit] [--expected-version N] [--port N]")
 			return 2
 		}
 		visited := map[string]bool{}
 		fs.Visit(func(f *flag.Flag) { visited[f.Name] = true })
 		var patch client.RulePatch
+		if visited["expected-version"] {
+			if *expectedVersion < 0 {
+				fmt.Fprintln(os.Stderr, "--expected-version must be non-negative")
+				return 2
+			}
+			patch.ExpectedVersion = expectedVersion
+		}
 		changed := false
 		if visited["name"] {
 			v := strings.TrimSpace(*name)
@@ -260,7 +270,7 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 			changed = true
 		}
 		if visited["domains"] {
-			d := splitCSV(*domains)
+			d := client.SplitRulePatterns(*domains)
 			if len(d) == 0 {
 				fmt.Fprintln(os.Stderr, "rules patch error: --domains must contain at least one domain")
 				return 2
@@ -401,7 +411,7 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 		if visited["exclude"] {
 			var list []string
 			if strings.TrimSpace(*exclude) != "-" {
-				rawList := splitCSV(*exclude)
+				rawList := client.SplitRulePatterns(*exclude)
 				validExcl, eerr := validateRuleDomainPatterns("--exclude", rawList)
 				if eerr != nil {
 					fmt.Fprintf(os.Stderr, "rules patch error: %s\n", termutil.Sanitize(eerr.Error()))
@@ -416,12 +426,16 @@ func runRulesCommand(ctx context.Context, cli *client.Client, args []string, asJ
 			changed = true
 		}
 		if visited["tls-check"] {
-			b, berr := parseBoolStrict("tls-check", *tlsCheckStr)
-			if berr != nil {
-				fmt.Fprintf(os.Stderr, "rules patch error: %v\n", berr)
-				return 2
+			if strings.EqualFold(strings.TrimSpace(*tlsCheckStr), "inherit") || strings.TrimSpace(*tlsCheckStr) == "-" {
+				patch.ClearTLSCheck = true
+			} else {
+				b, berr := parseBoolStrict("tls-check", *tlsCheckStr)
+				if berr != nil {
+					fmt.Fprintln(os.Stderr, "--tls-check must be true, false or inherit")
+					return 2
+				}
+				patch.TLSCheck = &b
 			}
-			patch.TLSCheck = &b
 			changed = true
 		}
 		if !changed {

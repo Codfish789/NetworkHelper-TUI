@@ -55,7 +55,7 @@ _nhctl_completions() {
     local global_flags="` + completionGlobalFlags + `"
 
     if [[ ${cur} == -* ]]; then
-        COMPREPLY=( $(compgen -W "${global_flags} --fresh --speed --commit --force --from-backup --initial --all --yes --file -o --out --bundle --id --cancel --listen --base-path --pubkey --show --limit --clear --enabled --provider --url --token-file --chat-id --events --cooldown --out-dir --hosts --sni-mode --mode --prefer-family --cdn-provider --custom-sni --exclude --tls-check --port" -- "${cur}") )
+        COMPREPLY=( $(compgen -W "${global_flags} --fresh --speed --commit --force --from-backup --initial --all --yes --file -o --out --bundle --id --cancel --listen --base-path --pubkey --show --limit --clear --enabled --provider --url --token-file --chat-id --events --cooldown --out-dir --hosts --sni-mode --mode --prefer-family --cdn-provider --custom-sni --exclude --tls-check --expected-version --port" -- "${cur}") )
         return 0
     fi
 
@@ -381,7 +381,7 @@ const powershellCompletionScript = `# PowerShell completion for nhctl
 Register-ArgumentCompleter -Native -CommandName nhctl -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
     $commands = @('tui','webui','status','mode','doctor','diagnose','history','alerts','health','logs','support-bundle','test','probe','preview','apply','restore','hosts','backups','audit','rules','sub','config','proxy','redirect','resolvers','dns','net','scheduler','cf','ip-update','speed-test','ca','jobs','metrics','state','service','core','update','completion','version','help')
-    $globalFlags = @('--core-url','--allow-insecure-core-url','--core-ipc','--secret-file','--data-dir','--core-bin','--lang','--timeout','--json','--webui-listen','--webui-base-path','--allow-lan','--webui-trust-proxy','--webui-auth','--webui-token-file','--webui-tls-cert','--webui-tls-key','--help','--version','--fresh','--speed','--commit','--force','--from-backup','--initial','--all','--yes','--file','-o','--out','--bundle','--id','--cancel','--listen','--base-path','--pubkey','--show','--limit','--clear','--enabled','--provider','--url','--token-file','--chat-id','--events','--cooldown','--out-dir','--hosts','--sni-mode','--mode','--prefer-family','--cdn-provider','--custom-sni','--exclude','--tls-check','--port')
+    $globalFlags = @('--core-url','--allow-insecure-core-url','--core-ipc','--secret-file','--data-dir','--core-bin','--lang','--timeout','--json','--webui-listen','--webui-base-path','--allow-lan','--webui-trust-proxy','--webui-auth','--webui-token-file','--webui-tls-cert','--webui-tls-key','--help','--version','--fresh','--speed','--commit','--force','--from-backup','--initial','--all','--yes','--file','-o','--out','--bundle','--id','--cancel','--listen','--base-path','--pubkey','--show','--limit','--clear','--enabled','--provider','--url','--token-file','--chat-id','--events','--cooldown','--out-dir','--hosts','--sni-mode','--mode','--prefer-family','--cdn-provider','--custom-sni','--exclude','--tls-check','--expected-version','--port')
     $tokens = @($commandAst.CommandElements | Select-Object -Skip 1 | ForEach-Object { $_.Extent.Text } | Where-Object { $_ -and $_ -notlike '-*' })
     if ($wordToComplete -and $tokens.Count -gt 0 -and $tokens[-1] -eq $wordToComplete) {
         if ($tokens.Count -eq 1) { $tokens = @() } else { $tokens = $tokens[0..($tokens.Count - 2)] }

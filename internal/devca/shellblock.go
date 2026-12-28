@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 )
@@ -35,9 +36,16 @@ func unquoteShellValue(raw string) string {
 	}
 	if len(s) >= 2 && s[0] == '"' && s[len(s)-1] == '"' {
 		inner := s[1 : len(s)-1]
-		inner = strings.ReplaceAll(inner, `\"`, `"`)
-		inner = strings.ReplaceAll(inner, `\\`, `\`)
-		return inner
+		// Legacy Desktop profiles used POSIX double quotes. A single
+		// pass matters when a literal backslash precedes a dollar sign.
+		var value strings.Builder
+		for i := 0; i < len(inner); i++ {
+			if inner[i] == '\\' && i+1 < len(inner) && strings.ContainsRune("\\\"$`", rune(inner[i+1])) {
+				i++
+			}
+			value.WriteByte(inner[i])
+		}
+		return value.String()
 	}
 	return s
 }
@@ -49,19 +57,93 @@ func detectLineEnding(s string) string {
 	return "\n"
 }
 
-func findManagedBlockBounds(lines []string) (startIdx, endIdx int, found bool) {
-	startIdx = -1
-	for i, ln := range lines {
-		trimmed := strings.TrimSpace(ln)
-		if startIdx < 0 && trimmed == BlockBegin {
-			startIdx = i
-			continue
-		}
-		if startIdx >= 0 && trimmed == BlockEnd {
-			return startIdx, i, true
+// Only rewrite assignments produced by the two clients. If an interrupted
+// edit left unknown lines or duplicate markers, preserve the whole profile.
+var shellAssignment = regexp.MustCompile(`^export [A-Za-z_][A-Za-z_0-9]*=(?:'(?:[^']|'\\'')*'|"(?:[^"\\]|\\.)*"|[a-zA-Z0-9/._:+-]+)$`)
+var shellKey = regexp.MustCompile(`^(?:NODE_EXTRA_CA_CERTS|REQUESTS_CA_BUNDLE|SSL_CERT_FILE|CARGO_HTTP_CAINFO)$`)
+var profileAssignment = regexp.MustCompile(`^(?:export[ \t]+)?(NODE_EXTRA_CA_CERTS|REQUESTS_CA_BUNDLE|SSL_CERT_FILE|CARGO_HTTP_CAINFO)=(.*)$`)
+
+// An unescaped expansion in an existing double-quoted assignment is not a
+// literal path. Re-quoting it with single quotes would change its meaning.
+func literalAssignment(line string) bool {
+	if !shellAssignment.MatchString(line) {
+		return false
+	}
+	_, value, _ := strings.Cut(line, "=")
+	if !strings.HasPrefix(value, "\"") {
+		return true
+	}
+	for i := 1; i < len(value)-1; i++ {
+		switch value[i] {
+		case '\\':
+			i++
+		case '$', 0x60:
+			return false
 		}
 	}
-	return -1, -1, false
+	return true
+}
+
+// Include unmanaged declarations when checking for a conflicting value or
+// an outstanding bundle reference. Never edit lines outside the marked block.
+func externalProfileValues(lines []string, start, end int, names map[string]bool) (map[string]string, error) {
+	out := map[string]string{}
+	for i, ln := range lines {
+		if start >= 0 && i >= start && i <= end {
+			continue
+		}
+		parts := profileAssignment.FindStringSubmatch(strings.TrimSpace(ln))
+		if parts == nil || !names[parts[1]] {
+			continue
+		}
+		key := parts[1]
+		if !literalAssignment("export " + key + "=" + parts[2]) {
+			return nil, fmt.Errorf("cannot verify existing %s outside networkhelper-ca block", key)
+		}
+		val := unquoteShellValue(parts[2])
+		if old, exists := out[key]; exists && old != val {
+			return nil, fmt.Errorf("conflicting %s declarations in shell profile", key)
+		}
+		out[key] = val
+	}
+	return out, nil
+}
+
+func managedBlockBounds(lines []string) (int, int, error) {
+	start, end := -1, -1
+	seen := map[string]bool{}
+	malformed := errors.New("invalid networkhelper-ca block: repair duplicate or unmatched markers and unexpected lines before retrying")
+	for i, ln := range lines {
+		line := strings.TrimSpace(ln)
+		switch line {
+		case BlockBegin:
+			if start != -1 {
+				return -1, -1, malformed
+			}
+			start = i
+		case BlockEnd:
+			if start == -1 || end != -1 {
+				return -1, -1, malformed
+			}
+			end = i
+		default:
+			if start == -1 || end != -1 || line == "" {
+				continue
+			}
+			k, v, ok := parseExportLine(line)
+			if !ok || !shellKey.MatchString(k) || !literalAssignment(line) || seen[k] || strings.TrimSpace(v) == "" {
+				return -1, -1, malformed
+			}
+			if _, err := ShellSingleQuote(v); err != nil {
+				return -1, -1, malformed
+			}
+			seen[k] = true
+		}
+	}
+	if start >= 0 && end < 0 {
+		return -1, -1, malformed
+	}
+	return start, end, nil
 }
 
 func parseExportLine(line string) (key, val string, ok bool) {
@@ -86,8 +168,8 @@ func ParseManagedShellBlock(content string) map[string]string {
 	out := map[string]string{}
 	normalized := strings.ReplaceAll(content, "\r\n", "\n")
 	lines := strings.Split(normalized, "\n")
-	start, end, found := findManagedBlockBounds(lines)
-	if !found {
+	start, end, err := managedBlockBounds(lines)
+	if err != nil || start < 0 {
 		return out
 	}
 	for i := start + 1; i < end; i++ {
@@ -109,6 +191,9 @@ func formatManagedBlockLines(vars map[string]string) ([]string, error) {
 	lines := make([]string, 0, len(keys)+2)
 	lines = append(lines, BlockBegin)
 	for _, k := range keys {
+		if !shellKey.MatchString(k) {
+			return nil, errors.New("invalid environment variable name")
+		}
 		q, err := ShellSingleQuote(vars[k])
 		if err != nil {
 			return nil, err
@@ -125,9 +210,27 @@ func MergeManagedShellBlock(content string, updates map[string]string) (string, 
 	eol := detectLineEnding(content)
 	normalized := strings.ReplaceAll(content, "\r\n", "\n")
 
+	start, end, err := managedBlockBounds(strings.Split(normalized, "\n"))
+	if err != nil {
+		return content, err
+	}
+	keys := map[string]bool{}
+	for key := range updates {
+		keys[key] = true
+	}
+	external, err := externalProfileValues(strings.Split(normalized, "\n"), start, end, keys)
+	if err != nil {
+		return content, err
+	}
+	for key := range external {
+		return content, fmt.Errorf("refusing to shadow existing %s outside networkhelper-ca block", key)
+	}
 	merged := ParseManagedShellBlock(normalized)
 	for k, v := range updates {
 		if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+			if old, ok := merged[k]; ok && old != v {
+				return content, fmt.Errorf("refusing to overwrite existing %s in shell profile", k)
+			}
 			merged[k] = v
 		}
 	}
@@ -143,7 +246,7 @@ func MergeManagedShellBlock(content string, updates map[string]string) (string, 
 	hasTrailingNL := strings.HasSuffix(normalized, "\n")
 	body := strings.TrimSuffix(normalized, "\n")
 	lines := strings.Split(body, "\n")
-	if start, end, found := findManagedBlockBounds(lines); found {
+	if start >= 0 {
 		out := make([]string, 0, len(lines)-(end-start+1)+len(blockLines))
 		out = append(out, lines[:start]...)
 		out = append(out, blockLines...)
@@ -173,8 +276,8 @@ func RemoveManagedShellVars(content string, removeKeys []string, expectedPath st
 	body := strings.TrimSuffix(normalized, "\n")
 	lines := strings.Split(body, "\n")
 
-	start, end, found := findManagedBlockBounds(lines)
-	if !found {
+	start, end, err := managedBlockBounds(lines)
+	if err != nil || start < 0 {
 		return content, nil, nil, false
 	}
 
@@ -290,7 +393,7 @@ func targetShellProfilePaths(homeDir string, forApply bool) ([]string, error) {
 }
 
 // ReadShellProfileFiles reads managed variables from ~/.profile (and existing ~/.zshrc / ~/.bashrc)
-// with fallback to process environment for visibility.
+// and refuses ambiguous or incomplete state instead of inferring zero references.
 func ReadShellProfileFiles(homeDir string, names []string) (map[string]string, error) {
 	out := make(map[string]string, len(names))
 	targets, err := targetShellProfilePaths(homeDir, false)
@@ -306,14 +409,75 @@ func ReadShellProfileFiles(homeDir string, names []string) (map[string]string, e
 		if rerr != nil {
 			return nil, rerr
 		}
+		lines := strings.Split(string(raw), "\n")
+		start, end, err := managedBlockBounds(lines)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", p, err)
+		}
+		external, err := externalProfileValues(lines, start, end, nameSet)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", p, err)
+		}
 		parsed := ParseManagedShellBlock(string(raw))
+		for key, value := range external {
+			if managed, exists := parsed[key]; exists && managed != value {
+				return nil, fmt.Errorf("conflicting %s inside and outside the managed block in %s", key, p)
+			}
+			parsed[key] = value
+		}
 		for k, v := range parsed {
-			if nameSet[k] && out[k] == "" {
+			if nameSet[k] {
+				if old, exists := out[k]; exists && old != v {
+					return nil, fmt.Errorf("inconsistent %s in shell profiles", k)
+				}
 				out[k] = v
 			}
 		}
 	}
 	return out, nil
+}
+
+type profileEdit struct {
+	path, original, next string
+	mode                 os.FileMode
+	existed              bool
+}
+
+// Validate every target before the first write and refuse to clobber an
+// intervening manual edit. Each replacement is atomic within its directory.
+func writeProfileEdits(edits []profileEdit) ([]string, error) {
+	var updated []string
+	for _, edit := range edits {
+		if len(edit.next) > maxProfileBytes {
+			return nil, fmt.Errorf("profile file %s would exceed %d bytes", edit.path, maxProfileBytes)
+		}
+	}
+	for _, edit := range edits {
+		info, exists, err := checkRegularNoSymlink(edit.path)
+		if err != nil {
+			return updated, err
+		}
+		if exists != edit.existed || (exists && info.Mode().Perm() != edit.mode) {
+			return updated, fmt.Errorf("profile %s changed during update", edit.path)
+		}
+		if exists {
+			cur, err := os.ReadFile(edit.path)
+			if err != nil {
+				return updated, err
+			}
+			if string(cur) != edit.original {
+				return updated, fmt.Errorf("profile %s changed during update", edit.path)
+			}
+			if edit.next == edit.original {
+				continue
+			}
+		}
+		if err := atomicWriteFileNoFollow(edit.path, []byte(edit.next), edit.mode); err != nil {
+			return updated, err
+		}
+		updated = append(updated, edit.path)
+	}
+	return updated, nil
 }
 
 // ApplyShellProfileFiles atomically updates marked blocks in ~/.profile and any existing ~/.zshrc / ~/.bashrc.
@@ -322,7 +486,7 @@ func ApplyShellProfileFiles(homeDir string, vars map[string]string) ([]string, e
 	if err != nil {
 		return nil, err
 	}
-	updated := make([]string, 0, len(targets))
+	edits := make([]profileEdit, 0, len(targets))
 	for _, p := range targets {
 		info, exists, cerr := checkRegularNoSymlink(p)
 		if cerr != nil {
@@ -336,20 +500,15 @@ func ApplyShellProfileFiles(homeDir string, vars map[string]string) ([]string, e
 				return nil, rerr
 			}
 			orig = string(raw)
-			if perm := info.Mode().Perm(); perm != 0 {
-				mode = perm
-			}
+			mode = info.Mode().Perm()
 		}
 		next, merr := MergeManagedShellBlock(orig, vars)
 		if merr != nil {
-			return nil, merr
+			return nil, fmt.Errorf("%s: %w", p, merr)
 		}
-		if werr := atomicWriteFileNoFollow(p, []byte(next), mode); werr != nil {
-			return nil, werr
-		}
-		updated = append(updated, p)
+		edits = append(edits, profileEdit{p, orig, next, mode, exists})
 	}
-	return updated, nil
+	return writeProfileEdits(edits)
 }
 
 // RemoveShellProfileFiles atomically removes matching managed exports from ~/.profile, ~/.zshrc, and ~/.bashrc.
@@ -358,6 +517,7 @@ func RemoveShellProfileFiles(homeDir string, names []string, expectedPath string
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	var edits []profileEdit
 	remSeen := map[string]bool{}
 	presSeen := map[string]bool{}
 	for _, p := range files {
@@ -372,6 +532,9 @@ func RemoveShellProfileFiles(homeDir string, names []string, expectedPath string
 		if rerr != nil {
 			return nil, nil, nil, rerr
 		}
+		if _, _, err := managedBlockBounds(strings.Split(string(raw), "\n")); err != nil {
+			return nil, nil, nil, fmt.Errorf("%s: %w", p, err)
+		}
 		next, rem, pres, changed := RemoveManagedShellVars(string(raw), names, expectedPath, samePath)
 		for _, k := range rem {
 			remSeen[k] = true
@@ -380,15 +543,12 @@ func RemoveShellProfileFiles(homeDir string, names []string, expectedPath string
 			presSeen[k] = true
 		}
 		if changed {
-			mode := os.FileMode(0o644)
-			if perm := info.Mode().Perm(); perm != 0 {
-				mode = perm
-			}
-			if werr := atomicWriteFileNoFollow(p, []byte(next), mode); werr != nil {
-				return nil, nil, nil, werr
-			}
-			targets = append(targets, p)
+			edits = append(edits, profileEdit{p, string(raw), next, info.Mode().Perm(), true})
 		}
+	}
+	targets, err = writeProfileEdits(edits)
+	if err != nil {
+		return nil, nil, targets, err
 	}
 	for k := range remSeen {
 		removed = append(removed, k)

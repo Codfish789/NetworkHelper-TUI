@@ -694,6 +694,12 @@ func TestAPIv1Phase5StructSyncAndClientMethods(t *testing.T) {
 		assertStructMatchesCoreTags(t, coreStructs, "ConfigPatchRequest", ConfigPatchRequest{})
 		assertStructMatchesCoreTags(t, coreStructs, "NetworkInterfaceInfo", NetworkInterfaceInfo{})
 		assertStructMatchesCoreTags(t, coreStructs, "NetworkInterfacesResponse", NetworkInterfacesResponse{})
+		assertStructMatchesCoreTags(t, coreStructs, "RuleSelectionRequest", RuleSelectionRequest{})
+		assertStructMatchesCoreTags(t, coreStructs, "RuleRestoreRequest", RuleRestoreRequest{})
+		assertStructMatchesCoreTags(t, coreStructs, "RuleImportResponse", RuleImportResponse{})
+		assertStructMatchesCoreTags(t, coreStructs, "RulePatch", RulePatch{})
+		assertStructMatchesCoreTags(t, coreStructs, "HostsStatus", HostsStatus{})
+		assertStructMatchesCoreTags(t, coreStructs, "ApplyOutcome", ApplyOutcome{})
 	} else {
 		t.Log("sibling NetworkHelper-Core/pkg/api/v1/types.go not present; running standalone JSON contract assertions")
 	}
